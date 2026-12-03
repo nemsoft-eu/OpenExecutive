@@ -88,12 +88,15 @@ _ALLOWED: frozenset[str] = frozenset({
     # (render_for_reflection) uses it only on a one-principal roster; Take
     # the lead's overdue-task watch is the owner's own look.
     "attunement/open_loops.py::principal_reader",
-    # Added by the 2026-10-26 upstream sync, each decided:
-    # Private: the owner's raise / leave-out lines. Rendered only under
-    # `own_private_ok` (the morning brief passes it as `brief_requests`, and
-    # narrative.render_briefing_context also needs a one-principal roster) or
-    # under `PRINCIPAL_DELIVERY` (the EoD digest).
-    "briefing/brief_requests.py::_principal_id",
+    # Added by the 2026-12-03 upstream sync. Private, but never someone else:
+    # the take-on pass's fallback when it has no person id. `principal=True`
+    # only comes with the caller's own id (api.routes.take_on._me), so the
+    # fallback doesn't resolve another founder; the private live reads it
+    # feeds are taken only on a one-principal roster (take_on_maker._live).
+    "briefing/take_on_maker.py::person_for",
+    # Added by the 2026-10-26 upstream sync, each decided. (Its
+    # brief_requests._principal_id entry went in the 2026-12-03 sync: upstream
+    # keys those lines by the reader's person id, `render_parts(person_id)`.)
     # Private: the owner's waiting chat drafts, for a verified chat turn.
     # Gated on a one-principal roster (context.single_principal).
     "briefing/context.py::_waiting_drafts_block",

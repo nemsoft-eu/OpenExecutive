@@ -2171,3 +2171,22 @@ def test_the_chat_do_it_starts_is_called_by_the_step() -> None:
     assert take_on.chat_title(_offer("Want me to chase Priya for the invoice?")) == "Chase Priya for the invoice"
     assert take_on.chat_title(_offer("I’ll draft the board update.")) == "Draft the board update"
     assert take_on.chat_title(_offer("Draft the board update")) == "Draft the board update"
+
+
+@pytest.mark.parametrize(("one_principal", "private"), [(True, True), (False, False)])
+def test_a_principals_pass_reads_private_signals_only_when_they_are_the_only_one(
+    monkeypatch: pytest.MonkeyPatch, one_principal: bool, private: bool,
+) -> None:
+    # The private live readers resolve the lowest-id principal, so on a
+    # co-principal roster they would be another founder's chats and drafts.
+    from openexecutive.briefing import context, live_signals
+
+    seen: list[bool] = []
+
+    def gather(since: Any, *, now: Any, include_private: bool) -> None:
+        seen.append(include_private)
+
+    monkeypatch.setattr(live_signals, "gather_live_signals", gather)
+    monkeypatch.setattr(context, "single_principal", lambda: one_principal)
+    assert maker._live(SimpleNamespace(id=1), True, datetime.now(UTC)) == ([], False, [], [])
+    assert seen == [private]

@@ -166,12 +166,18 @@ def _live(
     a calendar was read, who wrote to their inbox (``_senders``) and who
     their emails with no answer went to (``_people``). A teammate sees only
     their own."""
+    from openexecutive.briefing.context import single_principal
     from openexecutive.briefing.live_signals import gather_live_signals, render_live_blocks
 
     since = now - LOOK_BACK
     try:
         if principal:
-            signals = gather_live_signals(since, now=now, include_private=True)
+            # The private readers behind include_private (chat titles, drafts,
+            # calendar) resolve the LOWEST-id principal, not this one: on a
+            # co-principal roster they would be another founder's, so they are
+            # read only when this principal is the only one, as the morning
+            # brief's own_private_ok does. A failed roster read leaves them out.
+            signals = gather_live_signals(since, now=now, include_private=single_principal())
         elif person is not None and person.id is not None and take_on.hooks.teammate_signals is not None:
             signals = take_on.hooks.teammate_signals(person, since, now)
         else:
