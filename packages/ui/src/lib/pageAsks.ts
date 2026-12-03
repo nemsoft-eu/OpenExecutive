@@ -169,6 +169,23 @@ export function askStage(
   doneTools: readonly string[] = [],
   sentAnswer?: string,
 ): AskStage {
+  return stageFrom(messages, asked, now, before, doneTools, sentAnswer, new Map());
+}
+
+/** `askStage`, with the stage of each later turn kept in `later` (by its
+ * `before`): every turn after a question back is checked, and each of those
+ * checks the turns after it, so without it a long chat with no step taken
+ * costs exponential time on the page's main thread. A later turn's stage
+ * depends only on where it starts, so one value per start is right. */
+function stageFrom(
+  messages: ChatMessage[],
+  asked: number,
+  now: number,
+  before: number,
+  doneTools: readonly string[],
+  sentAnswer: string | undefined,
+  later: Map<number, AskStage>,
+): AskStage {
   const recent = messages.slice(before);
   // The row's own ask: the first one after `before` (a new chat's first), or
   // the answer sent from the row, found by its words. Asks typed later in
@@ -202,7 +219,11 @@ export function askStage(
     // something else leaves the question as it was.
     for (let j = at + 1; j < recent.length; j++) {
       if (recent[j].role !== "user") continue;
-      const next = askStage(messages, asked, now, before + j, doneTools);
+      let next = later.get(before + j);
+      if (next === undefined) {
+        next = stageFrom(messages, asked, now, before + j, doneTools, undefined, later);
+        later.set(before + j, next);
+      }
       if (next.stage === "done" || (next.stage === "waiting" && next.own.length > 0)) return next;
     }
     return { stage: "asked", reply, ...shownOf(replyIds) };

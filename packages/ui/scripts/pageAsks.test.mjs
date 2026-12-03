@@ -376,3 +376,15 @@ test("a stage names the saved ids of what the row shows, oldest first", () => {
   );
   assert.deepEqual(question, { stage: "asked", reply: "Which Dana?", shown: [9] });
 });
+
+test("a long chat after a question back is read once per turn, not once per path", () => {
+  // Each turn after the question used to re-check every turn after it, so
+  // 30 turns with no step taken froze the page's main thread for minutes.
+  const msgs = [{ role: "user", content: "Text Dana: running late" }, { role: "assistant", content: "Which Dana?" }];
+  for (let i = 0; i < 30; i++) {
+    msgs.push({ role: "user", content: `Something else ${i}` }, { role: "assistant", content: `Answer ${i}` });
+  }
+  const started = performance.now();
+  assert.deepEqual(askStage(msgs, NOW, NOW, 0, ["send_text"]), { stage: "asked", reply: "Which Dana?" });
+  assert.ok(performance.now() - started < 1000);
+});
