@@ -628,6 +628,28 @@ def running(session_id: str, db_path: Path | None = None) -> list[dict[str, Any]
     return [{"label": label, "started_at": started} for label, started in rows]
 
 
+def held(session_id: str, db_path: Path | None = None) -> bool:
+    """Whether a job asked in this chat still waits on Approve. Its card
+    keeps the chat it posts into (``python_job.HELD_CHAT_KEY`` in the held
+    input), searched anywhere in the payload since a card can hold several
+    steps. False when it can't be read, as ``running`` gives none."""
+    from openexecutive.memory import episodic
+    from openexecutive.memory.decision_ledger import STATUS_PROPOSED
+    from openexecutive.workflows.python_job import HELD_CHAT_KEY
+
+    try:
+        with episodic._get_conn(db_path or episodic.DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM decision_instances AS d, json_tree(d.proposed_payload_json) AS t "
+                "WHERE d.status = ? AND t.key = ? AND t.value = ? LIMIT 1",
+                (STATUS_PROPOSED, HELD_CHAT_KEY, session_id),
+            ).fetchone()
+    except Exception:
+        logger.warning("python job: couldn't read held jobs", exc_info=True)
+        return False
+    return row is not None
+
+
 def recover(db_path: Path | None = None) -> int:
     """At start: every long job still listed was cut off by the restart. Say
     so in its chat (if the chat is still there) and clear it. A row whose

@@ -329,6 +329,21 @@ def test_a_job_that_starts_while_the_move_is_written_up_stops_it(
     assert session_store.load_messages(sid) == held
 
 
+def test_a_chat_with_a_job_waiting_on_approve_is_not_moved(
+    client: TestClient, people: dict[str, int], llm: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its card posts into the chat it was asked in, so an Approve after the
+    # move would answer in the old chat.
+    from openexecutive.workflows import python_job_later
+
+    sid = _sentry_then_stripe(people["alex"])
+    held = session_store.load_messages(sid)
+    monkeypatch.setattr(python_job_later, "held", lambda s, db_path=None: s == sid)
+    resp = client.post(f"/sessions/{sid}/move", json={"from_reply_id": _reply_ids(sid)[1]}, headers=ALEX)
+    assert resp.status_code == 409 and "waiting on Approve" in resp.json()["detail"]
+    assert session_store.load_messages(sid) == held and llm == []
+
+
 def test_a_chat_that_read_mail_stays_private_after_the_move(people: dict[str, int]) -> None:
     sid = _sentry_then_stripe(people["alex"])
     session_store.mark_mail_private(sid, people["alex"], history_len=4)

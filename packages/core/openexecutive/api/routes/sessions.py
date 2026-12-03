@@ -1093,17 +1093,22 @@ def _fallback_title(messages: list[dict[str, Any]]) -> str:
 
 
 _JOB_STILL_RUNNING = "A job is still running in this chat. Move it once it has posted its result."
+_JOB_WAITING = "A job in this chat is waiting on Approve. Approve or skip it, then move the chat."
 
 
-async def _python_job_running(session_id: str) -> bool:
-    """Whether a Python job carried on in the background in this chat
-    (``workflows/python_job_later.py``). Its row and the live task keep this
-    chat's id, so after a move it would post into the old chat, without the
-    moved request it is answering, and the new chat would show no "still
-    working" line."""
+async def _python_job_in(session_id: str) -> str | None:
+    """Why the chat can't move yet, for a Python job that posts into it
+    (``workflows/python_job_later.py``), or None. A job carried on in the
+    background, and one still waiting on Approve, keep this chat's id (its
+    row and live task, or its card's held input), so after a move it would
+    post into the old chat, without the moved request it is answering."""
     from openexecutive.workflows import python_job_later
 
-    return bool(await asyncio.to_thread(python_job_later.running, session_id))
+    if await asyncio.to_thread(python_job_later.running, session_id):
+        return _JOB_STILL_RUNNING
+    if await asyncio.to_thread(python_job_later.held, session_id):
+        return _JOB_WAITING
+    return None
 
 
 @router.post("/sessions/{session_id:session}/move", response_model=MoveResponse)
@@ -1134,8 +1139,8 @@ async def move_to_new_chat(session_id: str, body: MoveRequest, request: Request)
     if chat_route.turn_running(session_id):
         # Checked again under the lock; this only spares the model call.
         raise HTTPException(status_code=409, detail="The Executive is still answering in this chat.")
-    if await _python_job_running(session_id):
-        raise HTTPException(status_code=409, detail=_JOB_STILL_RUNNING)
+    if (job := await _python_job_in(session_id)) is not None:
+        raise HTTPException(status_code=409, detail=job)
     prompt = (
         f"EARLIER:\n{_branch_lines(earlier[-_BRANCH_MAX_EARLIER:])}\n\n"
         f"MOVED:\n{_branch_lines(moving[:_BRANCH_MAX_EARLIER])}"
@@ -1163,8 +1168,8 @@ async def move_to_new_chat(session_id: str, body: MoveRequest, request: Request)
         now_held = await asyncio.to_thread(load_messages, session_id)
         if not now_held or now_held[-1].get("id") != messages[-1].get("id"):
             raise HTTPException(status_code=409, detail="This chat has moved on. Reload it and try again.")
-        if await _python_job_running(session_id):
-            raise HTTPException(status_code=409, detail=_JOB_STILL_RUNNING)
+        if (job := await _python_job_in(session_id)) is not None:
+            raise HTTPException(status_code=409, detail=job)
         moved = await asyncio.to_thread(
             chat_branch.move_turns, session_id, body.from_reply_id, new_id, title, summary, owner
         )

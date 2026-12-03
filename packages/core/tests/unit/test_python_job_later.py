@@ -975,3 +975,26 @@ def test_an_approved_job_that_cant_be_recorded_never_starts(db: Path, monkeypatc
     with pytest.raises(RuntimeError):
         asyncio.run(python_job_later.start_approved(coro, session_id="chat-3", person_id=7, label="x"))
     assert ran == [] and coro.cr_frame is None  # closed, never run
+
+
+def test_held_finds_a_job_card_still_waiting_that_posts_into_the_chat(db: Path) -> None:
+    # A card keeps the chat its job posts into in the held input, alone or as
+    # one of several steps; a decided card no longer posts anywhere.
+    from openexecutive.memory import episodic
+
+    def card(payload: dict[str, Any], status: str = "proposed") -> None:
+        with episodic._get_conn(db) as conn:
+            conn.execute(
+                "INSERT INTO decision_instances (decision_class, created_at, proposed_payload_json, status) "
+                "VALUES ('department_action', '2026-12-03T10:00:00+00:00', ?, ?)",
+                (json.dumps(payload), status),
+            )
+
+    key = python_job.HELD_CHAT_KEY
+    assert python_job_later.held("chat-1", db_path=db) is False
+    card({"tool": python_job.TOOL_NAME, "input": {"code": "x", key: "chat-1"}}, status="rejected")
+    card({"tool": python_job.TOOL_NAME, "input": {"code": "x", key: "chat-9"}})
+    assert python_job_later.held("chat-1", db_path=db) is False
+    card({"tool": python_job.TOOL_NAME, "steps": [{"code": "a"}, {"code": "b", key: "chat-1"}]})
+    assert python_job_later.held("chat-1", db_path=db) is True
+    assert python_job_later.held("chat-2", db_path=db) is False
