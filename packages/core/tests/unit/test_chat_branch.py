@@ -289,6 +289,46 @@ def test_move_is_for_the_owners_web_chats(
     assert client.post(f"/sessions/{tg}/move", json={"from_reply_id": _reply_ids(tg)[1]}, headers=ALEX).status_code == 409
 
 
+def test_a_chat_with_a_job_still_running_is_not_moved(
+    client: TestClient, people: dict[str, int], llm: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The job posts into the chat id it started in, so moving its request
+    # away would leave the result in the old chat.
+    from openexecutive.workflows import python_job_later
+
+    sid = _sentry_then_stripe(people["alex"])
+    held = session_store.load_messages(sid)
+    monkeypatch.setattr(
+        python_job_later, "running",
+        lambda s, db_path=None: [{"label": "report", "started_at": "now"}] if s == sid else [],
+    )
+    resp = client.post(f"/sessions/{sid}/move", json={"from_reply_id": _reply_ids(sid)[1]}, headers=ALEX)
+    assert resp.status_code == 409 and "still running" in resp.json()["detail"]
+    assert session_store.load_messages(sid) == held and llm == []
+
+
+def test_a_job_that_starts_while_the_move_is_written_up_stops_it(
+    client: TestClient, people: dict[str, int], llm: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first check only spares the model call; the one under the lock is
+    # what keeps a job that started meanwhile from losing its chat.
+    from openexecutive.workflows import python_job_later
+
+    sid = _sentry_then_stripe(people["alex"])
+    held = session_store.load_messages(sid)
+    checks: list[str] = []
+
+    def running(s: str, db_path: object = None) -> list[dict[str, str]]:
+        checks.append(s)
+        return [{"label": "report", "started_at": "now"}] if len(checks) > 1 else []
+
+    monkeypatch.setattr(python_job_later, "running", running)
+    resp = client.post(f"/sessions/{sid}/move", json={"from_reply_id": _reply_ids(sid)[1]}, headers=ALEX)
+    assert resp.status_code == 409 and "still running" in resp.json()["detail"]
+    assert len(checks) == 2 and len(llm) == 1
+    assert session_store.load_messages(sid) == held
+
+
 def test_a_chat_that_read_mail_stays_private_after_the_move(people: dict[str, int]) -> None:
     sid = _sentry_then_stripe(people["alex"])
     session_store.mark_mail_private(sid, people["alex"], history_len=4)

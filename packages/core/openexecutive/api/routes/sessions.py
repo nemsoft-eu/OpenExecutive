@@ -1092,6 +1092,20 @@ def _fallback_title(messages: list[dict[str, Any]]) -> str:
     return (title[:1].upper() + title[1:]) if title else "New chat"
 
 
+_JOB_STILL_RUNNING = "A job is still running in this chat. Move it once it has posted its result."
+
+
+async def _python_job_running(session_id: str) -> bool:
+    """Whether a Python job carried on in the background in this chat
+    (``workflows/python_job_later.py``). Its row and the live task keep this
+    chat's id, so after a move it would post into the old chat, without the
+    moved request it is answering, and the new chat would show no "still
+    working" line."""
+    from openexecutive.workflows import python_job_later
+
+    return bool(await asyncio.to_thread(python_job_later.running, session_id))
+
+
 @router.post("/sessions/{session_id:session}/move", response_model=MoveResponse)
 async def move_to_new_chat(session_id: str, body: MoveRequest, request: Request) -> MoveResponse:
     """Move a turn and everything after it into a new chat of its own, with
@@ -1120,6 +1134,8 @@ async def move_to_new_chat(session_id: str, body: MoveRequest, request: Request)
     if chat_route.turn_running(session_id):
         # Checked again under the lock; this only spares the model call.
         raise HTTPException(status_code=409, detail="The Executive is still answering in this chat.")
+    if await _python_job_running(session_id):
+        raise HTTPException(status_code=409, detail=_JOB_STILL_RUNNING)
     prompt = (
         f"EARLIER:\n{_branch_lines(earlier[-_BRANCH_MAX_EARLIER:])}\n\n"
         f"MOVED:\n{_branch_lines(moving[:_BRANCH_MAX_EARLIER])}"
@@ -1147,6 +1163,8 @@ async def move_to_new_chat(session_id: str, body: MoveRequest, request: Request)
         now_held = await asyncio.to_thread(load_messages, session_id)
         if not now_held or now_held[-1].get("id") != messages[-1].get("id"):
             raise HTTPException(status_code=409, detail="This chat has moved on. Reload it and try again.")
+        if await _python_job_running(session_id):
+            raise HTTPException(status_code=409, detail=_JOB_STILL_RUNNING)
         moved = await asyncio.to_thread(
             chat_branch.move_turns, session_id, body.from_reply_id, new_id, title, summary, owner
         )
