@@ -134,3 +134,12 @@ def test_a_turn_saved_while_the_process_stops_is_not_repeated(db: Path) -> None:
 
     assert turns_in_flight.recover(db_path=db) == 0
     assert load_messages("s1", db_path=db) == []
+
+
+def test_the_restart_reply_never_promises_that_nothing_ran() -> None:
+    # A tool commits its step while the turn runs and the reply is saved only
+    # at the end, so a cut-off turn may have sent something: asking again
+    # without checking would send it twice.
+    reply = turns_in_flight.RESTARTED_REPLY.lower()
+    assert "nothing" not in reply and "didn't" not in reply
+    assert "may already have happened" in reply and "check before" in reply

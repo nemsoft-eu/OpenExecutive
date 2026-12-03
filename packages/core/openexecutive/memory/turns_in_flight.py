@@ -7,7 +7,7 @@ asked. Now a turn is written here when it starts and taken off once it is
 over, whatever way it ended. One still here when the app starts again was cut
 off: ``recover`` saves the person's message with a short reply saying the
 Executive restarted before it could answer, so they see what they asked and
-know to ask again.
+check whether a step it started went before asking again.
 
 ``running`` is how many turns this process is answering now. Once the
 process is stopping (``stopping``), a turn that ends unsaved keeps its row: a
@@ -24,9 +24,14 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Not "nothing ran": a tool commits its step as it runs (a text queued, an
+# email sent) while the reply is saved only at the end, so a restart between
+# the two leaves a step done with no reply saying so. Asking again blindly
+# would do it twice.
 RESTARTED_REPLY = (
-    "I was restarted before I could finish answering this, so nothing after your "
-    "message ran. Please ask me again."
+    "I was restarted before I could finish answering this. Something I started "
+    "may already have happened, such as a message sent, so check before you ask "
+    "me again."
 )
 
 _SCHEMA = """
