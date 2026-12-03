@@ -3218,7 +3218,14 @@ class Executive:
         turn_reads = turn_progress.Reads()
 
         stream_model = model or self._settings.default_model
-        if self._settings.routing_prepass_enabled:
+        # The pre-pass writes an assistant tool_use turn with no thinking block.
+        # On an unattended turn that thinks (thinking_for_unattended) the first
+        # loop round would send it back with thinking on, which a tool loop
+        # with thinking refuses; a thinking model picks its own consults.
+        unattended_thinks = bool(getattr(current_session.get(), "unattended", False)) and (
+            "thinking" in thinking_for_unattended(stream_model, {})
+        )
+        if self._settings.routing_prepass_enabled and not unattended_thinks:
             async for item in self._routing_prepass(
                 system_blocks,
                 current_messages,
