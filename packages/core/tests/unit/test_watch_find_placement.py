@@ -200,7 +200,12 @@ async def test_a_search_drops_stories_already_reported_and_dates_the_rest(monkey
             seen_content.append(content)
             return object()
 
-    monkeypatch.setattr(q, "build_web_search_tool", lambda: {"type": "web_search"})
+    from openexecutive.orchestrator.web_search_tool import WebSearchSelection
+
+    # The fork picks the search per research model (select_web_search_tool).
+    monkeypatch.setattr(
+        q, "select_web_search_tool", lambda *_a, **_k: WebSearchSelection("server", {"type": "web_search"}, 1)
+    )
     monkeypatch.setattr(q, "_QueryResearchAgent", _Agent)
     monkeypatch.setattr(q, "validate_target_url", lambda url: (True, ""))
     monkeypatch.setattr(q, "_reported", lambda item, db_path=None: [

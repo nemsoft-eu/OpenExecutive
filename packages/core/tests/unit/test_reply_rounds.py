@@ -406,6 +406,7 @@ def test_a_paused_round_told_to_write_up_drops_its_unfinished_search(monkeypatch
             async for _ in Executive()._stream_agent_loop(
                 system_blocks=[], messages=[{"role": "user", "content": "x"}],
                 model="claude-test", workspace_mode="team", principal_role_tag="", turn_id="t-1",
+                search=web_search_tool.select_web_search_tool("claude-test"),
             ):
                 pass
 
@@ -464,6 +465,7 @@ def test_a_search_a_carried_on_pause_left_open_goes_once_the_turn_moves_on(
             async for _ in Executive()._stream_agent_loop(
                 system_blocks=[], messages=[{"role": "user", "content": "x"}],
                 model="claude-test", workspace_mode="team", principal_role_tag="", turn_id="t-1",
+                search=web_search_tool.select_web_search_tool("claude-test"),
             ):
                 pass
 

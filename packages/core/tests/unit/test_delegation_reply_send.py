@@ -619,9 +619,11 @@ def test_allow_learns_only_who_it_really_went_to(owner: Any, models: dict[str, A
     # They swapped Dana for Sam in their mailbox and confirmed: Dana, who got
     # nothing, is not allowed, and Sam, never on the card, stays in training.
     from openexecutive.delegation import training
+    from openexecutive.orchestrator import take_the_lead as _ttl
 
     sam = "sam@northpeak.example"
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="test")
+    # In training is the company's one switch (take_the_lead), as in the test above.
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     mailbox, card = _card(owner)
     mailbox.edit("d1", to=[sam])
     asyncio.run(send_approved_reply(

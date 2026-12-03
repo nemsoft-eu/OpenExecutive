@@ -217,6 +217,9 @@ EVERYONE: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/audit/log"),
     # Webhooks verify their own callers.
     ("POST", "/webhook/google-chat"), ("POST", "/webhook/telegram"), ("POST", "/webhook/slack"),
+    # Another agent's progress update: no person calls it, its x-source-token
+    # names the source (integrations.progress_sources).
+    ("POST", "/progress-updates"),
 })
 
 _WRITES = frozenset({"POST", "PUT", "PATCH", "DELETE"})
