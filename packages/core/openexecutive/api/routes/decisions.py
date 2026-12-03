@@ -115,9 +115,21 @@ def _parse_payload(instance: DecisionInstance) -> dict[str, Any]:
 _HELD_CLASSES = frozenset({"department_action", "take_the_lead_action"})
 
 
-def _served_json(raw: str | None) -> str | None:
-    """A held step's stored payload (proposed or final) as served, or None
-    when it has no tool input to clean."""
+def _reader(request: Request) -> int | None:
+    """Who is reading, for what only one person is served (a text reply's
+    what they wrote); None when they aren't known. Never raises."""
+    try:
+        from openexecutive.api.routes.chat import _resolve_caller_person_id
+
+        return _resolve_caller_person_id(request)
+    except Exception:
+        return None
+
+
+def _served_json(raw: str | None, reader: int | None = None, *, waiting: bool = True) -> str | None:
+    """A held step's stored payload (proposed or final) as served to
+    ``reader``, or None when it has no tool input to clean. ``waiting``:
+    the card is still waiting on an answer."""
     from openexecutive.orchestrator import card_details
 
     try:
@@ -126,27 +138,31 @@ def _served_json(raw: str | None) -> str | None:
         return None
     if not isinstance(payload, dict) or not isinstance(payload.get("input"), dict):
         return None
-    shown = card_details.served(payload)
+    shown = card_details.served(payload, reader_id=reader, waiting=waiting)
     said = payload.get(SAID_INPUT)
     if isinstance(said, dict) and said and not isinstance(payload.get("steps"), list):
         # The step with what was said on its card, for the cards whose
         # Approve sends it (``edits.input``). ``details`` stay the step as
         # filed: what a plain Approve, in chat or on a page, carries out.
-        said_details = card_details.served({**payload, "input": {**payload["input"], **said}})["details"]
+        said_details = card_details.served(
+            {**payload, "input": {**payload["input"], **said}}, reader_id=reader, waiting=waiting,
+        )["details"]
         shown = {**shown, "said_details": said_details}
     return json.dumps(shown, ensure_ascii=False)
 
 
-def _served(instance: DecisionInstance) -> DecisionInstance:
-    """A held step as a page reads it: plain details, and no file's bytes
-    (``orchestrator.card_details.served``), in what was proposed and in what
-    was carried out (``final_payload_json`` copies the input). Approve reads
-    the stored row."""
+def _served(instance: DecisionInstance, reader: int | None = None) -> DecisionInstance:
+    """A held step as ``reader`` reads it on a page: plain details, and no
+    file's bytes (``orchestrator.card_details.served``), in what was
+    proposed and in what was carried out (``final_payload_json`` copies the
+    input). Approve reads the stored row."""
     if instance.decision_class not in _HELD_CLASSES:
         return instance
     update: dict[str, Any] = {}
     for field in ("proposed_payload_json", "final_payload_json"):
-        shown = _served_json(getattr(instance, field, None))
+        shown = _served_json(
+            getattr(instance, field, None), reader, waiting=instance.status == STATUS_PROPOSED,
+        )
         if shown is not None:
             update[field] = shown
     return instance.model_copy(update=update) if update else instance
@@ -313,6 +329,26 @@ def _visible_instance(instance_id: int, request: Request) -> DecisionInstance:
     return instance
 
 
+def shown_to(instance: DecisionInstance, reader: int | None, *, principal: bool) -> bool:
+    """``_visible_instance`` for a reader known without a request: whether
+    ``reader`` (a People id, None for nobody in particular; ``principal``
+    when they are the principal) may open ``instance``. Fails closed."""
+    from openexecutive.alerts import own_chat
+
+    try:
+        if not own_chat.decision_shown_to(instance, reader):
+            return False
+        is_approver = reader is not None and reader == instance.approver_person_id
+        if _approver_only(instance):
+            return is_approver
+        if _principal_and_approver(instance):
+            return principal or is_approver
+        return principal or not _is_private(instance)
+    except Exception:
+        logger.exception("decisions: couldn't tell who may open a decision — hiding it")
+        return False
+
+
 _NOT_YOURS = (
     "Only the person this went to for approval, or the owner, can decide it."
 )
@@ -436,23 +472,24 @@ def get_decisions(
         if caller is None:
             return []
         instances = list_instances(decision_class, status=status, limit=500)
-        return [_served(i) for i in instances if i.approver_person_id == caller][:limit]
+        return [_served(i, caller) for i in instances if i.approver_person_id == caller][:limit]
     if _approver_is_principal(request):
         # Read past ``limit``: steps held from other people's own chats drop
         # out below, and a page of them must not hide the rest.
         kept = _own_chat_kept(list_instances(decision_class, status=status, limit=500), request)
-        return [_served(i) for i in kept[:limit]]
+        return [_served(i, _reader(request)) for i in kept[:limit]]
     spec = DECISION_CLASSES.get(decision_class)
     if spec is not None and spec.principal_only:
         return []
     instances = list_instances(decision_class, status=status, limit=500)
-    return [_served(i) for i in _own_chat_kept(instances, request) if not _is_private(i)][:limit]
+    reader = _reader(request)
+    return [_served(i, reader) for i in _own_chat_kept(instances, request) if not _is_private(i)][:limit]
 
 
 @router.get("/decisions/{instance_id}", response_model=DecisionInstance)
 def get_decision(instance_id: int, request: Request) -> DecisionInstance:
     instance = _visible_instance(instance_id, request)
-    served = _served(instance)
+    served = _served(instance, _reader(request))
     if instance.decision_class not in _HELD_CLASSES or not served.proposed_payload_json:
         return served
     # Whether this reader may change its step (Edit, Or tell me), so a page
@@ -1147,7 +1184,23 @@ async def _carry_out_app_action(
     finish_execution(instance.id, STATUS_APPROVED_UNCHANGED, final_payload={**payload, "did": did})
     _clear_decision_alert(instance.id, "ack")
     log_event("app_action_done", did[:200], actor="user", details=details)
+    _keep_app_allowed(payload, instance.id, request, resolver)
     return _refresh(instance.id)
+
+
+def _keep_app_allowed(payload: dict[str, Any], decision_id: int, request: Request, resolver: int | None) -> None:
+    """A card In training held (``take_the_lead.in_app``) is that action's
+    one card: approved by the owner from a signed-in session, the action
+    goes by the level from then on. Best effort."""
+    grant = payload.get("allow")
+    if not isinstance(grant, dict) or not isinstance(grant.get("key"), str):
+        return
+    try:
+        if not (_approver_is_principal(request) and _provably_principal(request)):
+            return
+    except Exception:
+        return
+    _keep_allowed({"key": grant["key"], "label": str(grant.get("label") or "")}, decision_id, resolver, None)
 
 
 # Something asked for in chat that waits for its person's tap
@@ -1190,12 +1243,27 @@ _CHAT_RESULT_CHARS = 1500
 # What the turn reads when Approve came from a page in another app, which
 # never approves a card: the card still waits where it was.
 HOST_APPROVE_NOTE = (
-    "Approve came from a page in another app, which can't approve a card, so nothing was done. "
+    "The yes came from a page in another app, which can't approve a card, so nothing was done. "
     "The card still waits where it was. Say so in a line."
 )
 
 
-async def approve_in_chat(instance_id: int, request: Request, input_edits: dict[str, Any] | None = None) -> str:
+class ChatApprovalNote(str):
+    """The note a chat turn reads about a card it approved, and whether the
+    step went through (``done``), for the turn's "What I did" timeline."""
+
+    done: bool = False
+
+
+def _chat_note(text: str, *, done: bool) -> ChatApprovalNote:
+    note = ChatApprovalNote(text)
+    note.done = done
+    return note
+
+
+async def approve_in_chat(
+    instance_id: int, request: Request, input_edits: dict[str, Any] | None = None
+) -> ChatApprovalNote:
     """Approve tapped on a card shown under a reply in the person's own chat
     (web or phone), then what that chat's next turn reads, so the Executive
     carries on with what they asked instead of stopping at the card.
@@ -1218,16 +1286,18 @@ async def approve_in_chat(instance_id: int, request: Request, input_edits: dict[
             detail = "it couldn't be done"
         # Labelled as data: a failed step's words can carry the outside
         # service's text, as what a step gave back can.
-        return (
-            "They tapped Approve on a card in this chat, but it didn't go through. "
+        return _chat_note(
+            "They said yes on a card in this chat, but it didn't go through. "
             "Say so in a line, then carry on with what you can.\nWhy:\n"
-            + wrap_untrusted(detail[:300], source="tool_result")
+            + wrap_untrusted(detail[:300], source="tool_result"),
+            done=False,
         )
     except Exception:
         logger.exception("decisions: approving card %d from the chat failed", instance_id)
-        return (
-            "They tapped Approve on a card in this chat, but something went wrong, so it may not "
-            "have gone through. Say so in a line; don't say it was done."
+        return _chat_note(
+            "They said yes on a card in this chat, but something went wrong, so it may not "
+            "have gone through. Say so in a line; don't say it was done.",
+            done=False,
         )
     payload = _parse_payload(instance)
     try:
@@ -1237,7 +1307,7 @@ async def approve_in_chat(instance_id: int, request: Request, input_edits: dict[
     # Quoted: a step's summary can quote what it sends, words from outside.
     summary = json.dumps(" ".join(str(payload.get("summary") or "the step").split())[:200])
     note = (
-        f"They tapped Approve on the card {summary} in this chat, and it was done. "
+        f"They said yes on the card {summary} in this chat, and it was done. "
         "Carry on with what they asked in this chat, using what it gave back; "
         "don't ask them to approve it again."
     )
@@ -1245,7 +1315,7 @@ async def approve_in_chat(instance_id: int, request: Request, input_edits: dict[
     result = (final.get("result") or final.get("did")) if isinstance(final, dict) else None
     if isinstance(result, str) and result.strip():
         note += "\nWhat it gave back:\n" + wrap_untrusted(result[:_CHAT_RESULT_CHARS], source="tool_result")
-    return note
+    return _chat_note(note, done=True)
 
 
 class StepSayBody(BaseModel):

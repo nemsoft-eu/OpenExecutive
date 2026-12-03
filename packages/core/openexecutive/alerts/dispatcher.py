@@ -80,11 +80,11 @@ def _alert_person(alert: Alert) -> Any:
     """Who an alert reaches outside Home: the person it was routed to, else
     the principal (always the principal for a private one); a personal card
     (``PERSONAL_SOURCES``) is its person's or no one's. None when no one."""
-    from openexecutive.alerts.models import PERSONAL_SOURCES, is_private_alert
+    from openexecutive.alerts.models import is_one_persons, is_private_alert
     from openexecutive.people.store import find_principal_person, get_person
 
     person = get_person(alert.routed_to_person_id) if alert.routed_to_person_id is not None else None
-    if alert.source in PERSONAL_SOURCES and (person is None or person.archived):
+    if is_one_persons(alert) and (person is None or person.archived):
         # One person's own card goes to them or nowhere, never on to the
         # principal (an email watch's sender and subject).
         return None
@@ -107,8 +107,9 @@ async def dispatch_email(alert: Alert) -> bool:
     """The alert to its person's own address (``_alert_person``), outside
     their quiet hours like the chat DM (``_awake_for``), the way a brief
     reaches them (``scheduler.runner.deliver_to_person``, email only),
-    with the headline as the subject and a link to the card on Home."""
-    from openexecutive.alerts.card_refs import card_url, keep_app_links
+    with the headline as the subject and a link to where it is answered
+    (``card_refs.open_link``)."""
+    from openexecutive.alerts.card_refs import keep_app_links, open_link
     from openexecutive.scheduler.runner import deliver_to_person
 
     try:
@@ -121,9 +122,12 @@ async def dispatch_email(alert: Alert) -> bool:
         # The headline and body quote outside mail and pages: like a brief,
         # only links into the app stay clickable.
         text = keep_app_links(_format_broadcast_body(alert))
-        link = card_url(alert.id) if alert.id is not None else ""
+        # Where it is answered: the chat a held step came from when it is
+        # theirs, the run that failed, else the card on Home
+        # (card_refs.card_target).
+        link, words = open_link(alert, person.id)
         if link:
-            text += f"\n\n[Open it on Home]({link})"
+            text += f"\n\n[{words}]({link})"
         subject = f"Urgent: {alert.headline}" if str(alert.severity) == "urgent" else alert.headline
         delivery = await deliver_to_person(person, text, label=subject, email_only=True)
     except Exception:

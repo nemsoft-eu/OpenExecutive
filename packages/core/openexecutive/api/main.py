@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +58,7 @@ from openexecutive.api.routes import (
     sessions,
     setup_status,
     skills,
+    take_on,
     take_the_lead,
     today,
     version,
@@ -287,6 +288,29 @@ async def _start_mcp_gateway(
 SLACK_SHUTDOWN_TIMEOUT_S = 10.0
 
 
+def _note_stop_signals(on_stop: Callable[[], None]) -> None:
+    """Call ``on_stop`` when the server is told to stop, then whatever
+    handled the signal before (uvicorn's graceful shutdown). The stop can
+    cancel running requests before the lifespan's own shutdown runs, so the
+    signal is the first moment the process knows. Only the main thread may
+    set a handler; anywhere else (tests) this does nothing."""
+    import signal
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            before = signal.getsignal(sig)
+            if not callable(before):
+                continue  # no server handling it: the default stop stays
+
+            def _handler(signum: int, frame: Any, _before: Callable[[int, Any], Any] = before) -> None:
+                on_stop()
+                _before(signum, frame)
+
+            signal.signal(sig, _handler)
+        except (ValueError, OSError, RuntimeError):
+            return
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from openexecutive.alerts.store import initialize_db as initialize_alerts_db
@@ -392,6 +416,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from openexecutive.alerts import approvals as alert_approvals
 
     alert_approvals.fail_stale_running()
+    # A chat turn still being answered was cut off by the restart too: save
+    # the person's message and say so in its chat (memory/turns_in_flight.py).
+    from openexecutive.memory import turns_in_flight
+
+    turns_in_flight.recover()
+    # Long Python jobs a restart cut off: said so in their chats.
+    from openexecutive.workflows import python_job_later
+
+    python_job_later.recover()
+    _note_stop_signals(turns_in_flight.stopping)
 
     # Solo / team mode and the user's time zone (memory.workspace_settings).
     # Right after the episodic DB so every bootstrap below reads it.
@@ -437,6 +471,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logging.getLogger("openexecutive").info(
                 "cancelled %d orphaned talent/onboarding reminder(s) on startup", _swept
             )
+
+    # Texts: drop what is past keeping, or all of it while the install has
+    # texts off (delegation.texts.tidy).
+    from openexecutive.delegation import texts as _texts
+    try:
+        await asyncio.to_thread(_texts.tidy)
+        # A booked text still to go gets its overdue looks back (timed on the loop).
+        _texts.look_after_start(await asyncio.to_thread(_texts.booked_to_look_at))
+    except Exception:
+        logging.getLogger("openexecutive").exception("texts tidy failed")
 
     # One-shot: cut each chat app's saved stream into conversations by the
     # same quiet-gap rule new messages follow (memory.conversations).
@@ -702,6 +746,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with mcp_server.run_session_manager():
         yield
 
+    # Chat turns still being answered as the app stops: each is saved with a
+    # "restarted" reply at the next start (memory/turns_in_flight.py).
+    turns_in_flight.stopping()
+    if still := turns_in_flight.running():
+        logging.getLogger("openexecutive").warning(
+            "Stopping with %d chat turn(s) still being answered", still,
+        )
+
     # Shut Discord down FIRST so the gateway stops accepting new events before
     # we tear down email_poller/scheduler/resumer that handlers might call into.
     # Bounded timeout: discord.py's close handshake can stall during a reconnect,
@@ -870,7 +922,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Open Executive API",
         description="AI-powered virtual executive team",
-        version="0.7.8",  # x-release-please-version
+        version="0.8.1",  # x-release-please-version
         lifespan=lifespan,
     )
 
@@ -997,17 +1049,27 @@ def create_app() -> FastAPI:
     app.include_router(contacts.router, tags=["people"])
     app.include_router(chat_directory.router, tags=["people"])
     app.include_router(today.router, tags=["today"])
+    app.include_router(take_on.router, tags=["today"])
     app.include_router(scheduled.router, tags=["scheduled"])
     app.include_router(schedule.router, tags=["schedule"])
     app.include_router(executive.router, tags=["executive"])
     app.include_router(workspace.router, tags=["workspace"])
     app.include_router(notifications.router, tags=["notifications"])
     app.include_router(watchlist.router, tags=["watchlist"])
+    # A website's own icon, for the "What I did" timeline's site steps.
+    from openexecutive.api.routes import favicon as favicon_route
+
+    app.include_router(favicon_route.router, tags=["chat"])
     # The browser extension's relay: steps the Executive takes in the
     # person's own browser (browser.relay).
     from openexecutive.api.routes import browser as browser_route
 
     app.include_router(browser_route.router, tags=["browser"])
+    # The person's own texts, through Google Messages in their browser
+    # (delegation.texts).
+    from openexecutive.api.routes import texts as texts_route
+
+    app.include_router(texts_route.router, tags=["delegation"])
     app.include_router(google_chat_router, tags=["google-chat"])
     app.include_router(telegram_router, tags=["telegram"])
     app.include_router(slack_events_router, tags=["slack"])

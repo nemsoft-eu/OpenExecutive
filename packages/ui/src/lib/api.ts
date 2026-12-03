@@ -1,4 +1,5 @@
 import { cardDetail, cardDetails, type CardDetail } from "@/lib/cardDetails";
+import { yesWord } from "@/lib/cardWords";
 import type { AlertApproval } from "@/lib/approvals";
 import { deviceTimeZone } from "@/lib/timeZone";
 import type { AnswerSources } from "@/lib/answerSources";
@@ -31,6 +32,19 @@ export interface ActionTaken {
   // A draft written as you (ghostwrite_email): the chat shows it under the
   // message with a Send button.
   draft?: ChatDraft;
+  // The step may not have happened (a text the browser couldn't confirm).
+  unsure?: boolean;
+  // The step is on its way, not confirmed yet (a text its browser hasn't
+  // sent): a later line in the chat says how it went.
+  pending?: boolean;
+  // That later line's own chip when the step didn't go: never shown, it only
+  // ties the line to its step by `send_id`.
+  failed?: boolean;
+  // The text a chip is about (send_text), shared by the step's chip and the
+  // line saying how it went.
+  send_id?: number;
+  // The step is booked for later (a text), not done yet.
+  booked?: boolean;
 }
 
 export interface ChatDraft {
@@ -188,6 +202,18 @@ export interface SourcesEvent extends AnswerSources {
   session_id?: string;
 }
 
+// What the turn has done so far, sent whole each time it changes; the last
+// one (done: true) is saved with the reply (lib/turnTimeline.ts).
+export interface TimelineEvent {
+  type: "timeline";
+  session_id?: string;
+  task?: string;
+  seconds?: number;
+  done?: boolean;
+  steps?: unknown[];
+  reads?: string[];
+}
+
 // The running turn took messages the user sent while it worked (POST
 // /chat/add), named by the ids the client gave them.
 export interface MessageAdded {
@@ -277,6 +303,7 @@ export type StreamItem =
   | FormPatch
   | Activity
   | SourcesEvent
+  | TimelineEvent
   | MessageAdded
   | HandingOver
   | HeldStepsEvent
@@ -306,6 +333,9 @@ export interface StreamChatOptions {
   // approves it as its own button does, and this turn carries on from there
   // (`input`: the card's changed fields). JSON route only.
   approveCard?: { id: number; input?: Record<string, string> };
+  // A new chat started inside one of the caller's focus areas: the server
+  // files it there, so its first turn already reads the area.
+  focusAreaId?: number;
   // Safety net only. The normal stop path leaves the stream open and lets the
   // server wind down and send `stopped` + `done`; this aborts the fetch
   // outright if that never arrives.
@@ -327,6 +357,7 @@ export async function* streamChat(
     if (sessionId) form.append("session_id", sessionId);
     form.append("committee_review", String(committeeReview));
     if (opts?.clientTurnId) form.append("client_turn_id", opts.clientTurnId);
+    if (opts?.focusAreaId) form.append("focus_area_id", String(opts.focusAreaId));
     for (const file of files) form.append("files", file, file.name);
     response = await fetch(`${API_BASE}/chat/upload`, {
       method: "POST",
@@ -346,6 +377,7 @@ export async function* streamChat(
         memory_text: opts?.memoryText ?? undefined,
         approve_card: opts?.approveCard?.id ?? undefined,
         approve_input: opts?.approveCard?.input ?? undefined,
+        focus_area_id: opts?.focusAreaId ?? undefined,
       }),
       signal: opts?.signal,
     });
@@ -410,6 +442,22 @@ async function* sseData<T>(response: Response): AsyncGenerator<T> {
 export interface VoiceStatus {
   available: boolean;
   max_seconds: number;
+}
+
+// A long Python job still running in a chat (workflows/python_job_later.py).
+export type RunningJob = { label: string; started_at: string };
+
+// The long jobs running in a chat; null when it can't be read just now (a
+// deploy, a dropped connection), which is not the same as none.
+export async function getRunningJobs(sessionId: string): Promise<RunningJob[] | null> {
+  try {
+    const res = await fetch(`${API_BASE}/python-jobs/running?session_id=${encodeURIComponent(sessionId)}`);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { jobs?: RunningJob[] };
+    return Array.isArray(body.jobs) ? body.jobs : null;
+  } catch {
+    return null;
+  }
 }
 
 // Whether the chat mic can turn speech into words here. Null when the
@@ -787,6 +835,8 @@ export interface CompanyDoc {
   source?: "upload";
   /** The domain the upload was indexed under ("general" when untagged). */
   domain?: string | null;
+  /** Who added it, when known. */
+  added_by?: string | null;
 }
 
 export async function listDocuments(): Promise<CompanyDoc[]> {
@@ -796,11 +846,14 @@ export async function listDocuments(): Promise<CompanyDoc[]> {
   return data.documents;
 }
 
-export async function deleteDocument(filename: string): Promise<void> {
+/** `earlier_id` is null when no copy could be kept (a full disk). */
+export async function deleteDocument(filename: string): Promise<{ earlier_id: string | null }> {
   const res = await fetch(`${API_BASE}/documents/${encodeURIComponent(filename)}`, {
     method: "DELETE",
   });
   if (!res.ok) throw new Error("Failed to delete document");
+  const data = await res.json().catch(() => ({}));
+  return { earlier_id: typeof data.earlier_id === "string" ? data.earlier_id : null };
 }
 
 export interface CompanyDocContent {
@@ -812,6 +865,56 @@ export async function getDocument(filename: string): Promise<CompanyDocContent> 
   const res = await fetch(`${API_BASE}/documents/${encodeURIComponent(filename)}`);
   if (!res.ok) throw new Error("Failed to fetch document content");
   return res.json();
+}
+
+/** A document someone replaced with a new version or removed, kept so it can be put back. */
+export interface EarlierDoc {
+  id: string;
+  filename: string;
+  how: "replaced" | "removed";
+  /** Who replaced or removed it. */
+  by: string | null;
+  /** When (ISO). */
+  at: string | null;
+  /** Who first added it. */
+  added_by: string | null;
+  size_bytes: number | null;
+}
+
+export async function listEarlierDocuments(): Promise<EarlierDoc[]> {
+  const res = await fetch(`${API_BASE}/documents/earlier`);
+  if (!res.ok) throw new Error("Failed to list earlier copies");
+  const data = await res.json();
+  return data.earlier;
+}
+
+export async function getEarlierDocument(id: string): Promise<CompanyDocContent> {
+  const res = await fetch(`${API_BASE}/documents/earlier/${encodeURIComponent(id)}`);
+  if (!res.ok) throw new Error("Failed to fetch the earlier copy");
+  return res.json();
+}
+
+export async function deleteEarlierDocument(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/documents/earlier/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) throw new Error("Failed to delete the earlier copy");
+}
+
+export async function putBackEarlierDocument(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/documents/earlier/${encodeURIComponent(id)}/put-back`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const data = await res.json();
+      if (typeof data?.detail === "string") detail = data.detail;
+    } catch {
+      // not JSON
+    }
+    throw new Error(detail || "Failed to put the earlier copy back");
+  }
 }
 
 // --- Connected sources (Google Drive, OneDrive, Notion) ----------------------
@@ -1204,6 +1307,9 @@ export interface SessionSummary {
   snippet?: string;
   /** Set only while the owner has it pinned; pinned chats list first. */
   pinned_at?: string;
+  /** Plain list only: how many of the Executive's messages came since the
+   *  caller last opened it (a report back); absent when none. */
+  unread?: number;
   /** A chat someone else shared with the caller: they write in it with its
    * owner, who alone renames, pins, shares or deletes it. */
   shared_with_you?: boolean;
@@ -1213,6 +1319,12 @@ export interface SessionSummary {
   shared_at?: string;
   /** The owner's topic this chat is filed under; absent when none. */
   topic_id?: number;
+  /** Read by id only: whether a turn is answering in it now. Nothing saved
+   *  and not answering means its turn was lost before it was saved. */
+  answering?: boolean;
+  /** Read by id: where this chat came from, and where its messages went. */
+  carried_from?: CarriedFrom;
+  moved_out?: MovedOut[];
 }
 
 /** One of the caller's chat topics (the Topic view on Chats). */
@@ -1227,6 +1339,60 @@ export interface ChatTopic {
   area?: string;
   /** When its newest chat was last active. */
   updated_at?: string;
+  /** The caller made it a focus area: it stays with no chat in it, and its
+   *  chats read its notes, documents and people. */
+  focus?: boolean;
+}
+
+/** One of the caller's focus areas, as its page shows it. */
+export interface FocusArea {
+  id: number;
+  name: string;
+  focus: boolean;
+  notes: string;
+  /** Company documents on it; `missing` when one is no longer in Knowledge. */
+  files: { filename: string; missing: boolean }[];
+  people: { id: number; name: string; role?: string }[];
+  chat_count: number;
+}
+
+/** The caller's focus areas, in their Chats page order. Files no older chat. */
+export async function listFocusAreas(): Promise<ChatTopic[]> {
+  const res = await fetch(`${API_BASE}/sessions/focus-areas`);
+  if (!res.ok) throw new Error("Failed to list focus areas");
+  return (await res.json()).areas;
+}
+
+/** Make a focus area. A topic of that name becomes one, chats and all. */
+export async function createFocusArea(name: string, notes = ""): Promise<FocusArea> {
+  const res = await fetch(`${API_BASE}/sessions/focus-areas`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, notes }),
+  });
+  if (!res.ok) throw await sessionError(res, "Couldn't make this focus area.");
+  return res.json();
+}
+
+export async function getFocusArea(id: number): Promise<FocusArea> {
+  const res = await fetch(`${API_BASE}/sessions/focus-areas/${id}`);
+  if (!res.ok) throw await sessionError(res, "Couldn't open this focus area.");
+  return res.json();
+}
+
+/** Change a focus area. `files` and `people` replace the whole list;
+ *  `focus: false` makes it a plain topic again (its chats stay). */
+export async function updateFocusArea(
+  id: number,
+  patch: { name?: string; notes?: string; files?: string[]; people?: number[]; focus?: boolean },
+): Promise<FocusArea> {
+  const res = await fetch(`${API_BASE}/sessions/focus-areas/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw await sessionError(res, "Couldn't save this focus area.");
+  return res.json();
 }
 
 /** The caller's topics; `organizing` while older chats are still being filed. */
@@ -1292,6 +1458,18 @@ export async function listSessions(): Promise<SessionSummary[]> {
   return res.json();
 }
 
+/** How many of the caller's own chats have a reply they haven't opened:
+ * the Chats badge. Opening a chat (`getSessionMessages`) clears it. */
+export async function getUnreadChats(): Promise<number> {
+  const res = await fetch(`${API_BASE}/sessions/unread`);
+  if (!res.ok) throw new Error("Failed to load unread chats");
+  const body = (await res.json()) as { chats?: number };
+  return typeof body.chats === "number" ? body.chats : 0;
+}
+
+/** Fired after a chat is opened, so the Chats badge reads again now. */
+export const CHATS_READ_EVENT = "oe:chats-read";
+
 /** The caller's own chats whose title or messages contain `query`. */
 export async function searchSessions(query: string, signal?: AbortSignal): Promise<SessionSummary[]> {
   const res = await fetch(`${API_BASE}/sessions?q=${encodeURIComponent(query)}`, { signal });
@@ -1299,10 +1477,45 @@ export async function searchSessions(query: string, signal?: AbortSignal): Promi
   return res.json();
 }
 
-export async function getSessionMessages(sessionId: string): Promise<ChatMessage[]> {
-  const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages`);
+/** Ask the Executive in a chat answered on the server, to the end, whether or
+ * not anyone stays to watch (POST /chat/background). `sessionId` carries on in
+ * that chat of the caller's (an answer to what it asked); the chat it runs in
+ * comes back. */
+export async function startBackgroundChat(message: string, sessionId?: string): Promise<string> {
+  const res = await fetch(`${API_BASE}/chat/background`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(sessionId ? { message, session_id: sessionId } : { message }),
+  });
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === "string") detail = body.detail;
+    } catch {
+      /* no body */
+    }
+    throw new Error(detail || "Couldn't start that. Try again.");
+  }
+  const body = await res.json();
+  if (typeof body?.session_id !== "string") throw new Error("Couldn't start that. Try again.");
+  return body.session_id;
+}
+
+/** A chat's messages. Reading them marks the chat read for the caller (the
+ * Chats badge), unless `peek`: a page only checking on a chat leaves it new.
+ * `reply`: the page shows only that reply, so only it is marked read. */
+export async function getSessionMessages(
+  sessionId: string,
+  { peek = false, reply }: { peek?: boolean; reply?: number } = {},
+): Promise<ChatMessage[]> {
+  const query = peek ? "?read=false" : reply !== undefined ? `?reply=${reply}` : "";
+  const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/messages${query}`);
   if (!res.ok) throw new Error("Failed to load session messages");
-  return res.json();
+  const messages = (await res.json()) as ChatMessage[];
+  // Reading the chat marked it read on the server: the badge reads again.
+  if (!peek && typeof window !== "undefined") window.dispatchEvent(new Event(CHATS_READ_EVENT));
+  return messages;
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
@@ -1541,6 +1754,10 @@ export interface ChatMessage {
   // analysis it left out — from the stream's `sources` event, and persisted
   // to `chat_messages.sources` so a reloaded chat still shows it.
   sources?: AnswerSources;
+  // Assistant rows only: what the reply did, step by step, from the stream's
+  // last `timeline` event or `chat_messages.steps` on reload. Read with
+  // lib/turnTimeline.ts timelineFrom.
+  steps?: unknown;
   // Assistant rows only: the persisted row id (from the stream's `done`
   // event, or from a reloaded session) and any 👍/👎 on it. The id is what
   // lets the reply be rated.
@@ -2160,9 +2377,10 @@ export interface TrainingLearned {
 }
 
 // In training and Learn from my edits (delegation/training.py). `training`:
-// nothing goes out as you on its own, on any Approvals level, until you tick
-// "Send to them on its own next time" on a card; `drafts`: a draft you change
-// before sending is kept as how you write to that person.
+// the company's one In training switch, read only here (it changes on
+// Approvals, PUT /take-the-lead): nothing goes out as you on its own until you
+// tick "Send to them on its own next time" on a card; `drafts`: a draft you
+// change before sending is kept as how you write to that person.
 export interface Training {
   training: boolean;
   drafts: boolean;
@@ -2390,6 +2608,103 @@ export async function getDelegation(signal?: AbortSignal): Promise<DelegationSet
 }
 
 // ---------------------------------------------------------------------------
+// Delegate → As you → Texts (/delegation/texts): the caller's own texts,
+// read and sent through Google Messages in their browser.
+// ---------------------------------------------------------------------------
+
+export type Texts = {
+  /** False while texts are turned off here: the setting isn't shown. */
+  available: boolean;
+  enabled: boolean;
+  /** Google Messages is paired with their phone, as their browser last said. */
+  paired: boolean;
+  seen_at: string | null;
+  /** Their browser is asking for texts to send now (Chrome is open). */
+  connected: boolean;
+  conversations: number;
+};
+
+// null when this viewer can't have it (403) or the backend predates it (404).
+export async function getTexts(signal?: AbortSignal): Promise<Texts | null> {
+  const res = await fetch(`${API_BASE}/delegation/texts`, { signal, cache: "no-store" });
+  if (res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw await delegationError(res, "Couldn't load Texts.");
+  return res.json();
+}
+
+/** Sent on window when someone turns their Texts on or off, so the menu follows. */
+export const TEXTS_CHANGED_EVENT = "oe:texts-changed";
+
+export type TextThread = {
+  id: string;
+  who: string;
+  number: string;
+  is_group: boolean;
+  at: string;
+  /** The Executive's own line on what it did about it, or "". */
+  note: string;
+  /** How its latest text here went; "read" when it sent none. */
+  status: "read" | "sending" | "sent" | "failed" | "unsure";
+  /** The latest texts, oldest first. `sender` is "" for the person's own. */
+  texts: { sender: string; text: string; outgoing: boolean; at: string }[];
+};
+
+export type TextThreads = { enabled: boolean; conversations: TextThread[] };
+
+// null when this viewer can't have it (403) or the backend predates it (404).
+export async function getTextThreads(signal?: AbortSignal): Promise<TextThreads | null> {
+  const res = await fetch(`${API_BASE}/delegation/texts/conversations`, { signal, cache: "no-store" });
+  if (res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw await delegationError(res, "Couldn't load your texts.");
+  return res.json();
+}
+
+/** A text booked for later that hasn't gone: the Texts page's Coming up. */
+export type BookedText = {
+  id: number;
+  /** Who it is to, in words, and their number when it is to one. */
+  who: string;
+  number: string;
+  text: string;
+  /** When it goes (ISO). */
+  at: string;
+};
+
+export async function getBookedTexts(signal?: AbortSignal): Promise<BookedText[]> {
+  const res = await fetch(`${API_BASE}/delegation/texts/booked`, { signal, cache: "no-store" });
+  if (res.status === 403 || res.status === 404) return [];
+  if (!res.ok) throw await delegationError(res, "Couldn't load your booked texts.");
+  return (await res.json()).booked as BookedText[];
+}
+
+/** Move a booked text to `at` (now or earlier sends it now). */
+export async function moveBookedText(id: number, at: Date): Promise<BookedText> {
+  const res = await fetch(`${API_BASE}/delegation/texts/booked/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ at: at.toISOString() }),
+  });
+  if (!res.ok) throw await delegationError(res, "Couldn't change the time.");
+  return res.json();
+}
+
+/** Cancel a booked text: it never goes. */
+export async function cancelBookedText(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/delegation/texts/booked/${id}`, { method: "DELETE" });
+  if (!res.ok) throw await delegationError(res, "Couldn't cancel it.");
+}
+
+export async function updateTexts(enabled: boolean): Promise<Texts> {
+  const res = await fetch(`${API_BASE}/delegation/texts`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) throw await delegationError(res, "Couldn't save Texts.");
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
 // Settings → Notifications: the caller's own quiet hours, digest or instant,
 // and urgent things through (/notifications/settings).
 // ---------------------------------------------------------------------------
@@ -2570,6 +2885,8 @@ export interface ReflectionState {
    * they were used on each surface. */
   learned_this_week?: number;
   used_this_week?: Partial<Record<LessonSurface, number>>;
+  /** Replies a live lesson listed here reached that were then graded fine, each once. */
+  went_right?: number;
 }
 
 /** The caller's misses and weekly counts; null when there is nothing for
@@ -2714,7 +3031,7 @@ export async function removeTrainingLearned(id: number): Promise<DelegationSetti
 }
 
 // In training, or Learn from my edits, on or off.
-export async function setTraining(update: { training?: boolean; drafts?: boolean }): Promise<DelegationSettings> {
+export async function setTraining(update: { drafts?: boolean }): Promise<DelegationSettings> {
   const res = await fetch(`${API_BASE}/delegation/training`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -3823,6 +4140,27 @@ export async function getArtifact(id: string): Promise<ArtifactDetail> {
   const res = await fetch(`${API_BASE}/artifacts/${encodeURIComponent(id)}`);
   if (!res.ok) throw new Error("Failed to load artifact");
   return res.json();
+}
+
+/** The reader opened a card that is only to know (`view.clears_on_open`):
+ *  it is read, and the next load has it in Tidied up with Undo
+ *  (POST /alerts/{id}/seen). Best effort: the card still has Got it. */
+export async function markCardSeen(alertId: number): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/alerts/${alertId}/seen`, { method: "POST" });
+  } catch {
+    // It stays until Got it; nothing for the reader to do.
+  }
+}
+
+/** The document's page was opened: its Needs you card leaves the board
+ *  (POST /artifacts/{id}/opened). Best effort: the page shows either way. */
+export async function markArtifactOpened(id: string): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/artifacts/${encodeURIComponent(id)}/opened`, { method: "POST" });
+  } catch {
+    // The card stays until Skip; nothing for the reader to do.
+  }
 }
 
 export async function archiveArtifact(id: string): Promise<void> {
@@ -5140,6 +5478,10 @@ export interface Person {
   id: number;
   full_name: string;
   role: string;
+  // Where they work, apart from the role.
+  company?: string;
+  // Who they are to the owner ("Wife", "Accountant"), apart from the role.
+  relationship?: string;
   is_principal: boolean;
   kind: PersonKind;
   department_slugs: string[];
@@ -5179,6 +5521,8 @@ export async function listPeople(opts: { includeContacts?: boolean } = {}): Prom
 export interface PeopleViewer {
   person_id: number | null;
   is_principal: boolean;
+  /** May change administration (People, the company profile). */
+  can_administer: boolean;
 }
 
 export async function getPeopleViewer(): Promise<PeopleViewer> {
@@ -5195,12 +5539,12 @@ export interface ContactChange {
   id: number;
   person_id: number | null;
   action: "add" | "update";
-  field: "contact" | "full_name" | "role" | "email_alias" | DetailKind;
+  field: "contact" | "full_name" | "role" | "relationship" | "email_alias" | DetailKind;
   email: string;
   full_name: string;
   old_value: string;
   new_value: string;
-  reason: "emailed" | "met" | "wrote" | "asked" | "from_line" | "signature";
+  reason: "emailed" | "met" | "wrote" | "asked" | "called" | "told" | "from_line" | "signature";
   evidence: number;
   status: "applied" | "suggested" | "undone" | "dismissed";
   seen: boolean;
@@ -5374,6 +5718,8 @@ export async function createPerson(body: PersonCreate): Promise<Person> {
 export interface PersonPatch {
   full_name?: string;
   role?: string;
+  company?: string;
+  relationship?: string;
   kind?: PersonKind;
   email?: string | null;
   // The full list; replaces the current one.
@@ -5463,7 +5809,38 @@ export async function declineRosterRequest(id: number): Promise<void> {
 export async function archivePerson(id: number): Promise<void> {
   const res = await fetch(`${API_BASE}/people/${id}/archive`, { method: "POST" });
   if (res.status === 403) throw new Error(PEOPLE_PRINCIPAL_ONLY);
-  if (!res.ok) throw new Error(`Failed to archive person: ${res.statusText}`);
+  if (!res.ok) throw new Error(`Couldn't delete them: ${res.statusText}`);
+}
+
+/** Delete `id` and move its addresses, contact details and any role,
+ *  company or relationship the other lacks onto `intoId`. */
+export async function mergePerson(id: number, intoId: number): Promise<Person> {
+  const res = await fetch(`${API_BASE}/people/${id}/merge`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ into_person_id: intoId }),
+  });
+  if (res.status === 403) throw new Error(PEOPLE_PRINCIPAL_ONLY);
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : `Couldn't merge them: ${res.statusText}`);
+  }
+  return res.json();
+}
+
+export interface LikelySame {
+  id: number;
+  full_name: string;
+}
+
+/** Who `id` is probably a duplicate of, best first. */
+export async function getLikelySame(id: number): Promise<LikelySame[]> {
+  try {
+    const res = await fetch(`${API_BASE}/people/${id}/likely-same`);
+    return res.ok ? await res.json() : [];
+  } catch {
+    return [];
+  }
 }
 
 // Attunement — open loops: things a person committed to or was asked for in
@@ -5937,9 +6314,30 @@ export interface CardOption {
 export interface CardLine {
   who: "you" | "me";
   text: string;
+  // "working" while the Executive is still answering this line (its text is
+  // empty until then); "failed" when it ended without an answer.
+  state?: "" | "working" | "failed";
+  // The reader's own chat the answer was worked out in ("See what I did").
+  session_id?: string | null;
+}
+
+// One thing a watch found that the card was made from, and its link ("" when
+// it has none).
+export interface CardFind {
+  title: string;
+  url: string;
+}
+
+// Why the reader is getting a card, from the ask that made it
+// (briefing.card_view.CardWhy): "You asked for it in chat: “…”".
+// `session_id` is the reader's own chat it came from ("" when none to open).
+export interface CardWhy {
+  text: string;
+  session_id: string;
 }
 
 export interface CardView {
+  why?: CardWhy | null;
   kind: "new_sender" | "lead" | "held" | "ask" | "rerun" | "document" | "signal" | "decision" | "proposal";
   panel: "" | "new_sender" | "lead" | "held";
   routed_to: string;
@@ -5961,6 +6359,8 @@ export interface CardView {
   // "Or tell me…": the person can say anything on the card (sayOnCard).
   tell_me: boolean;
   turns: CardLine[];
+  // What a watch found for the card, each with its link.
+  finds?: CardFind[];
   waiting_because: string;
   radar: string;
   review: { title: string; text: string; tone: CardTone } | null;
@@ -5969,6 +6369,8 @@ export interface CardView {
   tags: CardChip[];
   document: boolean;
   reviewed: string;
+  /** Only to know: opening it reads it (`markCardSeen`). */
+  clears_on_open?: boolean;
   buttons: CardButton[];
   // A held step's card opens with these (orchestrator.card_details.top):
   // empty on every other card. Read with heldCardTop.
@@ -6034,6 +6436,15 @@ export interface FirstWeekCard {
   brief_tomorrow: boolean;
 }
 
+/** Home's First look card: still reading the caller's newly connected mail,
+ * or the few lines it learned from it. Only ever the caller's own. */
+export interface FirstLookCard {
+  reading: boolean;
+  lines: string[];
+  more: string[];
+  finished_at: string | null;
+}
+
 export interface NarrativePoint {
   text: string;
   // When the point first appeared today (ISO UTC).
@@ -6067,11 +6478,12 @@ export interface PointSource {
 // viewer approved (`kind` "approval", one row per card, its status changing
 // in place) or something the Executive did on its own in the last day.
 // One line of Home's Following up (GET /today `watching`): a follow-up it
-// will send (`action:<id>`) or standing work (`job:<id>`), what it does
+// will send (`action:<id>`), a text or call the reader booked to go later
+// (`booked:<booking>`) or standing work (`job:<id>`), what it does
 // next and when. Stop ends that one thing (POST /today/watching/stop).
 export interface WatchingItem {
   key: string;
-  kind: "follow_up" | "standing_job";
+  kind: "follow_up" | "booked" | "standing_job";
   title: string;
   detail: string;
   at: string | null;
@@ -6144,9 +6556,11 @@ export interface DoneRow {
   alert_id?: number | null;
   approval_id?: number | null;
   artifact_id?: string | null;
-  // Whose name it went out in: "Sent as you", "Sent as <Executive>", "Done
-  // as <Executive>". "" when the title says it.
-  as_tag?: string;
+  // Where what it sent went out from, read after "From": "your mailbox",
+  // "your phone", "<Executive>’s mailbox". "" when it sent nothing.
+  sent_from?: string;
+  // The reader said yes to it first.
+  approved?: boolean;
 }
 
 /** Home's Done for you on its own (GET /today/done), for the screens that
@@ -6244,6 +6658,7 @@ export interface Today {
   // card shows instead of a quiet day. Optional for older API builds.
   first_week?: boolean;
   first_week_card?: FirstWeekCard | null;
+  first_look?: FirstLookCard | null;
   // What waits on the reader on other pages (watch suggestions, …): one row
   // each in Needs you. Optional for older API builds.
   waiting_elsewhere?: WaitingElsewhereItem[];
@@ -6280,6 +6695,22 @@ export async function markTodaySeen(): Promise<string | null> {
   if (!res.ok) return null;
   const body = (await res.json()) as { seen_at?: string };
   return body.seen_at ?? null;
+}
+
+// What First look kept from your own mail, whether or not its Home card was
+// closed. Null when nothing is kept.
+export async function getFirstLook(): Promise<FirstLookCard | null> {
+  const res = await fetch(`${API_BASE}/today/first-look`);
+  if (!res.ok) return null;
+  return (await res.json()) as FirstLookCard | null;
+}
+
+// Got it on the First look card (it leaves Home), or Forget this (the summary
+// lines are dropped too). True when it is settled.
+export async function settleFirstLook(how: "dismiss" | "forget"): Promise<boolean> {
+  // Any OK answer settles it: "false" only means another tab or page already did.
+  const res = await fetch(`${API_BASE}/today/first-look/${how}`, { method: "POST" });
+  return res.ok;
 }
 
 // The owner cleared a Right now row: gone until something newer lands on it.
@@ -6602,7 +7033,9 @@ export interface WatchlistItem {
 export interface WatchNoise {
   recent_alerts: number;
   recent_dismissed: number;
-  /** At least 6 of the last 8 were dismissed: ask whether to make it quieter. */
+  /** Cards that expired without being opened. Each counts as half a dismissal. */
+  recent_expired_unread?: number;
+  /** At least 6 of the last 8 were dismissed (an unopened one counts half): ask whether to make it quieter. */
   noisy: boolean;
 }
 
@@ -6916,6 +7349,21 @@ export interface SayResult {
   approval: AlertApproval | null;
   // Other cards a correction to a watch closed with this one.
   closed_alert_ids?: number[];
+  /** They asked to stop the watch, and it is now off. */
+  stopped?: boolean;
+  /** They asked something or asked for something now: the Executive is
+   * answering on the card (its last line is "working"; getCard follows it). */
+  talking?: boolean;
+}
+
+// One card as Needs you shows it to the caller, their conversation on it
+// included; null once it was answered or closed. Follows a talk on the card.
+export async function getCard(alertId: number): Promise<ProposalItem | null> {
+  const res = await fetch(`${API_BASE}/alerts/${alertId}/card`);
+  // Gone, or no longer theirs to see: the same as a closed card.
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error("Couldn't load the card.");
+  return res.json();
 }
 
 // "Or tell me…" on any card: an answer, "ask Dan instead", "yes, send it
@@ -7003,14 +7451,17 @@ export async function approveDecision(
   return res.json();
 }
 
+/** `keepalive` lets the request finish while the page is closing. */
 export async function rejectDecision(
   id: number,
   reason = "",
+  opts: { keepalive?: boolean } = {},
 ): Promise<DecisionInstance> {
   const res = await fetch(`${API_BASE}/decisions/${id}/reject`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ reason }),
+    keepalive: opts.keepalive,
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -7405,6 +7856,11 @@ export interface ApprovalsWeek {
   because_count: number;
   because: string;
   items: ApprovalsWaited[];
+  // The same, split by side (absent from an older server).
+  went_as_you?: number;
+  went_as_me?: number;
+  waited_as_you?: number;
+  waited_as_me?: number;
 }
 
 export interface ApprovalsOffer {
@@ -7477,6 +7933,14 @@ export interface HeldCardTop {
   waits: string;
   // The title, naming the file it works on; "" when not known.
   title: string;
+  // The stack it sits in on Home's For you ("text", "email"; "" for none),
+  // and the words it would send, in one line, for that stack's row.
+  stack: "" | "text" | "email";
+  says: string;
+  // The row shows all of it (a short text), so its yes may sit on the row.
+  quick: boolean;
+  // The yes button's words ("Send"), the same on a row as on the open card.
+  yes: string;
 }
 
 export function heldCardTop(raw: unknown): HeldCardTop | null {
@@ -7487,6 +7951,10 @@ export function heldCardTop(raw: unknown): HeldCardTop | null {
     started: String(t.started ?? ""),
     waits: String(t.waits ?? ""),
     title: String(t.title ?? ""),
+    stack: t.stack === "text" || t.stack === "email" ? t.stack : "",
+    says: String(t.says ?? ""),
+    quick: t.quick === "yes",
+    yes: yesWord(t.yes),
   };
 }
 
@@ -7515,6 +7983,8 @@ export interface LeadCardPayload {
   // Goes rules that would let this exact step go next time (the card's
   // "Next time" box, take_the_lead.rule_offers); raw, read by parseOffers.
   offers: unknown;
+  // What its yes button says ("Send", "Call", "Do it").
+  yes: string;
 }
 
 function saidInput(payload: { said_input?: unknown }): Record<string, string> {
@@ -7569,6 +8039,7 @@ export async function getLeadCard(id: number, signal?: AbortSignal): Promise<Lea
     said: saidInput(payload),
     mayChange: payload.may_change !== false,
     offers: payload.offers,
+    yes: yesWord(payload.yes),
   };
 }
 
@@ -7592,6 +8063,8 @@ export interface HeldActionPayload {
   mayChange: boolean;
   // Goes rules that would let it go next time (parseOffers).
   offers: unknown;
+  // What its yes button says ("Send", "Call", "Do it").
+  yes: string;
 }
 
 export async function getHeldAction(id: number, signal?: AbortSignal): Promise<HeldActionPayload> {
@@ -7613,6 +8086,7 @@ export async function getHeldAction(id: number, signal?: AbortSignal): Promise<H
     said: saidInput(payload),
     mayChange: payload.may_change !== false,
     offers: payload.offers,
+    yes: yesWord(payload.yes),
   };
 }
 
@@ -7765,6 +8239,8 @@ export interface WorkedOutFigure {
   as_of: string | null;
   private: boolean;
   created_at: string;
+  /** Which part of their life it is from: a section on the Memories page. */
+  life?: "work" | "personal";
 }
 
 /** The caller's figures, newest first; null for someone with none to keep
@@ -7778,7 +8254,7 @@ export async function listWorkedOut(): Promise<WorkedOutFigure[] | null> {
 
 export async function editWorkedOut(
   id: number,
-  patch: { subject?: string; figure?: string; source?: string },
+  patch: { subject?: string; figure?: string; source?: string; life?: "work" | "personal" },
 ): Promise<WorkedOutFigure> {
   const res = await fetch(`${API_BASE}/memories/worked-out/${id}`, {
     method: "PATCH",
@@ -7892,4 +8368,51 @@ export async function getBrowserStarters(signal?: AbortSignal): Promise<string[]
   const res = await fetch(`${API_BASE}/browser/starters`, { cache: "no-store", signal });
   if (!res.ok) throw new Error("Failed to load browser suggestions");
   return ((await res.json()) as { starters: string[] }).starters;
+}
+
+/** The chat this one was moved out of when the talk changed topic: its id
+ *  and title (absent once deleted), the background carried over, and the
+ *  move's id for Undo. */
+export interface CarriedFrom {
+  move_id: number;
+  session_id?: string;
+  title?: string;
+  summary: string;
+}
+
+/** Messages this chat moved into a new chat, shown after reply
+ *  `after_message_id` (0: at the top). */
+export interface MovedOut {
+  move_id: number;
+  session_id: string;
+  title: string;
+  after_message_id: number;
+  message_count: number;
+  moved_at: string;
+}
+
+export interface MovedChat {
+  session_id: string;
+  title: string;
+  move_id: number;
+  message_count: number;
+}
+
+/** Move the turn answered by `fromReplyId`, and everything after it, into a
+ *  new chat. */
+export async function moveToNewChat(sessionId: string, fromReplyId: number): Promise<MovedChat> {
+  const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/move`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ from_reply_id: fromReplyId }),
+  });
+  if (!res.ok) throw await sessionError(res, "Couldn't move these messages.");
+  return (await res.json()) as MovedChat;
+}
+
+/** Put moved messages back; returns the chat they went back to. */
+export async function undoChatMove(moveId: number): Promise<string> {
+  const res = await fetch(`${API_BASE}/sessions/moves/${moveId}/undo`, { method: "POST" });
+  if (!res.ok) throw await sessionError(res, "Couldn't put these messages back.");
+  return ((await res.json()) as { session_id: string }).session_id;
 }

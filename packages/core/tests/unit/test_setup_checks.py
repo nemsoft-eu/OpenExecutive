@@ -241,6 +241,34 @@ async def test_ai_model_without_anthropic_names_the_provider_in_use() -> None:
     assert "OpenRouter" in check.summary
 
 
+async def test_ai_model_on_azure_alone_says_so() -> None:
+    settings = make_settings(
+        ANTHROPIC_API_KEY=None,
+        AZURE_AI_ENDPOINT="https://contoso.services.ai.azure.com",
+        AZURE_AI_API_KEY="azure-resource-key",
+        AZURE_AI_DEPLOYMENTS="claude-sonnet-5-5=sonnet-prod",
+    )
+    check = await check_ai_model(make_snap(settings))
+    assert check.state == "ok"
+    assert check.summary == "Using your Azure deployments instead of Anthropic. This page doesn't test that connection."
+
+
+async def test_ai_model_on_a_cloud_names_it() -> None:
+    settings = make_settings(
+        ANTHROPIC_API_KEY=None, BEDROCK_REGION="us-east-1",
+        BEDROCK_MODELS="claude-sonnet-5-5=global.anthropic.claude-sonnet-5-5-v1:0",
+    )
+    check = await check_ai_model(make_snap(settings))
+    assert check.summary.startswith("Using Amazon Bedrock instead of Anthropic.")
+
+
+async def test_ai_model_on_vendor_keys_names_them() -> None:
+    settings = make_settings(ANTHROPIC_API_KEY=None, GEMINI_API_KEY="gemini-key", XAI_API_KEY="xai-key")
+    check = await check_ai_model(make_snap(settings))
+    assert check.state == "ok"
+    assert check.summary.startswith("Using Google and xAI instead of Anthropic.")
+
+
 # ---------------------------------------------------------------------------
 # Company, owner, the Executive's address, API protection
 # ---------------------------------------------------------------------------

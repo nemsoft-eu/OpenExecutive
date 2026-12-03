@@ -192,6 +192,38 @@ PER_COMPANY_TABLES: tuple[str, ...] = (
     "department_goals",
     department_notes.TABLE,
     "departments",
+    # What the Executive learned from one person's own mail and calendar
+    # (briefing.first_look), and the offers it built from the company's mail
+    # and chats with when it last looked (briefing.take_on).
+    "first_look",
+    "take_on_offers",
+    "take_on_state",
+    "take_on_passes",
+    # Chat topics' files and people, what each person has seen, moves between
+    # chats, and the notes a migration set aside: all keyed on sessions,
+    # topics and person ids (memory.episodic).
+    "chat_topic_files",
+    "chat_topic_people",
+    "chat_seen",
+    "chat_moves",
+    "chat_message_notes_set_aside",
+    # Links between the company's memory items (memory.links). The meta row is
+    # the signature of that derived index, not a one-shot marker: kept while
+    # the links go, it would tell the next company's index it is already built.
+    "memory_things",
+    "memory_links",
+    "memory_links_meta",
+    # A turn's message text, posted back into its session at startup
+    # (memory.turns_in_flight.recover): kept, it would land in the next
+    # company's chat.
+    "turns_in_flight",
+    # Per-person hashes of sentences the model wrote, which exempt that text
+    # from the injection check (orchestrator.known_words); person ids are
+    # reused across companies.
+    "known_words",
+    # Background Python jobs still running: session, person and result text
+    # (workflows.python_job_later).
+    "python_jobs_running",
     # Legacy talent / staff-onboarding tables. Nothing creates or writes these
     # any more, but upgraded installs may still hold them with candidate PII
     # (names, employers, screening summaries, offer comp). The wipe skips a
@@ -232,9 +264,9 @@ COMPANY_INDEPENDENT_TABLES: dict[str, str] = {
         "seed_default_departments reads, and nothing calls that at runtime"
     ),
     DELEGATION_UPGRADES_TABLE: (
-        "markers of Act as me's one-shot upgrades (delegation.schema); emptied, "
-        "_keep_the_old_opt_in would run again and put the next company's people "
-        "In training"
+        "markers of Act as me's one-shot upgrades (delegation.schema). No upgrade "
+        "writes one at present, but a marker is per database file, not per company: "
+        "emptied, a future upgrade would run again over the next company's people"
     ),
     "departments_new": "scratch table of a departments migration, renamed in the same transaction",
     "department_goals_new": "scratch table of a goals migration, renamed in the same transaction",

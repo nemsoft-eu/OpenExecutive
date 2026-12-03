@@ -341,11 +341,10 @@ def test_a_save_files_card_shows_who_else_sees_it_and_saves_on_the_tap(
     # A team member's card can't hold one.
     member = SimpleNamespace(id=2, is_principal=False)
     assert "owner" in str(action_cards.check([{"kind": "save_files", "folder": FOLDER, "files": [{"file": "file:a"}]}], member, now=datetime.now(UTC)))
-    # Never on its own; on the tap it saves the kept copy, in another request.
-    assert asyncio.run(action_cards._do_save_files(stored, tapped=False))["status"] == "failed"
+    # On the tap it saves the kept copy, in another request.
     # Another file kept under the same name before the tap: not what the card showed.
     conversation_files.keep(company.session_id, {"Willow Court 2026 Tax Bill.pdf": b"something else"})
-    got = asyncio.run(action_cards._do_save_files(stored, tapped=True))
+    got = asyncio.run(action_cards._do_save_files(stored))
     assert got["status"] == "failed" and "changed since the card was made" in got["detail"]
     conversation_files.keep(company.session_id, {"Willow Court 2026 Tax Bill.pdf": b"page one"})
     token = current_session.set(Session(unattended=True))
@@ -363,7 +362,7 @@ def test_a_jobs_result_replaces_a_file_of_the_same_name_sent_this_turn(
     company: Session, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with turn_files.bind({"report.csv": b"original", "other.csv": b"other"}):
-        reply = asyncio.run(python_job._keep({"report.csv": b"corrected", "new.csv": b"new"}))
+        reply = asyncio.run(python_job._keep({"report.csv": b"corrected", "new.csv": b"new"}, from_mail=False))
         assert {f["handle"] for f in reply["files"]} == {"file:report.csv", "file:new.csv"}
         assert file_refs.conversation_file("report.csv") == ("report.csv", b"corrected")
         # What a later job in the turn is given too; the rest stay as sent.
@@ -408,13 +407,14 @@ def test_a_save_files_card_refuses_what_it_shouldnt_hold(
     assert "at most" in str(action_cards.check([{"kind": "save_files", "folder": FOLDER, "files": many}], owner, now=now))
     twice = action_cards.check([{"kind": "save_files", "folder": FOLDER, "files": one + one}], owner, now=now)
     assert isinstance(twice, list) and len(twice[0]["input"]["files"]) == 1
-    # Never carried out on its own, whatever the settings.
+    # A folder people outside the team can open is sharing: below Hands-off
+    # it waits for a tap.
     monkeypatch.setattr("openexecutive.delegation.handle_it.get", lambda _pid: SimpleNamespace(enabled=True))
-    monkeypatch.setattr("openexecutive.delegation.handle_it.approvals_hold", lambda: False)
     monkeypatch.setattr("openexecutive.delegation.settings.can_delegate", lambda _p: True)
     monkeypatch.setattr("openexecutive.delegation.settings.is_enabled", lambda _pid: True)
     monkeypatch.setattr("openexecutive.delegation.handle_it.signing_ok", lambda: True)
-    assert action_cards._on_its_own_refusal(owner, twice, now) == "tap_only"
+    monkeypatch.setattr("openexecutive.orchestrator.outside_mode.get_mode", lambda **_: "outsiders")
+    assert action_cards._on_its_own_refusal(owner, twice, now) == "shared"
     # Two files under one name: no card (one would be lost).
     conversation_files.keep(company.session_id, {"x.pdf": b"1", "y.pdf": b"2"})
     same = action_cards.check([{"kind": "save_files", "folder": FOLDER, "files": [
@@ -448,7 +448,7 @@ def test_a_team_only_folder_needs_no_card_and_a_lost_copy_isnt_saved(
     assert "no card needed" in str(asyncio.run(action_cards.describe_save_files(checked, company.session_id)))
     # A kept copy that's gone (a week on): nothing saved, and it says so.
     stored = {"folder": FOLDER, "session_id": company.session_id, "files": [{"file": "file:gone.pdf", "name": "gone.pdf", "kept": "gone.pdf"}]}
-    got = asyncio.run(action_cards._do_save_files(stored, tapped=True))
+    got = asyncio.run(action_cards._do_save_files(stored))
     assert got["status"] == "failed" and "no longer kept" in got["detail"]
 
 
@@ -476,11 +476,11 @@ def test_a_tap_doesnt_save_for_someone_its_card_didnt_show(
     conversation_files.keep(company.session_id, {"a.pdf": b"x"})
     files = [{"file": "file:a.pdf", "name": "a.pdf", "kept": "a.pdf", "sha256": hashlib.sha256(b"x").hexdigest()}]
     shown = {"folder": FOLDER, "session_id": company.session_id, "files": files, "outside": []}
-    out = asyncio.run(action_cards._do_save_files(shown, tapped=True))
+    out = asyncio.run(action_cards._do_save_files(shown))
     assert out["status"] == "failed" and "dana@partner.example" in out["detail"]
     assert not any(n.endswith("create_drive_file") for n, _ in shared_drive[1:])
     shown["outside"] = ["dana@partner.example"]
-    assert asyncio.run(action_cards._do_save_files(shown, tapped=True))["status"] == "done"
+    assert asyncio.run(action_cards._do_save_files(shown))["status"] == "done"
     assert sum(1 for n, _ in shared_drive[1:] if n.endswith("create_drive_file")) == 1
 
 
@@ -611,7 +611,7 @@ def test_files_made_from_mail_hold_a_later_turn_too(
 
 
 def test_a_job_read_after_outside_content_is_not_kept(sandbox: list, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(python_job, "_read_outside_this_turn", lambda: True)
+    monkeypatch.setattr(python_job, "_read_outside_this_turn", lambda turn=None: True)
     out = _job({"code": "1", "save_as": "split_lois", "description": "Split LOIs"})
     assert "not saved" in out["save_error"]
 
@@ -656,7 +656,7 @@ def test_after_a_mail_read_the_card_it_asks_for_can_be_made_and_saves_on_the_tap
         "folder": FOLDER, "files": [{"file": "file:bill.pdf", "name": "", "kept": "", "sha256": ""}],
     }}]
     assert asyncio.run(action_cards.describe_save_files(actions, company.session_id)) is None
-    assert asyncio.run(action_cards._do_save_files(actions[0]["input"], tapped=True))["status"] == "done"
+    assert asyncio.run(action_cards._do_save_files(actions[0]["input"]))["status"] == "done"
     assert [a["folder_id"] for n, a in shared_drive[1:] if n.endswith("create_drive_file")] == [FOLDER]
 
 
@@ -732,7 +732,7 @@ def test_a_tap_doesnt_save_when_drive_stops_saying_who_can_open_the_folder(
     conversation_files.keep(company.session_id, {"a.pdf": b"x"})
     files = [{"file": "file:a.pdf", "name": "a.pdf", "kept": "a.pdf", "sha256": hashlib.sha256(b"x").hexdigest()}]
     stored = {"folder": FOLDER, "session_id": company.session_id, "files": files, "outside": ["dana@partner.example"]}
-    assert asyncio.run(action_cards._do_save_files(stored, tapped=True))["status"] == "failed"
+    assert asyncio.run(action_cards._do_save_files(stored))["status"] == "failed"
     assert not any(n.endswith("create_drive_file") for n, _ in drive[1:])
 
 
@@ -783,6 +783,12 @@ def test_documents_takes_a_file_when_asked_and_without_drive(
     monkeypatch.setattr(save, "storage_for", lambda _g: None)
     docs.mkdir()
     (docs / "LOI.pdf").write_bytes(b"older")
+    from openexecutive.knowledge import doc_record
+
+    company.caller_person_id = 7
+    monkeypatch.setattr(
+        doc_record, "who_for_person", lambda pid: doc_record.Who(person_id=pid, name=f"Person {pid}")
+    )
     conversation_files.keep(company.session_id, {"half.pdf": b"half 1", "scan.png": b"img"})
     assert _save({"file": "file:half.pdf", "folder": FOLDER})["status"] == "no_storage"
     out = _save({"file": "file:half.pdf", "folder": "documents", "name": "LOI"})
@@ -790,6 +796,9 @@ def test_documents_takes_a_file_when_asked_and_without_drive(
     assert out["name"] == "LOI (2).pdf" and (docs / "LOI (2).pdf").read_bytes() == b"half 1"
     assert (docs / "LOI.pdf").read_bytes() == b"older"
     assert ingested[0]["source_name"] == "LOI (2).pdf" and ingested[0]["data"] == b"half 1"
+    # The Documents list names whose turn saved it (knowledge.doc_record).
+    assert doc_record.added_by(docs)["LOI (2).pdf"]["name"] == "Person 7"
+    assert "LOI.pdf" not in doc_record.added_by(docs)
     assert not any(n.endswith("create_drive_file") for n, _ in drive[1:])
     refused = _save({"file": "file:scan.png", "folder": "documents"})
     assert refused["status"] == "failed" and "PDF, Word" in refused["detail"]
@@ -831,3 +840,38 @@ def test_drive_saves_run_a_few_at_once(
     results = [json.loads(r) for r in asyncio.run(all_of_them())]
     assert all(r["status"] == "saved" for r in results)
     assert running["most"] == save.GOOGLE_PARALLEL_SAVES
+
+
+async def test_a_save_waiting_on_an_upload_of_its_name_takes_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A save that picked a name an upload holds waits for the upload, sees
+    its file, and takes "(2)" instead of writing over it."""
+    from openexecutive.knowledge import doc_record
+
+    async def ingest_file(**_kwargs: Any) -> int:
+        return 1
+
+    class Store:
+        COMPANY_COLLECTION = "company_docs"
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+    monkeypatch.setattr("openexecutive.knowledge.loader.ingest_file", ingest_file)
+    monkeypatch.setattr("openexecutive.knowledge.store.ChromaDBStore", Store)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+
+    upload = doc_record.lock_for("plan.pdf")
+    await upload.acquire()
+    saving = asyncio.create_task(file_tools._documents(SimpleNamespace(data=b"saved"), "plan.pdf"))
+    await asyncio.sleep(0.05)
+    assert not saving.done()
+    (docs / "plan.pdf").write_bytes(b"uploaded")
+    upload.release()
+
+    out = await saving
+    assert out["name"] == "plan (2).pdf"
+    assert (docs / "plan.pdf").read_bytes() == b"uploaded"
+    assert (docs / "plan (2).pdf").read_bytes() == b"saved"

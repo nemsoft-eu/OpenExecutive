@@ -234,8 +234,9 @@ class LearnedOut(BaseModel):
 
 
 class TrainingOut(BaseModel):
-    """As you in training (delegation.training): the switch, Learn from my
-    edits, and what it learned."""
+    """As you in training (delegation.training): whether In training is on
+    (the company's one switch, read only here), Learn from my edits, and
+    what it learned."""
 
     # In training: nothing goes out as them on its own but to people they allowed.
     training: bool = False
@@ -246,9 +247,11 @@ class TrainingOut(BaseModel):
 
 
 class TrainingUpdate(BaseModel):
+    """Learn from my edits. In training is the company's one switch
+    (``PUT /take-the-lead``), not a person's own."""
+
     model_config = ConfigDict(extra="forbid")
 
-    training: bool | None = None
     drafts: bool | None = None
 
 
@@ -883,9 +886,7 @@ async def update_delegation(request: Request, body: DelegationUpdate) -> Delegat
     person = _caller(request)
     person_id = _person_id(person)
     if body.enabled:
-        status = await gmail_status(person.email)
-        if status != "connected":
-            raise _refuse(409, _BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
+        await _can_turn_on(person, inbox=False)
     before = is_enabled(person_id)
     if not body.enabled:
         # The inbox watcher needs Act as me; off here, it starts from scratch
@@ -900,6 +901,13 @@ async def update_delegation(request: Request, body: DelegationUpdate) -> Delegat
             mail_reads.forget(person_id)
         except Exception:
             logger.warning("delegation: couldn't forget the emails it opened for person %s", person_id, exc_info=True)
+        # What came in for them (delegation.noticed): only kept while it's on.
+        from openexecutive.delegation import mail_context
+
+        try:
+            mail_context.forget(person_id)
+        except Exception:
+            logger.warning("delegation: couldn't forget what came in for person %s", person_id, exc_info=True)
     if before != body.enabled:
         set_enabled(person_id, body.enabled, updated_by=f"person:{person_id}")
         if body.enabled:
@@ -914,6 +922,31 @@ async def update_delegation(request: Request, body: DelegationUpdate) -> Delegat
             {"person_id": person_id, "enabled": body.enabled},
         )
     return await _state(person)
+
+
+async def _can_turn_on(person: Person, *, inbox: bool) -> None:
+    """Refuse turning As you (or, with ``inbox``, Draft replies to my inbox)
+    on when it couldn't work: their own mailbox isn't connected, or As you
+    is off."""
+    if inbox and not is_enabled(_person_id(person)):
+        raise _refuse(409, "act_as_me_off", "Turn As you on first.")
+    status = await gmail_status(person.email)
+    if status != "connected":
+        raise _refuse(409, _BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
+
+
+async def check_can_turn_on(request: Request, *, inbox: bool) -> bool:
+    """``_can_turn_on`` for the caller, so a chat asking to turn either on
+    hears why it can't before any card is left for their tap. True when it
+    is already on, so there is nothing to change."""
+    from openexecutive.delegation import inbox as inbox_watch
+
+    person = _caller(request)
+    person_id = _person_id(person)
+    if inbox_watch.get_watch(person_id).enabled if inbox else is_enabled(person_id):
+        return True
+    await _can_turn_on(person, inbox=inbox)
+    return False
 
 
 def _set_inbox(person_id: int, enabled: bool) -> None:
@@ -950,11 +983,7 @@ async def update_delegation_inbox(request: Request, body: InboxUpdate) -> Delega
         # on its own anyway: handle_it.signing_ok).
         if caller_refusal(api_caller.caller(request), normalize_email(person.email or "")) == NOT_YOURS:
             raise _refuse(403, "not_yours", "Only you can turn on replies to your inbox.")
-        if not is_enabled(person_id):
-            raise _refuse(409, "act_as_me_off", "Turn As you on first.")
-        status = await gmail_status(person.email)
-        if status != "connected":
-            raise _refuse(409, _BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
+        await _can_turn_on(person, inbox=True)
     if body.mailbox_drafts is not None:
         _set_mailbox_drafts(person_id, body.mailbox_drafts)
     if body.enabled is not None:
@@ -1609,13 +1638,12 @@ async def update_delegation_disclosure(request: Request, body: DisclosureUpdate)
 
 @router.put("/delegation/training", response_model=DelegationOut)
 async def update_delegation_training(request: Request, body: TrainingUpdate) -> DelegationOut:
-    """In training (holds everything sent as them but to people they
-    allowed) and Learn from my edits. Putting it in training, or keeping
-    less, needs no signed sign-in; leaving training or keeping more does."""
+    """Learn from my edits. Keeping less needs no signed sign-in; keeping
+    more does."""
     from openexecutive.delegation import training
 
     changes = {k: v for k, v in body.model_dump().items() if v is not None}
-    narrowing = all(v is (k == training.TRAINING) for k, v in changes.items())
+    narrowing = all(v is False for v in changes.values())
     person = _signed_caller(request, narrowing=narrowing)
     person_id = _person_id(person)
     before = training.get(person_id)

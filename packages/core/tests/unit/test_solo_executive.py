@@ -56,16 +56,20 @@ from ._agent_loop_fakes import FinalMsg, ScriptedProvider, TextBlock, ToolUseBlo
 # And again: Big jobs (do the whole job; a one-line heads-up for a long one).
 # And again: an email reply may quote a draft signed by the sender for them to send.
 # And again: Doing what was asked (a figure that looks off goes through, with the doubt said).
+# And again: a typed address goes through whatever name shows on it, and a repeat is sent, not asked about.
+# And again: Format asks for plain Markdown links, with no {target="_blank"} after them.
+# And again: When Something Is Out of Reach says what works instead of "I can't".
+# And again: a step waits "on a card for an OK" (the card's yes says its own verb, not Approve).
 #
-# FORK DELTA (2026-10-07 upstream sync, recomputed 2026-11-03, 2026-11-12 and
-# 2026-11-24): this digest necessarily differs from upstream's. The fork adds a
-# "## Consulting Your Leadership Team" section — the local model ignores
-# `tool_choice`, so the persona has to ask for the consult in prose — and it
-# lives in the SHARED _PERSONA_TAIL so BOTH the team and solo prompts carry
+# FORK DELTA (2026-10-07 upstream sync, recomputed 2026-11-03, 2026-11-12,
+# 2026-11-24 and 2026-12-03): this digest necessarily differs from upstream's.
+# The fork adds a "## Consulting Your Leadership Team" section — the local model
+# ignores `tool_choice`, so the persona has to ask for the consult in prose — and
+# it lives in the SHARED _PERSONA_TAIL so BOTH the team and solo prompts carry
 # it. Upstream's value is
-# d078430adb4412899b8e812aa0b74195386eca88f09941452e9aef8de2939ba0.
+# defc4843a49d8307eb2a31d016f88fc4c0c2b0e375b4a00a5f6e2d908434f984.
 # The test keeps its purpose: any *unintended* byte change still fails here.
-TEAM_PERSONA_SHA256 = "1652f8ed3ed4690980904a4263046132b4920a41f5d855d83d56583147e2026c"
+TEAM_PERSONA_SHA256 = "6f1403d89fad91b3965526e49731029b879f3ea80508ac617280c36f394405ec"
 
 SOLO_HEADINGS = (
     "## You Work for One Person",

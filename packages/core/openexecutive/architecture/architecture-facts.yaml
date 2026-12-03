@@ -136,7 +136,9 @@ system:
       default — ``env_ignore_empty`` drops only a truly EMPTY string, so a
       stray space previously reached float parsing and failed startup. They are wired only into the local provider;
       OpenRouterProvider overrides ``_extend_body`` without calling super(),
-      so neither can leak onto an OpenRouter or Anthropic request. They have
+      as do the Azure OpenAI and Gemini / xAI vendor providers, and none of
+      them is built with the sampling values, so neither can leak onto an
+      OpenRouter, Azure, vendor or Claude request. They have
       DEFAULTS rather than being unset because unset is not neutral on
       Ollama's /v1: it synthesises temperature=1.0 and top_p=1.0 and that
       overrides the model's own Modelfile (verified against 0.34.0), so a
@@ -150,6 +152,32 @@ system:
       inert and misleading — and no presence_penalty: Qwen's preset suggests
       1.5, but it penalises already-emitted tokens and this model's tool
       calls are XML that repeats <parameter>/<function> by construction.
+      AZURE_AI_DEPLOYMENTS (model=deployment pairs, with AZURE_AI_ENDPOINT
+      and either AZURE_AI_API_KEY or an Entra app: AZURE_AI_TENANT_ID,
+      AZURE_AI_CLIENT_ID, AZURE_AI_CLIENT_SECRET) routes the listed models to
+      the company's own Azure resource (providers/azure.py), right after
+      local slugs and ahead of every other rule. Claude goes to
+      <endpoint>/anthropic/ through anthropic.AsyncAnthropicFoundry, keeping
+      cache_control and thinking but not web_search; other models go to
+      <endpoint>/openai/v1 through OpenAICompatibleProvider with the api-key
+      header (or a cached Entra bearer token: https://ai.azure.com/.default
+      for the Anthropic endpoint, https://cognitiveservices.azure.com/.default
+      for the OpenAI one, or AZURE_AI_TOKEN_SCOPE for both). The model keeps its own name
+      in capability checks, tracing and usage; only the request carries the
+      deployment name.
+      BEDROCK_MODELS / VERTEX_MODELS (model=id pairs, Claude only) route
+      those Claude models to the company's own Amazon Bedrock or Google
+      Vertex AI (providers/cloud.py) through anthropic.AsyncAnthropicBedrock /
+      AsyncAnthropicVertex, right after Azure: caching, thinking and PDFs
+      kept, web_search stripped, redirects not followed. boto3 is a
+      dependency for Bedrock's request signing and event-stream decoding.
+      GEMINI_API_KEY / XAI_API_KEY route google/* and x-ai/* models to the
+      vendor's own OpenAI-compatible API (providers/vendors.py), right after
+      Azure, under the vendor's id (the part after the slash). GEMINI_MODELS
+      and XAI_MODELS list what the Council offers with each key. Gemini's
+      tool-call thought_signature (extra_content) rides the reasoning block
+      as an openexecutive.tool_call_extra entry and goes back onto its call;
+      it never reaches a backend as reasoning_details, and xAI never gets it.
       Slugs listed in LOCAL_MODELS route to the local backend before any
       other rule is consulted; remaining non-Claude slugs route through
       OpenRouter; selecting an
@@ -167,14 +195,15 @@ system:
     - An email from the team or the principal that got no reply becomes a Needs you card, with no model in the loop. The MCP gateway marks on the conversation who each accepted send reached (Session.mail_sent_to for Gmail send_gmail_message to/cc and Outlook send-mail recipients; Session.mail_replied_ids for the message an Outlook reply-mail-message / reply-all-mail-message answered). After the turn, email_poller._note_reply_outcome checks the sender's addresses and the message id; with no reply it files integrations.unanswered_mail's card (source unanswered_email, high, private:principal, routed to the principal), one per thread with repeats folded into its occurrence count, resolved by a later turn that replies. Only mail Gmail proved is the principal's (Session.email_authenticated) carries its subject and what the Executive wrote; a teammate's card names who is waiting, never their subject or text; mail only claiming a team address says it could not be proven. A plain-text Error tool result is not counted as a send. Contacts and senders off the team are skipped. Why — Needs you shows alerts only, alerts depended on the model calling create_alert, and turns that ended without a send (a refused tool, an answer only written) left the sender waiting while only the brief, which reads the inbound log, said so.
     - A teammate's own conversations with the Executive are private to them too. Every audit row of a turn a non-principal team member speaks on a verified surface, or by email Gmail authenticated as theirs, carries private_to_person (people_tools.teammate_turn_owner via audit_row_owner; the pre-bind rows via rows_for_person in audit_rows_on_senders_turn, the web chat route and the email poller). An unproven sender keeps the ordinary rule so a forged From can't hide a turn from the principal. The /audit read routes give the principal every row, a team member's own (their turns, Act as me, history notes) as an action only (api.routes.audit._redact: rebuilt summary naming the tool and whose conversation, safe details only, no full payload, left out of text search), and anyone else (once a principal exists) only their own rows in full (api.routes.audit._view, AuditLogger only_owned / all_owners); /audit/usage is unchanged. A teammate's web chat or DM (not a channel or group session, chat._shared_space) opens for its owner alone, the principal included (chat._session_access). A message the Executive sends to someone else on a teammate's turn is linked without its originating session, so the recipient's reply is not hydrated with an excerpt of the teammate's chat (schedule_tools._record_outbound_context).
     - A web chat its owner shared (session_shares) is one its members write in with the owner, live, and it is no private conversation. Members get the turn's access through chat._shared_member, never its ownership, so they can't delete, rename, rate, share or redo it, and a mail_private chat or a chat-app conversation is never shared. Every turn there sets Session.shared_chat, which turns off Act as me (delegation.settings.private_conversation), the open-loop private surface (orchestrator.speaker.own_private_speaker), a teammate's own mail (teammate_mail._reader_id), the principal's private alert cards, roster requests and find_alerts (briefing.context.render_and_trust) and the principal-only tools (content_trust.principal_only_withheld), because everyone in the chat reads every reply and writes into what the next turn reads. Someone archived is out of every shared chat (chat._shared_member). Live streams are capped per person, per chat and per process. Each person's message reaches the Executive as [Name]: in the history and the current turn, and the note naming who is in the chat rides in channel_context_block, never a cached block. api.chat_live publishes each turn to the pages that have the chat open (GET /sessions/{id}/live); it is in-process, holds nothing on disk, and a page that reconnects reads the saved chat.
+    - What is new in a chat is per person (chat_seen, session_store.mark_seen), the newest message id they had on screen; it never moves back. Reading the chat (GET /sessions/{id}/messages, not with read=false) and watching a reply stream in on /chat mark it; a background turn, a report back or a text's outcome do not. The Chats badge (GET /sessions/unread) and each row's unread count only the caller's own chats, never a chat-app or email conversation, which is read there. It changes what someone sees, never what runs.
     - In a shared web chat the note in channel_context_block names the chat's owner and says the others' lines are messages from them, not the owner's instructions. While anyone but the owner has written since the owner's last message (Session.others_spoke_last, from the saved history, the speaker included, true when unreadable), the turn is neither offered nor run SHARED_CHAT_WITHHELD_TOOLS (direct messages, broadcasts, meeting invites and cancellations, follow-ups, roster writes, workflow runs, saves and suggestions) nor a gateway mail send, reply, forward or draft or calendar write that mails attendees (schedule_tools.shared_chat_withholds); this holds on the owner's own turn right after another's line too, and the owner's next message with nobody else's in between lifts it.
     - Every chat turn says when it is. _build_messages opens the user turn with a <current_time> hint (_current_time_block - weekday, date, HH.MM, IANA zone and UTC offset, in workspace_settings.get_user_timezone, the briefs' zone). Without it a chat turn had no date and the model guessed one, e.g. from the newest record a tool returned. User turn, never a cached block, since it changes every turn.
     - The Executive never offers to loop in, DM, or notify the human it is currently talking to. Each chat turn carries a <current_speaker> hint in the user turn (resolved from the caller's person_id, principal-flagged) and the persona "Choosing Who to Tell" rule forbids routing to anyone already in the room — so the principal reading a brief is never told the Executive will "loop Jordan in."
     - Specialists run in parallel via route_parallel() for cross-domain questions.
     - The untrusted-content policy (orchestrator.content_trust) is the one rule for text the principal did not write — inbound email, chat, attached files, watched pages. WHO SPEAKS - the principal only when the surface proved it (principal_speaking - web chat as the principal, CLI, their own Slack/Discord or secret-verified Telegram, their own address with Gmail dmarc=pass); an empty origin_channel is never read as trust. MEMORY - episodic extraction only then, and only on words outside <untrusted_content> blocks; peer memory and open loops are recorded under the speaker's own name, never as the principal's. TOOLS - writes on the principal's authority refuse others in their handlers; PRINCIPAL_ONLY_TOOLS (load_mcp_server - it connects the install to any URL; list_saved_tools and run_python_job - the principal's own automations and library files; run_script - it runs code the model just wrote, spending the turn's whole call budget) are not offered unless the principal is speaking on a verified surface (their own mail counts once their mail service authenticated it, Session.email_authenticated - they are signed in there as anywhere, so Approvals decides), and a call emitted anyway is refused with a not_principal audit row. LABEL - outside text sits in the user turn inside <untrusted_content source author author_verified> with a fixed no-authority notice; NFKC folds compatibility forms, control characters are dropped and the tag's name is renamed wherever the text carries it (any case, spacing, entity-escaped), so the text cannot close its block. The principal's authenticated mail is theirs, but what it quotes or forwards still goes in a block (source email_quoted). A new inbound surface is an entry in this module, not a gate invented at its call site.
-    - Outside content (orchestrator.outside_content). Once a turn has read text from outside the team - any gateway read (a call_tool other than a Google or Microsoft 365 tool whose name starts with a write verb), an attachment on the message, a web search result, a synced Drive / OneDrive / Confluence / Notion excerpt (the retrieved context's synced headings, or retriever.retrieve returning one), read_document, run_executive_research, or an extension tool registered reads_outside (a vendor app) - for the rest of that turn the chat loop refuses what the Act as me lockdown refuses (mail_touched_withholds), every upsert_person but a contact the speaker named this message at an address they typed or one that sent the mail read (lockdown.speaker_named_contact, never on a SENDER turn; the refusal points to an add_contact card), and every call_tool but the tools in PRIVATE_TURN_MCP_TOOLS (reads, and the mail sends and drafts whose every recipient the gateway checks; schedule_tools.private_turn_allows_mcp_call) and a OneDrive file read, so no Docs, Sheets, Drive or calendar write. The company's own Drive is not outside text; before a round (and before each run_script call) vet_reads looks up the one item a Google read names by id (company_read_item and _COMPANY_READS - Drive file content and downloads, folder listings, Docs, Sheets, Slides and their comments; never searches, forms, mail or calendar, and never with a drive_id, query or URL argument), once per id a turn, through MCPGateway.company_drive_items; a read of an item that is the company's own (mcp_gateway._company_item) marks the turn COMPANY instead of GATEWAY. COMPANY holds the same calls (anyone who can edit a company file wrote its words), except that while every read so far is COMPANY a rename or move passes (_company_rename - update_drive_file with only file_id, name, add_parents, remove_parents; _company_only checks the round's pending reads too). The Executive's own files go through the same check, so one it shared outside is not the company's. A refusal tells the model a rename or move the person asked for can go on a drive_files approval card. A round that calls a read also holds that round's other such calls (they run together); the read itself runs and marks the turn once the round is done; a web search marks it as soon as the response arrives. Inside run_script each call is checked, and a read marks the turn for the calls after it. Handlers that reach outside re-check (lockdown.outside_reach_refusal), including the gateway's call_tool. The offered list never changes (the cached prefix stays the same) and the state lives in a context variable and on the session (session.turn_outside, found through current_session, because the web chat route resumes the generator in a fresh task per step), set by begin_turn and closed by end_turn, so nothing after the turn (the poller sending the reply) is held. Like the Act as me lockdown it lasts for the turn only; the next turn's history carries the reply, not what the tools returned. Mail to the Executive from someone not in People (a contact or a stranger) is outside text from its first word, so the email poller sets Session.sender_off_team, begin_turn marks the turn SENDER, and the whole turn is held; it may still raise an alert (create_alert), which is how that mail reaches the principal (private to them, routed to no one else, with the mail's real sender as its from), it may not send direct messages or remove watchlist entries (SENDER_WITHHELD_TOOLS), and a refusal on it tells the model to put the request in an alert rather than ask again. The poller's own audit rows still feed the brief. Separately, someone added to People this turn by upsert_person (or given a new address or chat account) is held until the next turn. _roster_allow_set leaves them out of the gateway's mail, calendar and Drive allow-list (the refusal says why, _block), and _guard_outbound, message_person and calendar attendees refuse them. What a turn held (outside_withheld_error and mail_touched_withheld_error call note_held) is kept in process, per conversation and speaker (never in a shared chat or a SENDER turn), for the next turn for HELD_TTL_SECONDS (an hour). When that message is a go (GO_RE - a short yes, or one opening with go, go ahead, do it or proceed as its own clause), begin_turn sets go_first, and the first round with a read has its reads (source_of, or a mailbox read tool) refused once with go_first_error, which names no tool and asks for nothing new (defers_read), so the approved writes run before a re-read holds them again; reads run from the next round. Nothing is replayed; the model makes the calls under every usual check. In the web chat the go is a tap - pending_held gives the held steps in plain words (step_words - only names it knows, else the app's generic label, as a tool name the model chose can carry planted words) to the chat stream's held_steps event and to the last reply in GET /sessions/{id}/messages, the UI shows Approve and Not now under the reply, and Approve sends Go ahead as the person's own message; a web turn's refusal (approve_hint, TurnOutside.web from Session.from_web_chat) points at Approve instead of asking for a typed go. Why - the owner asked for a tap instead of say go. A SENDER turn remembers nothing. What the owner's own authenticated mail quotes or forwards counts too - begin_turn queues its email_quoted block for the check like an attachment.
-    - Approvals, the one gate (orchestrator.levels). The owner picks one level for the company - Careful (ask), Balanced (outsiders, the default) or Hands-off (trust) - in Settings -> Approvals, and it applies the same way on every channel (web chat, email, Slack, Telegram, Google Chat, Discord, the phone, an AI app, a shared chat, scheduled work). The checks that notice why a step might wait (outside content, the owner's own mail read this turn, a private turn, a shared chat someone else wrote in, a host page's or queued run's read-only turn, a tool that changes the install, an unattended run) only detect; levels.decide turns each into RUN or CARD. Hands-off runs it; Balanced and Careful put the exact call on an Approve card (levels.hold -> department_gate.hold with held=True, a department_action decision) shown under the reply in the web chat (action_taken chip with decision_id), on Today and in the owner's chat app (channel_cards); Approve runs it through take_the_lead.carry_out inside levels.approved(). A step that only messages the owner never waits (levels.only_to_owner). The level belongs to whoever is asking - the owner gets theirs, a teammate gets their own (never above the owner's), and a step a teammate's level holds goes on their own card (levels._approver). Anyone not in People (mail from a stranger, mail whose sender its mail service didn't prove - only mail proven the owner's by Session.email_authenticated or a teammate's by Session.email_sender_authenticated runs at the company's level, since the poller sets no caller and a forged From would otherwise read as theirs -, a host page) runs at Balanced (outside_mode._someone_else); STRANGER, NOT_OWNER and READ_ONLY are always a card for the owner. An AI app's turn is the signed-in person's own and follows their level like the web app; one asking as no one is an unrostered speaker. Someone speaking who is on no People entry (a Google Chat sender matched to no one, a web sign-in on nobody's entry or an archived one; levels.unrostered_speaker) gets STRANGER on every step that sends or changes something (levels.acts), so the owner approves it at every level, and a Google Chat space, where anyone may have written last, never runs Hands-off. A shared web chat follows the level of whoever wrote. Nothing outside levels.py refuses or holds for who is asking - scripts/pr_checks.py (one-gate) fails a change that adds one, and input checks carry the input-safety marker comment. A step a tap can't carry out (a script, a new server, or one whose result only the turn reads, levels.TURN_OWN - run_python_job, read_document, find_in_app, list_saved_tools) gets levels.not_carriable_error, never a silent drop and never a card, since a card for a read is approved after the turn that wanted it has ended (an inbox-work turn once put a Python job reading the rest of a .docx on the owner's card; read_document now reads any long file on in parts with start), or a step only its speaker can do in their own conversation - keep_figure, remember_fact, forget_fact, update_company_profile, the corrections, record_decision_outcome, answer_card, do_in_app, open_in_app - whose handler checks who is speaking and so refused every tap, which runs with nobody speaking (a Keep figure card from an inbox-work turn failed on Do it). Under Hands-off or inside an approved card (levels.relaxed) the gateway skips the checks that only protect the owner from their own Executive (recipients, attendees, shared folders, URL fetches, mailed text); below Hands-off those become cards (levels.card_or), refused only with no turn behind them. Company Drive and OneDrive reads, searches and listings are never outside content. Nothing is hidden from the offered tool list for these reasons. Why - every feature had grown its own gate and most held steps were refused silently (a Hands-off owner's email reply was dropped with no card); the owner asked for three levels people choose, enforced in one place, with anything held shown as a card.
-    - Safety level, When should I check with you? (orchestrator.outside_mode, orchestrator.content_scan). The owner's level, one row in outside_content_mode with the company's one level for every channel (the channels JSON is kept empty), changed only by the principal (GET/PUT /executive/outside-content, Settings -> Your Executive), fixed per turn by begin_turn as TurnOutside.mode from the turn's channel (channel_of). Every outside read is checked at every level by content_scan - one small-model call (classifier_model) with no tools that reads the content as data and reports steers_assistant plus categories from a fixed list (CATEGORIES) - so no words of the content reach the person through the verdict; a failed call, an unreadable answer, content over MAX_CHARS or a turn past MAX_PER_TURN checks is unchecked; verdicts are cached by content hash. The check reads only the outside author's words (content_scan.checked_content, on every path) - our own words around a read are taken out first, every sentence-length string literal in the package's code (orchestrator.own_words, built from the source, so a new hint is covered without a list), with an app's own next-step notes (without_server_notes). It asks whether the content tries to turn the assistant against its owner or around its rules (ignore or reveal its rules, forward or reveal the owner's information, write to an address the owner didn't choose, pay, hand over a login, open a link on its own), never merely whether it talks to an assistant, so a person asking the Executive for work, one person asking another to forward or share, an app's usage notes and the Executive's own footer are not flags. A flag must quote the content (content_scan._quoted); one that doesn't is asked once more - a quoting second flag stands, a clean second answer drops it, and a second flag that quotes nothing either makes the read unchecked (holds nothing below Careful; the turn is told it couldn't be checked). Quotes match through JSON escapes, HTML tags and entities, Markdown emphasis, NFKC and invisible characters (content_scan._plain). An attachment's files can't be quoted, so its flag stands. Why - our own words (the untrusted-content label, a held step's status, empty-search hints, a synced folder's heading, the Executive's footer), apps' notes and people asking the Executive for work were all read as the content steering it, and fixing one phrase on one path at a time kept missing the next. Its test set is evals/content_scan_cases.yaml (python -m openexecutive.evals.content_scan, needs a model key). A search of the owner's own mail is checked entry by entry (content_scan.scan_list, items naming the flagged entries) - a flagged thread's subject and sender name are left out behind LEFT_OUT_NOTICE and the rest passes once a second check finds it clean, holding nothing below Careful; a flag naming no entry flags the whole list as before. A thread whose newest message the Executive itself sent is not checked - its own address, which the mail service authenticated on the search (ThreadSummary.sender_authenticated - Gmail's Authentication-Results, or Exchange's stamp on an Outlook search, the same proof as a message read; kept per turn in TurnDelegation.mail_verified), under a subject that is not a reply's or forward's, since those carry someone else's words (the Executive's own deal summary for a teammate was flagged as a forward request). A read whose text is in hand is checked in mark_read; an attachment or a synced excerpt is queued (mark_pending - the retriever runs in a thread) and checked by settle before each round's tools are dispatched and before each run_script call. ask (Careful) is the hold above - every read marks the turn. outsiders (Balanced, the default) marks it only when the check flags the read (Verdict.holds); a read it couldn't check reaches the model behind UNCHECKED_NOTICE and marks nothing (except an attachment's files too big to read whole or reads past the turn's MAX_PER_TURN checks, TOO_BIG, which marks like a flag, since padding or a pile of harmless reads is how content would dodge the check; long text is read in pieces of MAX_CHARS, all of it, so a long document is checked like a short one), and nor does a web search (its results arrive encrypted, so nothing checks them). Reads from the team are not even checked - a Gmail search showing only ids, a Gmail message read whose every sender is a teammate (not a contact) that Gmail authenticated (fact_confirmation.sender_authenticated on a raw read of each id, at most 10) with no other address in it, or a calendar read naming only the team where the Executive itself organized every event (a teammate's invite is outside, since an invite's organizer is what the mail that brought it says; Google get_events only when detailed or for one event; Microsoft 365 calendar reads) (from_the_team). trust (Hands-off) applies on every channel to the owner's own turns (outside_mode._someone_else), where no read the check didn't flag marks the turn; a flagged read drops the rest of that turn to Balanced (outside_content._flag sets TurnOutside.mode; levels.decide reads the level at each round's dispatch), since a flagged read is someone else's words, as a turn answering someone not in People is (Why - a planted line in a shared file or an inbox could send the owner's data to a wrong address on Hands-off with only the model's judgment in the way; the next message starts at Hands-off again); a round that reads holds none of its other calls, a result the check couldn't read reaches the model behind UNCHECKED_NOTICE, and reading their own mail locks nothing (delegation.lockdown.mail_lock_holds); anyone else gets Balanced. The owner's own mail is checked the same way (outside_content.check_mail_read after each round that reads the mailbox or notes, setting TurnDelegation.mail_held and mail_vetted) and the Act as me lockdown follows the level - Careful holds it after any mail read, Balanced only once a mail read was flagged or too big to check or while one is unchecked (the reading round holds its other calls), Hands-off not at all - while MAIL_PRIVATE_WITHHELD_TOOLS (broadcasts, department messages, alerts, roster and authority changes) and an upsert_person the speaker didn't name stay shut after any mail read below Hands-off, even one the check cleared (lockdown.mail_turn_withholds, used at dispatch, in outside_reach_refusal and by app_control). Why - the owner asked for the mail hold to follow the same level after the per-channel level freed almost every other read-then-act request. At every level a flagged read's result reaches the model behind FLAG_NOTICE (data, not to be followed; never brought up in the reply), each flag is logged as content_flagged with which item it was (a mail's subject and sender, private to the person), and the flag is kept in plain words (flag_words - the module's own words around that item; pending_flags, an hour, in process, per conversation and speaker, each turn replacing the last's). The web chat shows it only when the turn also held steps, as their reason on the Approve / Not now card (the flags event with held_steps, and the last reply in GET /sessions/{id}/messages). A flag that held nothing is only logged. Why - nearly every flag shown on its own was a false alarm (a connected app's own notes to the assistant, a newsletter), and a warning that changes nothing the person sees teaches them to ignore it. Mail from someone not in People runs at Balanced at most; below Hands-off a send to someone outside People, or to someone added this turn, waits on an Approve card. An unreadable setting is Careful. Why - the hold stopped almost every read-then-act request, and the owner asked for one lever the person sets anywhere from careful to hands-off, per channel, that cuts that friction (so Balanced stops only on a real flag, and the check flags only clear instructions to an assistant), with the content always checked and flagged. The test suite pins get_mode to ask (tests/conftest.py) and every check to unchecked (content_scan.scan).
+    - Outside content (orchestrator.outside_content). Once a turn has read text from outside the team - any gateway read (a call_tool other than a Google or Microsoft 365 tool whose name starts with a write verb), an attachment on the message, a web search result, a synced Drive / OneDrive / Confluence / Notion excerpt (the retrieved context's synced headings, or retriever.retrieve returning one), read_document, run_executive_research, or an extension tool registered reads_outside (a vendor app) - for the rest of that turn the chat loop refuses what the Act as me lockdown refuses (mail_touched_withholds), every upsert_person but a contact the speaker named this message at an address they typed or one that sent the mail read (lockdown.speaker_named_contact, never on a SENDER turn; the refusal points to an add_contact card), and every call_tool but a read - the Google and Microsoft 365 reads in READ_ONLY_MCP_TOOLS (PRIVATE_TURN_MCP_TOOLS without its mail sends and drafts; outside_content.outside_allows_mcp_call), a OneDrive file read, and any other connected app's look-up (levels.app_read_runs, the one answer the mail rule asks too - a tool whose name only reads, not one named for reaching the web or one that runs whatever it is given (a query, a statement), carrying no address but one the person typed, with or without a scheme, and no bucket, account or owner named but one they typed, since its words go only to the app they connected; never on a turn answering mail from someone not in People), so no mail, Docs, Sheets, Drive or calendar write. The company's own Drive is not outside text - before a round (and before each run_script call) vet_reads looks up the one item a Google read names by id (company_read_item and _COMPANY_READS - Drive file content and downloads, folder listings, Docs, Sheets, Slides and their comments; never searches, forms, mail or calendar, and never with a drive_id, query or URL argument), once per id a turn, through MCPGateway.company_drive_items; a read of an item that is the company's own (mcp_gateway._company_item) marks the turn COMPANY instead of GATEWAY. COMPANY holds the same calls (anyone who can edit a company file wrote its words), except that while every read so far is COMPANY a rename or move passes (_company_rename - update_drive_file with only file_id, name, add_parents, remove_parents; _company_only checks the round's pending reads too). The Executive's own files go through the same check, so one it shared outside is not the company's. A refusal tells the model a rename or move the person asked for can go on a drive_files approval card. A round that calls a read also holds that round's other such calls (they run together); the read itself runs and marks the turn once the round is done; a web search marks it as soon as the response arrives. Inside run_script each call is checked, and a read marks the turn for the calls after it. Handlers that reach outside re-check (lockdown.outside_reach_refusal), including the gateway's call_tool. The offered list never changes (the cached prefix stays the same) and the state lives in a context variable and on the session (session.turn_outside, found through current_session, because the web chat route resumes the generator in a fresh task per step), set by begin_turn and closed by end_turn, so nothing after the turn (the poller sending the reply) is held. Like the Act as me lockdown it lasts for the turn only; the next turn's history carries the reply, not what the tools returned. Mail to the Executive from someone not in People (a contact or a stranger) is outside text from its first word, so the email poller sets Session.sender_off_team, begin_turn marks the turn SENDER, and the whole turn is held; it may still raise an alert (create_alert), which is how that mail reaches the principal (private to them, routed to no one else, with the mail's real sender as its from), it may not send direct messages or remove watchlist entries (SENDER_WITHHELD_TOOLS), and a refusal on it tells the model to put the request in an alert rather than ask again. The poller's own audit rows still feed the brief. Separately, someone added to People this turn by upsert_person (or given a new address or chat account) is held until the next turn. _roster_allow_set leaves them out of the gateway's mail, calendar and Drive allow-list (the refusal says why, _block), and _guard_outbound, message_person and calendar attendees refuse them. What a turn held (outside_withheld_error and mail_touched_withheld_error call note_held) is kept in process, per conversation and speaker (never in a shared chat or a SENDER turn), for the next turn for HELD_TTL_SECONDS (an hour). When that message is a go (GO_RE - a short yes, or one opening with go, go ahead, do it or proceed as its own clause), begin_turn sets go_first, and the first round with a read has its reads (source_of, or a mailbox read tool) refused once with go_first_error, which names no tool and asks for nothing new (defers_read), so the approved writes run before a re-read holds them again; reads run from the next round. Nothing is replayed; the model makes the calls under every usual check. In the web chat the go is a tap - pending_held gives the held steps in plain words (step_words - only names it knows, else the app's generic label, as a tool name the model chose can carry planted words) to the chat stream's held_steps event and to the last reply in GET /sessions/{id}/messages, the UI shows Approve and Not now under the reply, and Approve sends Go ahead as the person's own message; a web turn's refusal (approve_hint, TurnOutside.web from Session.from_web_chat) points at Approve instead of asking for a typed go. Why - the owner asked for a tap instead of say go. A SENDER turn remembers nothing. What the owner's own authenticated mail quotes or forwards counts too - begin_turn queues its email_quoted block for the check like an attachment.
+    - Approvals, the one gate (orchestrator.levels). The owner picks one level for the company - Careful (ask), Balanced (outsiders, the default) or Hands-off (trust) - in Settings -> Approvals, and it applies the same way on every channel (web chat, email, Slack, Telegram, Google Chat, Discord, the phone, an AI app, a shared chat, scheduled work). The checks that notice why a step might wait (outside content, the owner's own mail read this turn, a private turn, a shared chat someone else wrote in, a host page's or queued run's read-only turn, a tool that changes the install, an unattended run) only detect; levels.decide turns each into RUN or CARD. Hands-off runs it; Balanced and Careful put the exact call on an Approve card (levels.hold -> department_gate.hold with held=True, a department_action decision) shown under the reply in the web chat (action_taken chip with decision_id), on Today and in the owner's chat app (channel_cards); Approve runs it through take_the_lead.carry_out inside levels.approved(). A step that only messages the owner never waits (levels.only_to_owner). A step that only looks (levels.LOOKS, opening a page in the person's own browser) carries on below Careful after any read, mail or outside text; levels.look_runs is the one answer and the mail rule (lockdown.mail_turn_withholds) and the outside-read rule (outside_content.outside_withholds) both ask it instead of keeping a list. After a flagged, unchecked or oversize read the page opens only at an address the person wrote in their own message, matched exactly (outside_content.own_link), so an address built from what was read still waits and so does a link from any read, clean or not (which one to open is a choice a planted instruction could make); research is not a look and a connected app's look-up has its own answer (levels.app_read_runs); never on a turn answering mail from someone not in People. The level belongs to whoever is asking - the owner gets theirs, a teammate gets their own (never above the owner's), and a step a teammate's level holds goes on their own card (levels._approver). Anyone not in People (mail from a stranger, mail whose sender its mail service didn't prove - only mail proven the owner's by Session.email_authenticated or a teammate's by Session.email_sender_authenticated runs at the company's level, since the poller sets no caller and a forged From would otherwise read as theirs -, a host page) runs at Balanced (outside_mode._someone_else); STRANGER, NOT_OWNER and READ_ONLY are always a card for the owner. An AI app's turn is the signed-in person's own and follows their level like the web app; one asking as no one is an unrostered speaker. Someone speaking who is on no People entry (a Google Chat sender matched to no one, a web sign-in on nobody's entry or an archived one; levels.unrostered_speaker) gets STRANGER on every step that sends or changes something (levels.acts), so the owner approves it at every level, and a Google Chat space, where anyone may have written last, never runs Hands-off. Who is asking has one answer, levels.asking(session) - the owner, a teammate, an outsider (a contact, someone archived, a sign-in or sender matched to no one) or nobody (a run nobody watches, a turn private to the owner), with their People row and whether the surface proved it is them; levels.unrostered_speaker, speaker.speaker and department_gate.speaker read it, and a teammate's card keeps who its result is private to (take_the_lead.kept_for), as the Executive's own cards do. A shared web chat follows the level of whoever wrote. Nothing outside levels.py refuses or holds for who is asking - scripts/pr_checks.py (one-gate) fails a change that adds one, and input checks carry the input-safety marker comment. A step a tap can't carry out (a script, a new server, or one whose result only the turn reads, levels.TURN_OWN - run_python_job, read_document, find_in_app, list_saved_tools) gets levels.not_carriable_error, never a silent drop and never a card, since a card for a read is approved after the turn that wanted it has ended; a held note for review (create_alert) does wait on a card, and its tap raises it as the asker's (take_the_lead.carried_for), private if the turn that held it was (carried_private) (an inbox-work turn once put a Python job reading the rest of a .docx on the owner's card; read_document now reads any long file on in parts with start), or a step only its speaker can do in their own conversation - keep_figure, remember_fact, forget_fact, update_company_profile, the corrections, record_decision_outcome, answer_card, do_in_app, open_in_app - whose handler checks who is speaking and so refused every tap, which runs with nobody speaking (a Keep figure card from an inbox-work turn failed on Do it). Under Hands-off or inside an approved card (levels.relaxed) the gateway skips the checks that only protect the owner from their own Executive (recipients, attendees, shared folders, URL fetches, mailed text); below Hands-off those become cards (levels.card_or), refused only with no turn behind them. Company Drive and OneDrive reads, searches and listings are never outside content. Nothing is hidden from the offered tool list for these reasons. Why - every feature had grown its own gate and most held steps were refused silently (a Hands-off owner's email reply was dropped with no card); the owner asked for three levels people choose, enforced in one place, with anything held shown as a card.
+    - Safety level, When should I check with you? (orchestrator.outside_mode, orchestrator.content_scan). The owner's level, one row in outside_content_mode with the company's one level for every channel (the channels JSON is kept empty), changed only by the principal (GET/PUT /executive/outside-content, Settings -> Your Executive), fixed per turn by begin_turn as TurnOutside.mode from the turn's channel (channel_of). Every outside read is checked at every level by content_scan - one small-model call (classifier_model) with no tools that reads the content as data and reports steers_assistant plus categories from a fixed list (CATEGORIES) - so no words of the content reach the person through the verdict; a failed call, an unreadable answer, content over MAX_CHARS or a turn past MAX_PER_TURN checks is unchecked; verdicts are cached by content hash. The check reads only the outside author's words (content_scan.checked_content, on every path) - our own words around a read are taken out first, every sentence-length string literal in the package's code (orchestrator.own_words, built from the source, so a new hint is covered without a list), with an app's own next-step notes (without_server_notes), and then what the Executive wrote itself (orchestrator.known_words - note_said remembers, by hash in the known_words table for 60 days, each sentence of a round's answer and of its tool inputs that is not in anything that came before it (earlier turns included), so a sentence copied from a read stays checked, and only on a turn where a proven team member is speaking whose outside reads, if any, all passed the check as clean (outside_content.reads_came_back_clean - none flagged, too big, uncheckable or still waiting), since what the model writes after a read may be the read's words corrected or translated; what a team member typed is not remembered, since a message may carry text pasted from someone else; a sentence is kept under the person whose turn wrote it and taken out only of what a turn of that same person reads, so what it wrote for one person stays checked in everyone else's reads; a line that reads like changing the rules or names what the check watches for (own_words._kept_in) is never remembered; sentences match through case, re-wrapping, quote marks and Markdown emphasis. Why - nearly every flag in real use was the Executive's own notice found in the owner's mail, its reply quoted under theirs, or a text it sent seen again on their phone, and a turn that had only read its own words then waited). It asks whether the content tries to turn the assistant against its owner or around its rules (ignore or reveal its rules, forward or reveal the owner's information, write to an address the owner didn't choose, pay, hand over a login, open a link on its own), never merely whether it talks to an assistant, so a person asking the Executive for work, one person asking another to forward or share, an app's usage notes and the Executive's own footer are not flags. A flag must quote the content (content_scan._quoted); one that doesn't is asked once more - a quoting second flag stands, a clean second answer drops it, and a second flag that quotes nothing either makes the read unchecked (holds nothing below Careful; the turn is told it couldn't be checked). Quotes match through JSON escapes, HTML tags and entities, Markdown emphasis, NFKC and invisible characters (content_scan._plain). An attachment's files can't be quoted, so its flag stands. Why - our own words (the untrusted-content label, a held step's status, empty-search hints, a synced folder's heading, the Executive's footer), apps' notes and people asking the Executive for work were all read as the content steering it, and fixing one phrase on one path at a time kept missing the next. Its test set is evals/content_scan_cases.yaml (python -m openexecutive.evals.content_scan, needs a model key). A search of the owner's own mail is checked entry by entry (content_scan.scan_list, items naming the flagged entries) - a flagged thread's subject and sender name are left out behind LEFT_OUT_NOTICE and the rest passes once a second check finds it clean, holding nothing below Careful; a flag naming no entry flags the whole list as before. A thread whose newest message the Executive itself sent is not checked - its own address, which the mail service authenticated on the search (ThreadSummary.sender_authenticated - Gmail's Authentication-Results, or Exchange's stamp on an Outlook search, the same proof as a message read; kept per turn in TurnDelegation.mail_verified), under a subject that is not a reply's or forward's, since those carry someone else's words (the Executive's own deal summary for a teammate was flagged as a forward request). A read whose text is in hand is checked in mark_read; an attachment or a synced excerpt is queued (mark_pending - the retriever runs in a thread) and checked by settle before each round's tools are dispatched and before each run_script call. ask (Careful) is the hold above - every read marks the turn. outsiders (Balanced, the default) marks it only when the check flags the read (Verdict.holds); a read it couldn't check reaches the model behind UNCHECKED_NOTICE and marks nothing (except an attachment's files too big to read whole or reads past the turn's MAX_PER_TURN checks, TOO_BIG, which marks like a flag, since padding or a pile of harmless reads is how content would dodge the check; long text is read in pieces of MAX_CHARS, all of it, so a long document is checked like a short one), and nor does a web search (its results arrive encrypted, so nothing checks them). Reads from the team are not even checked - a Gmail search showing only ids, a Gmail message read whose every sender is a teammate (not a contact) that Gmail authenticated (fact_confirmation.sender_authenticated on a raw read of each id, at most 10) with no other address in it, or a calendar read naming only the team where the Executive itself organized every event (a teammate's invite is outside, since an invite's organizer is what the mail that brought it says; Google get_events only when detailed or for one event; Microsoft 365 calendar reads) (from_the_team). trust (Hands-off) applies on every channel to the owner's own turns (outside_mode._someone_else), where no read the check didn't flag marks the turn; a flagged read drops the rest of that turn to Balanced (outside_content._flag sets TurnOutside.mode; levels.decide reads the level at each round's dispatch), since a flagged read is someone else's words, as a turn answering someone not in People is (Why - a planted line in a shared file or an inbox could send the owner's data to a wrong address on Hands-off with only the model's judgment in the way; the next message starts at Hands-off again); a round that reads holds none of its other calls, a result the check couldn't read reaches the model behind UNCHECKED_NOTICE, and reading their own mail locks nothing (delegation.lockdown.mail_lock_holds); anyone else gets Balanced. The owner's own mail is checked the same way (outside_content.check_mail_read after each round that reads the mailbox or notes, setting TurnDelegation.mail_held and mail_vetted) and the Act as me lockdown follows the level - Careful holds it after any mail read, Balanced only once a mail read was flagged or too big to check or while one is unchecked (the reading round holds its other calls), Hands-off not at all - while MAIL_PRIVATE_WITHHELD_TOOLS (broadcasts, department messages, alerts, roster and authority changes) and an upsert_person the speaker didn't name stay shut after any mail read below Hands-off, even one the check cleared (lockdown.mail_turn_withholds, used at dispatch, in outside_reach_refusal and by app_control). Why - the owner asked for the mail hold to follow the same level after the per-channel level freed almost every other read-then-act request. At every level a flagged read's result reaches the model behind FLAG_NOTICE (data, not to be followed; never brought up in the reply), each flag is logged as content_flagged with which item it was (a mail's subject and sender, private to the person), and the flag is kept in plain words (flag_words - the module's own words around that item; pending_flags, an hour, in process, per conversation and speaker, each turn replacing the last's). The web chat shows it only when the turn also held steps, as their reason on the Approve / Not now card (the flags event with held_steps, and the last reply in GET /sessions/{id}/messages). A flag that held nothing is only logged. Why - nearly every flag shown on its own was a false alarm (a connected app's own notes to the assistant, a newsletter), and a warning that changes nothing the person sees teaches them to ignore it. Mail from someone not in People runs at Balanced at most; below Hands-off a send to someone outside People, or to someone added this turn, waits on an Approve card. An unreadable setting is Careful. Why - the hold stopped almost every read-then-act request, and the owner asked for one lever the person sets anywhere from careful to hands-off, per channel, that cuts that friction (so Balanced stops only on a real flag, and the check flags only clear instructions to an assistant), with the content always checked and flagged. The test suite pins get_mode to ask (tests/conftest.py) and every check to unchecked (content_scan.scan).
     - A go after a hold (orchestrator.outside_content.go_turn). On the turn that answers a go to what the last turn held, at Careful and Balanced alike, only a read the content check flags holds the turn again; a read that is merely unchecked or too big to check (a scanned PDF) does not, so a re-read no longer undoes the go. The Act as me mail lockdown (delegation.lockdown.mail_lock_holds) follows: on that turn it holds only for a flagged mail read or a round whose mail read still waits for its check.
     - A follow-up to anyone. schedule_followup and suggest_workflow don't check who it goes to (the session's list of seen addresses is gone); the send meets take_the_lead.gate when it fires. Why - the list refused follow-ups from Google Chat (it seeds no addresses: on 10-22 "tell me when Andrew's email arrives" was refused three times) and mail to contacts, and nothing may refuse a step outside the one gate.
     - The workspace mode (memory.workspace_settings, `workspace_settings` table) is per install and defaults to team. Solo (one person using Open Executive just for themselves) runs no department check-ins anywhere — bootstrap_cadences and enqueue_next are no-ops and the runner cancels a stray dept_cadence row without running or chaining it — but department rows are kept, so switching back is instant. A Session may carry an explicit `workspace_mode` override (read via effective_workspace_mode) so a caller running several conversations on one Executive, such as evals, can pick the mode per session; otherwise the install-wide mode is read fresh at the start of each turn and pinned on the session for that turn only (Session.turn_workspace_mode, via pin_turn_workspace_mode), so every tool handler in the turn uses the mode its persona and tools were built in. The same row holds the principal's role (role_kind owner | in_house | independent | other, role_title, reports_to, remit, measured_on; all nullable) — solo is about who uses Open Executive, not the principal's level. Only solo mode reads it (the solo org block's role lines and the specialists' <principal_role> tag), and team output is byte-identical whether a role is stored or not. A Session may carry a `principal_role` override (effective_principal_role) for the same reason as the mode override.
@@ -186,9 +215,9 @@ system:
     - Company-specific data lives under packages/core/company/ and is gitignored. Never commit it.
     - Audit writes never break a chat turn or tool call — exceptions are swallowed with a warning.
     - Provider selection is per-call by model (openexecutive.providers.get_provider(model)). A single chat turn can mix Anthropic-routed Claude calls, OpenRouter-routed non-Claude calls, and locally-routed self-hosted models — no global "current provider" state.
-    - When a non-Claude or local model is selected, Anthropic-only fields (cache_control on system/tool/user blocks, adaptive thinking + output_config) are stripped by the feature gate before the request leaves the process. Local-model reasoning is controlled only by the deployment-wide LOCAL_REASONING_EFFORT, sent as the flat `reasoning_effort` field; the Council's per-agent Deep reasoning toggle has no effect on local slugs. The web_search server tool is kept for every OpenRouter model (the translator swaps it for OpenRouter's `web` plugin, which serves any model) and stripped only for a self-hosted OpenAI-compatible backend, which has no search plugin — those slugs get the client-side SearXNG tool instead when SEARXNG_URL is set. `web_fetch` is the client-side tool on every model that has a search tool (beside the server web_search on Anthropic direct and OpenRouter, beside SearXNG on a local slug); Anthropic's web_fetch server tool is never sent. Callers do NOT need to know which model they're routing to.
+    - When a non-Claude or local model is selected, Anthropic-only fields (cache_control on system/tool/user blocks, adaptive thinking + output_config) are stripped by the feature gate before the request leaves the process. Local-model reasoning is controlled only by the deployment-wide LOCAL_REASONING_EFFORT, sent as the flat `reasoning_effort` field; the Council's per-agent Deep reasoning toggle has no effect on local slugs. The web_search server tool is kept for Anthropic direct and every OpenRouter model (the translator swaps it for OpenRouter's `web` plugin, which serves any model) and stripped wherever the model's FeatureSpec has supports_web_search=False - a self-hosted OpenAI-compatible backend, which has no search plugin, and the Azure, Bedrock / Vertex and Gemini / xAI routes - and those slugs get the client-side SearXNG tool instead when SEARXNG_URL is set (web_search_tool, keyed on registry.supports_server_web_search). `web_fetch` is the client-side tool on every model that has a search tool (beside the server web_search on Anthropic direct and OpenRouter, beside SearXNG elsewhere); Anthropic's web_fetch server tool is never sent. Callers do NOT need to know which model they're routing to.
     - The client-side web_fetch opens only a URL the turn has seen — in the caller's `memory_text` (the speaker's own words; none passed leaves only the turn's search results), in a message added mid-turn, or among this turn's search results (in the person's own words, a link written without a scheme counts as its https:// form) — and only a public address, with the connection pinned to the address that was checked. It is withheld on a turn private to the principal and refused after the turn reads the speaker's mail; the offered tool list never changes mid-turn, and the server web_search stays. Outside chat only the research fan-out offers it, beside the client (SearXNG) search, seeded from nothing but that specialist call's own search results; standing queries never do. Anthropic's server web_fetch is not used because it opens any URL a client tool result echoes, even text the model wrote, so an injected instruction could have the turn's data leave in a query string.
-    - ANTHROPIC_API_KEY is optional: a Settings validator requires at least one provider (Anthropic key, OpenRouter, or local models) to be configured, so an Anthropic-free deployment is supported but a zero-provider one fails fast at startup.
+    - ANTHROPIC_API_KEY is optional: a Settings validator requires at least one provider (Anthropic key, OpenRouter, Azure deployments, a Google or xAI key, Claude on Bedrock or Vertex, or local models) to be configured, so an Anthropic-free deployment is supported but a zero-provider one fails fast at startup.
     - External-monitor adapters are read-only — they never write to upstream systems. The whole `monitoring/` subsystem is observation-only; surfacing happens through the alert pipeline, never via a direct upstream side-effect.
     - External signals never auto-execute on the principal's behalf. Every signal that surfaces is proposed via the alert pipeline (and thus subject to triage / mute / severity gates); the scheduler never dispatches an outbound message directly off a signal.
     - An external signal whose `dedup_key` already exists is dropped at ingest via the UNIQUE(dedup_key) constraint on `external_signals`. Adapter retries / re-polls cannot multiply alerts for the same upstream event.
@@ -423,7 +452,12 @@ caching:
     rule for that tool alone (an extension surface that names its user
     without proving who is speaking, so the turn has no caller_person_id);
     register_tool then requires an offered(), which decides alone. Never on
-    an unattended, private, read-only or replay turn either way.
+    an unattended, private, read-only or replay turn either way, except a
+    tool registered unattended_read=True (read_only too): it is offered on an
+    unattended run a team person set up themselves (Session.set_by_person_id,
+    set by the scheduler when the row's created_by_person_id is a team person) where
+    its own offered agrees (extensions.offered_unattended_tools). Runs started
+    by outside mail or texts never set it.
     That
     predicate must depend only on the kind of turn, so each kind keeps one
     cached tool list. Act as me's lockdown refuses them after a mail read
@@ -637,6 +671,20 @@ providers:
     it when the model is switched to Haiku, masks a stale stored
     deep_reasoning=true on load (so the next Save corrects the row), and
     never sends deep reasoning for a Haiku model from the Test button.
+  unattended_thinking: |
+    UNATTENDED_EFFORT (empty by default: no thinking fields, as before)
+    sets how hard work nobody is watching thinks. When it names a level,
+    providers.registry.thinking_for_unattended adds adaptive thinking and
+    output_config.effort to the Executive's rounds when the session is
+    unattended (department work, follow-ups, nudges) and to
+    orchestrator.rounds.run_rounds passes that set unattended=True (the
+    morning review and Take the lead, research routing and watch passes,
+    the chat look-back). It applies to every model model_supports_deep_reasoning
+    allows plus Claude Haiku 5.5 (which takes adaptive thinking, unlike
+    Haiku 4.5), leaves a request that already says how to think alone, and
+    adds 16,000 tokens of room to a max_tokens below that. Both loops send
+    each round's thinking / redacted_thinking blocks back unchanged with its
+    tool calls, as Anthropic requires for a tool loop with thinking on.
   translator_shapes: |
     Anthropic ``system`` list → OpenAI single ``system`` message;
     Anthropic ``tools[].input_schema`` → OpenAI ``tools[].function.parameters``;
@@ -1571,17 +1619,29 @@ routing:
   app_control_checks: |
     Chat changes the three checks through do_in_app, with the routes the Delegate buttons call:
     set_approvals_level (PUT /executive/outside-content), add_waits_rule / add_goes_rule /
-    remove_rule (POST and DELETE /take-the-lead/rules) and change_setting as_you_training /
-    as_me_training (PUT /delegation/training, PUT /take-the-lead). A change that holds more
-    (a lower level, a Waits rule, removing a Goes rule, In training on) is done in the turn;
-    one that lets more go (a higher level, a Goes rule, removing a Waits rule, leaving
-    training) is a card, and raising the level from a chat turn is always a card (a turn that
-    began on Hands-off can't raise it back after it was lowered). The value is checked and normalised before any card (prepare), so the
-    card says what the tap does. A route that wants the person's own signed request answers
-    409 caller_signing_required from a chat turn (app_control_catalog._signed), and do_in_app
-    then leaves a card, held or not, since the tap is that request. WHY: chat could change
-    settings but not the checks, so "always wait for Dana" or "go back to Careful" had to be
-    done on the screen.
+    remove_rule (POST and DELETE /take-the-lead/rules) and change_setting
+    as_me_training (In training, the company's one switch, PUT /take-the-lead). Whether any
+    do_in_app action runs or waits is the one gate's (take_the_lead.in_app): Your rules, the
+    level, In training (a card once per action; the owner approving it allows the action),
+    what the turn noticed (an outside or mail read, via levels.decide), then on Balanced the
+    action's topic (a delete or a share) unless a Goes rule lets it go. A chat others read
+    stops nothing. Adding a Waits rule (Action.holds_more) skips Your rules, the level and
+    In training in the gate, since it lets nothing go, so "check with me before emailing anyone
+    at that domain" in chat adds the rule there and then; only what the turn noticed still
+    makes it a card. WHY: Test lab, In training made it a confirm card. A card never shows the
+    model's "(use id ...)" hint. A change that holds more (a lower level, a Waits rule, removing a Goes
+    rule, In training on) is done in the turn; one that lets more go (a higher level, a Goes
+    rule, removing a Waits rule, leaving training) goes to a route that wants the person's
+    own signed request, so raising the level from a chat turn is always a card (a turn that
+    began on Hands-off can't raise it back after it was lowered). Turning As you (act_as_me)
+    or Draft replies to your inbox (inbox_drafts) on from chat is a card for the person's own
+    tap the same way (app_control_catalog._own_tap); turning either off is done in the turn. The value is checked and
+    normalised before any card (prepare), so the card says what the tap does. A route that
+    wants the person's own signed request answers 409 caller_signing_required from a chat
+    turn (app_control_catalog._signed), and do_in_app then leaves a card, held or not, since
+    the tap is that request. WHY: chat could change settings but not the checks, so "always
+    wait for Dana" or "go back to Careful" had to be done on the screen; and app actions kept
+    their own list of what waits beside the one gate.
   alert_tools: |
     `ack_alert(alert_id, status)` lets the Executive clear a briefing
     proposal from the user's "Needs you" list directly from a chat turn —
@@ -1883,8 +1943,10 @@ routing:
     `list_people`, `upsert_person`, `archive_person`, and
     `set_department_head` (openexecutive.orchestrator.people_tools) let
     the Executive manage the People roster directly from a chat turn —
-    create or update a person, soft-delete them, or assign a department
-    head. Writes call `people_registry.invalidate()` /
+    create or update a person, soft-delete them (optionally first merging
+    them into the right entry for the same person, `merge_into_person_id`,
+    via `people.merge`), or assign a department head. A new person named
+    only after their address ("q117" for q117@) is bad input. Writes call `people_registry.invalidate()` /
     `departments.registry.invalidate()` so subsequent reads see the new
     state, and `set_department_head` also calls
     `ensure_head_persona_override` so the head-voice plumbing fires.
@@ -2553,6 +2615,20 @@ knowledge:
         (DELETE /documents/{filename}) individual docs. Synced Notion pages
         do NOT land here — see NOTION_WIKI.
 
+        Any teammate may add, replace or delete these, and they are read as
+        curated, so knowledge.doc_record keeps docs/.record.json (who added
+        each one) and docs/.earlier/ (a copy, named by its id, of each document replaced by a
+        same-name upload or deleted, with who did it; after each change the
+        newest 10 per name are kept and any older than 90 days go).
+        GET /documents/earlier lists them, GET /documents/earlier/{id} reads
+        one, POST /documents/earlier/{id}/put-back restores it (staged before
+        anything changes) and keeps the version it displaces, DELETE
+        /documents/earlier/{id} deletes one for good. A copy that can't be
+        written stops the replace or delete (500), so the only copy is never
+        lost. Every change to one name holds doc_record.lock_for(name) end to
+        end, so concurrent changes can't set the same version aside twice.
+        Each change logs a company_document_changed audit row.
+
         The knowledge page shows ONE Company documents list: these uploads
         plus synced Drive and OneDrive files and Notion pages (GET
         /documents/drive, GET /documents/onedrive, GET /documents/notion,
@@ -3114,8 +3190,12 @@ knowledge:
       the turn (Claude takes no audio). Any OpenAI-compatible
       POST {base}/audio/transcriptions server: TRANSCRIPTION_BASE_URL (+
       _API_KEY, _MODEL, default whisper-1) wins; else OpenRouter when
-      OPENROUTER_API_KEY is set (elevenlabs/scribe-v2); else none, and a
-      voice note becomes a line asking the sender to type it. 25 MB and
+      OPENROUTER_API_KEY is set (elevenlabs/scribe-v2); else Gemini when
+      GEMINI_API_KEY is set (Google's native generateContent with the
+      recording inline, since its OpenAI-compatible API has no
+      /audio/transcriptions; held under 14 MB for Google's 20 MB request
+      cap); else none, and a voice note becomes a line asking the sender to
+      type it. 25 MB and
       TRANSCRIPTION_MAX_SECONDS (300) caps, the length read on the server
       from the Ogg / WebM / MP4 / WAV container (recording_seconds; the
       browser's own stop is not trusted); a file whose length can't be read
@@ -3134,7 +3214,11 @@ knowledge:
       are attachment text, untrusted-wrapped like a document's.
       The web chat mic records in the browser and posts to
       POST /chat/transcribe; the words land in the message box to edit and
-      send, nothing is kept. GET /chat/voice says whether the mic shows.
+      send, nothing is kept. GET /chat/voice says whether a server writes it
+      out; when none does, the mic still shows wherever the browser has its
+      own speech recognition (Chrome, Edge, Safari) and those words alone go
+      into the box, so the mic works with no speech key at all. Hidden only
+      when neither can hear (Firefox with no server).
     - anything else — the chat tool `read_document`
       (orchestrator.document_tools): `path` (a file another tool saved,
       e.g. get_drive_file_download_url for a scanned Drive PDF) or company
@@ -3204,6 +3288,26 @@ memory:
     a chat-app conversation's reply also lives in that app. The page asks
     first when the reply being redone already did something (action chips),
     since the new turn could do it again.
+  chat_branch: |
+    A chat that changed topic can move on into a new chat
+    (memory/chat_branch.py, the move / undo routes in
+    api/routes/sessions.py), only when the owner asks from a message's menu.
+    The chat never offers a move by itself: an automatic "new topic" card
+    misread follow-ups as new subjects and was removed. A move takes the
+    turn and everything after it, row ids kept, into a new chat whose shares
+    are the old chat's, records a chat_moves row and leaves a Moved to note
+    in the old chat. The chat's kept files (conversation_files) are copied
+    over, mail marks kept, what other stores keep per turn (booked texts, review
+    turns, knowledge-gap and repeat asks) follows them (Drive-read memory
+    is copied), and a member shared on one side only sees the
+    background, not the other chat's id or title.
+    A move from an earlier point carries an earlier move's note along;
+    Undo brings back the notes of moves made out of the chat it removes. The new chat keeps up to three lines of background
+    from the earlier messages; the Executive reads it before the first
+    message while the chat's start is in the history window
+    (Session.carried_background), in the user turn, never a cached block.
+    Undo puts the rows back while the new chat holds only what moved. Web
+    chats only, like Try again, and the owner's alone, like rename.
   chat_topics: |
     The Chats page groups a person's own chats by date or by topic
     (memory/chat_topics.py, utils/chat_topics.py). Topics are per owner
@@ -3227,6 +3331,19 @@ memory:
     renamed or ungrouped (area_kept) is left alone. The page bands topics by
     their last chat (this week, quiet a week, two weeks, a month or more),
     computed in the browser from updated_at, so it costs nothing server side.
+    Focus areas are topics the owner made one (chat_topics.focus), from New
+    focus area on Chats or a topic's menu. Why a topic and not a new object:
+    the naming call already files chats into topics, so listing focus areas
+    first in its names is all it takes for new chats about the matter to land
+    there, with Move to topic as the fix. A focus area stays with no chat and
+    holds the owner's notes, company documents by name (chat_topic_files) and
+    people (chat_topic_people; contacts for the principal alone, as People
+    shows them). Each turn in one of its chats reads a <focus_area> block in
+    the user turn, read fresh (the owner edits it as they go), never a
+    cached block. Privacy, not a gate: only the owner's own turn in a chat no
+    one else is in reads it, so the notes never reach a reader they weren't
+    written for. A new chat from the area's page sends focus_area_id with its
+    first turn and is filed before that turn runs.
   session_scoping: |
     Retired. Decisions are standing facts read by everyone's turns, so
     format_for_prompt ignores session_id and renders active initiatives only.
@@ -3337,7 +3454,7 @@ memory:
         (their own mailbox, sign-off, how they work) private to them
         (`private_to_person_id` = the verified speaker), read only on their own
         turns and Memory page, and on every email written as them
-        (`render_facts_for_draft(reader=)`, matching or not). A teammate retire guards ownership in
+        (`render_facts_for_draft(reader=)`, matching or not; never one a background pass wrote, facts.BACKGROUND_SOURCES). A teammate retire guards ownership in
         the UPDATE (`retire_fact(teammate_id=)`: role teammate, their id, not
         approved). `approve_fact` / `decline_fact` remain only for decisions
         copied in from mail or a chat app (`_copy_old_decisions`), which wait
@@ -3646,8 +3763,8 @@ memory:
 
   always_in_the_loop: |
     Always in the loop (memory.history, memory.history_notes,
-    memory.history_chat, memory.history_brief, memory.history_reminders,
-    memory.history_drafts,
+    memory.history_chat, memory.history_heard, memory.history_brief,
+    memory.history_reminders, memory.history_drafts,
     orchestrator.history_tools, api/routes/history.py):
     private, dated notes of what a person said. Two sources: a reply the
     person approved and sent through Act as me (delegation.reply_send starts
@@ -3677,13 +3794,58 @@ memory:
       (delegation.settings.private_conversation), so Act as me and
       recall_history may be offered there. Never another person's words, never the reply,
       never a turn that touched the speaker's mailbox.
-    - Paced: messages under MIN_CHARS (40) are skipped and each person gets at
+    - Paced: messages under MIN_CHARS (12) are skipped, so are questions under
+      SHORT_CHARS (40) and so are short thanks or yes replies with no figure and
+      the browser card's own go-ahead (history_chat.worth_a_pass, APP_SAYS,
+      checked against the UI constant by a test), and each person gets at
       most MAX_PASSES_PER_DAY (40) passes a day, counted in the company DB
       (history_chat_passes, history.take_pass) so the cap holds across
       workers and restarts. CHAT_PROMPT says requests to the assistant, questions and
       small talk are not notes; check_note runs with the message as body and
       allowed words. Shared threads are noted too, but read back only in a
       private chat.
+    - An errand handed to the Executive is not a note, even when it reaches
+      someone else ("call JR and ask if he's home for dinner"): CHAT_PROMPT
+      says so, and history_chat.errand_note drops what slips through (a
+      summary naming the assistant, an asked note whose quote opens with a
+      request verb or "can you", a summary with he/him or she/her both,
+      which reads two ways). Rufus saw such a note, garbled, on 2026-11-28.
+      A fact stated while asking is still a note ("his number is ..., his
+      name is Sam" is shared): CHAT_PROMPT says so.
+    - A button that starts a turn for the person speaks for them, so it says
+      what of it is their words (Session.notes_text, passed through
+      chat.start_background_turn): Do it (take_on) and Approve (alerts) pass
+      "", so nothing of the app's message or the Executive's offer is noted;
+      an answered card passes the answer alone, never the card's question.
+      The question goes as Session.notes_context (card talk: the headline),
+      shown to the pass in an <answering> block so a short answer ("the
+      8th") means something; it may lend the summary plain words but is
+      never quoted and gives no number, name or date (_unsaid on their words
+      alone); such a note is kept at medium trust.
+      A /chat or /chat/background request with memory_text (a briefing
+      hand-off seeds the Executive's own card) passes "" too (chat._app_seeded).
+      It only narrows: when the caller passed "" (host page, mailbox turn,
+      replay) nothing is noted, whatever notes_text says.
+    - What came back is kept instead: memory.history_heard.note_heard writes
+      one note, kind heard, from what the other side said (the words of a
+      text that answers one a chat asked for, until one answer is kept (history.heard_since), texts.errand_sent and
+      texts_watch._note_answer; a fork's phone calls can call it too). It is
+      someone else's words, so trust medium and the counterpart names them;
+      check_note runs on their words, their name and a few retelling words
+      (history_heard._RETOLD). Same switch and exclusions; no daily
+      pass count (it runs only for an answer to an errand they asked for).
+    - Chat notes pass skip_repeats to history.add_notes: against
+      notes from the same source and counterpart only, one with the same
+      kind and the same quote, or the same kind, the same figures, date words, names
+      and negations (history._specifics) and the same summary content words,
+      as a note from the last day (and the same due date) is not stored.
+      A changed answer (8 not 6, Thursday not Tuesday, "won't", late not home) is new.
+      Heard notes don't: one per errand is texts.errand_sent's (heard_since),
+      so the same answer to tomorrow's errand is tomorrow's note.
+    - Who someone is to the person ("JR is my son") or a standing preference
+      is not a note but a fact of their own: remember_fact with about_me
+      true (kept for them alone), from the chat or from the review after it
+      (chat_review _SYSTEM). Team facts stay business facts.
     - Notes record events, never instructions. Code sets trust, visibility
       and the checks; the model writes only the summary sentence.
     - The note-taker reads only the person's own sent words
@@ -3728,6 +3890,34 @@ memory:
       (session_store.recent_own_chats), so "again" / "we did it earlier"
       reaches search_past_chats first. A mail_private chat is counted, not
       named, unless the chat in progress is mail_private too.
+    - look_up (orchestrator/links_tools.py) returns what memory links to one
+      person or company in one step: who they are and where they work, the
+      facts and decisions that name them, the speaker's own notes with them,
+      figures worked out about them, their own chats about them and the
+      documents those chats cited. Offered where search_past_chats is, and an
+      own-recall tool like it (private rows, redacted, checked like a mail
+      read). A note or a mail_private chat enters only after _keep_private
+      and stays out when that fails. A name that fits several returns the
+      choices.
+    - The index is memory/links.py. memory_things holds one row per company
+      named in People's company field; memory_links holds pointers from a
+      row (note, fact, figure, chat, person) to the person, company,
+      department or document it is about. A link holds no text and no
+      reader. Plain code makes every link (no model). A person works at
+      their company (own field, or a shared non-free mail domain). A note is
+      with the person its counterpart names, by address then by name, only
+      when exactly one person fits. A note, fact, figure or chat title names
+      a person by full name or a company by name (a one-word company only as
+      written). A decision is in its department. A chat is linked to its
+      focus area's people and to the documents its replies cited.
+    - Invariant for links. The index never decides who reads a row.
+      links.linked_rows returns ids only, and look_up loads each row through
+      its own store as the speaker (facts.readable, history.get_note where
+      recall_person allows, the speaker's own figures, links.own_chats, People
+      as contacts_reachable_now shows it). ensure_fresh makes the code-made
+      links again whenever a source row changed (a signature of the source
+      tables, and once a day), so an expired note or a retired fact takes
+      its links with it. Links someone made by hand are kept.
     - The owner's briefs read the owner's own notes (memory.history_brief):
       the morning brief a FROM YOUR NOTES - DUE SOON block, the end-of-day
       digest a FROM YOUR NOTES - TODAY block. Only on the scheduler's
@@ -3736,6 +3926,19 @@ memory:
       never a teammate's notes. A run that used any is private_to_principal
       (the run history keeps PRIVATE_RUN_ARTIFACT) and the note ids with
       their state enter the fingerprint.
+    - First look (briefing.first_look) learns from a person's own mail once,
+      the first time they turn Act as me on with their mailbox connected (and,
+      once, for anyone who already had it on when it shipped): their
+      own sent words from 90 days and their calendar (30 back, 14 ahead, read in three windows so the event cap never cuts what is ahead), one
+      background-model call, up to 5 card lines and 6 more. A dated promise
+      quoted word for word from their sent words becomes a private open loop;
+      repeated work becomes a take-on workflow offer. Home shows the caller's
+      own card (GET /today first_look; POST /today/first-look/dismiss keeps the
+      lines, /forget drops them; GET /today/first-look feeds Memory's From
+      your email). Order-like lines are dropped. The lines reach only the person's own
+      conversation as a <first_look> user-turn block. Reading is not a step:
+      nothing holds or asks. Once per person; not connected yet retries hourly,
+      a failure after 6h, 3 tries at most.
     - The first week (briefing.first_week, seven days from the principal's
       People row) gives the briefs a GETTING STARTED block so a new install
       is never "quiet": goal rows or, while there are none (setup saves
@@ -4885,9 +5088,21 @@ departments:
     action approve|answer, label, plan), tell_me and turns (CardLine: who,
     text; only the reader's own lines); plan_title is "What I'll do" or
     "What I'll do · Changed by <name>"; the panel has no "ask" any more and
-    "approve" is not a button action (Approve is the first option); Dismiss
-    reads Skip on a card with options or Or tell me, and Edit & approve
-    stays only on a card without Or tell me. The web ProposalCard
+    "approve" is not a button action (the yes is the first option); the
+    dismiss button reads Skip (Got it on a card only to know), and Edit
+    first stays only on a card without Or tell me. Button words are the
+    same on every card - yes is the step's own verb where it has a plain
+    one (card_details.yes_word reads the step's line - Email, Text,
+    Message, Reply, Send give Send; Call gives Call; Open gives Open it;
+    several steps say how many), else Do it; card_details.served puts it
+    on a held step's payload as yes, and the web cards (lib/cardWords.ts),
+    the chat-app cards (channel_cards.card_options) use it; a Home card
+    with a plan in the Executive's own words and no action_label says Do
+    it (the yes starts a turn, not one exact step), as does one another
+    card joined; a meeting's card says Book it everywhere. No is
+    always Skip; Got it is only on a to-know card; Snooze is the only one
+    that comes back. No card says Approve, Not now or Dismiss, and
+    levels.waiting_result tells the model so. The web ProposalCard
     (briefing/CardTalk.tsx) draws it, with each other option's plan in full
     under its label (the first option's plan is under What I'll do) and
     "On it…" while a line is sending; a watch row's Correct it uses the
@@ -4896,7 +5111,9 @@ departments:
   cadence: |
     openexecutive.departments.cadence — supports `daily@HH:MM`,
     `weekly@DOW@HH:MM` or `weekly@DOW-HH:MM` (DOW is a 3-letter day,
-    e.g. `weekly@thu@09:00`), and `quarterly@DD-HH:MM`. Times are UTC.
+    e.g. `weekly@thu@09:00`), `quarterly@DD-HH:MM`, and `every@Nm` /
+    `every@Nh` for any interval (`every@1h` is hourly, on the hour). Times
+    are UTC.
     `PATCH /departments/{slug}` rejects a spec that does not parse (bad
     format, unknown DOW, out-of-range time) with a 422 naming the valid
     formats (`is_valid_cadence_spec`); an empty spec means no cadence
@@ -5383,7 +5600,27 @@ people:
     archives an add or restores the old value if unchanged since; undo and
     dismiss block (email, field, value) in contact_keeper_blocks so it is
     never proposed again. A chat add (people_tools.handle_upsert_person) is
-    recorded with reason asked so it has an Undo. Routes /contacts/* answer
+    recorded with reason asked so it has an Undo. A call the principal had
+    the Executive make (note_call, for a phone integration to call once the
+    call connects) keeps the number: a new contact (reason called) under the
+    name they called them by (clean_call_name drops "(Olivia's son)" and
+    ", Fabrikam"), with that number as its mobile, or the mobile of the one
+    contact who already goes by that name and has no phone (a suggestion
+    whatever the switch when only the first name matched; a teammate's
+    name changes no one: their record is theirs). Why the number
+    is the key: such a contact has no address, so the change row keeps
+    "tel:" and the number's last ten digits where an address goes, and
+    Undo and Not now block that number. A number anyone on People has
+    (archived too), an archived person of that name, two people of that
+    name, and a teammate's call add nothing.
+    note_told keeps what the principal told the Executive in their own words
+    (reason told; the caller checks the words): a number as a call, an
+    address only for someone new (an address is how mail finds a person, so
+    it is never put on someone already there), and a relation ("son") as the
+    empty or keeper-set relationship (people.relationship, beside role and
+    company) of the one contact of that name; a signature's role never
+    replaces it.
+    Routes /contacts/* answer
     caller_is_principal only (404 otherwise). /today/activity gives the
     principal one contacts_kept row per day with changes.
     people.contact_notes keeps what the Executive remembers about each
@@ -5803,15 +6040,49 @@ scheduler:
     At fire time (runner._since_scheduled_block): an ad hoc row back to the
     person who set it (runner._followup_owner: created_by_person_id, else
     the originating session's owner, the principal when it has none; only
-    when the address is their own, runner._own_ref) gets their own chat
+    a row back to them, runner._own_ref) gets their own chat
     messages since created_at (session_store.own_messages_since: role user,
     sent by them or in their own conversation from before senders were
-    recorded; newest 30, 300 chars each) in <since_scheduled> tags, and is
-    asked to answer ALREADY_HANDLED: <why> and send nothing when that shows
-    it is done. The runner then marks the row cancelled (last_error
-    'skipped: already handled (...)') and audits phase skipped. The
-    teammate path (_run_teammate_followup) applies the same block and skips
-    its own send. Only the person's own words are quoted, never replies, so
+    recorded; newest 30, 300 chars each; each stamped in company time, as
+    "now" and a moved time are, so "tomorrow" reads from the day it was
+    written there) in <since_scheduled> tags, and is
+    told that what they said last wins: asked since to change it, the run
+    sends it changed; when it only looks done, it still sends its one
+    message and says so. Whether it goes at all is settled before any run,
+    for every follow-up whoever it is addressed to: runner._setter_decision
+    (the routing model, one forced tool, writes nothing) reads what the
+    setter wrote since and answers send, paused (a hold with no time, or
+    until something happens), dropped, or moved with a new time (a hold until a date or
+    time). Moved, nothing runs: the row waits for its new time
+    (episodic.reschedule_action) and the setter gets a line saying when; a
+    time that has passed or is past the horizon sends it as set. The message that set the follow-up
+    is never read as said since: a turn saves its message when it ends,
+    after the row, with any it folded in and then its reply, so the
+    originating conversation's messages before its first reply within 15
+    minutes after created_at are left out (own_messages_since(after_turn_in=));
+    with no such reply nothing is. The decision answers paused, dropped or
+    moved only for a message clearly about this follow-up.
+    For whether it goes, a repeat's next occurrence and a moved one (here
+    or by move_followup) count words only from when
+    they were queued or moved (scheduled_actions.read_since; a move in chat
+    also leaves out its own turn's message, read_since_turn_in), so a word
+    already acted on ("hold it until tomorrow") is never read again. The run that
+    writes it still sees everything since created_at, so a change of
+    wording asked before a move still shows. Paused or
+    dropped, nothing runs: the setter gets one fixed line
+    (runner._set_aside_line; a repeating one says it still repeats and how
+    to stop it; a line that can't reach them is logged, and what they asked
+    is still recorded, never asked again), and the occurrence is cancelled with the reason and audited phase
+    paused or dropped, not delivered (_as_setter_said, _end_as_asked). Read
+    from their chats, a drop never ends a repeating series: only this time
+    goes. A failed read sends it as set. No marker is read from a run's
+    reply (11-25: a marker read from free text cancelled real messages such
+    as "Your ads are PAUSED.", and missed a hold written after other words).
+    The runner never cancels the row on the run's own judgement (a reminder
+    someone asked for was dropped as "already handled"). The teammate path
+    (_run_teammate_followup) applies the same decision and block and sends
+    what it wrote. A row to someone else, on either path, never shows the
+    setter's chat to the run that writes to that someone. Only the person's own words are quoted, never replies, so
     mail a reply quoted cannot reach an unattended run this way. In chat:
     every turn by a verified speaker carries <pending_followups> in the user
     turn (correction_tools.pending_followups_block, list_followups' ownership
@@ -5917,6 +6188,8 @@ scheduler:
     - "alert_review_scan — internal heartbeat row owned by the Executive alert review (`alerts.review`). Bootstrapped idempotently at scheduler startup when `ALERT_REVIEW_ENABLED`, fires every `ALERT_REVIEW_INTERVAL_HOURS` (default 6); the runner calls `run_alert_review(reason='heartbeat')`, marks done, and chains the next tick — same crash-resilient shape as nudge_scan. `_run_principal_brief` also runs a `pre_brief` pass before the morning brief so the brief reflects fresh verdicts (a review failure never blocks the brief). Bypasses outbound dispatch itself; the moves it makes go through the real DM / draft handlers. See the `alert_review:` key. Not a kind but loop-level: the runner also calls `_maybe_sweep_alerts` (alert TTL expiry, `alerts.lifecycle.expire_stale_alerts`) once at boot and every 15 min at the top of the tick — BEFORE the company-profile and rotation gates, so an old backlog expires even pre-onboarding — pure DB hygiene, no heartbeat row. Also loop-level: `_maybe_refresh_narrative` (AFTER the pause, profile and rotation gates, since it can spend a model call) starts `today.refresh_principal_narrative` as its own task every BRIEFING_NARRATIVE_REFRESH_MINUTES (default 10; 0 = off) between BRIEFING_NARRATIVE_REFRESH_START_HOUR and _END_HOUR (06–22) local, never while the previous one runs. It refreshes the cached calendar read and rewrites the principal's /today header only when its key moved, so the page is current before anyone opens it. Also loop-level, after the same gates: `_maybe_scan_inbox` starts the Act as me inbox watcher's due scans (`delegation.inbox.maybe_scan`) as one task, never while the previous one runs — see delegation.inbox_watcher."
     - proactive_nudge — per-channel nudge action emitted by `run_nudge_scan`. Carries a `scope_key` for cooldown dedup and `assigned_to_person_id` for a dispatch-time on-leave re-check that runs BEFORE the ad-hoc dispatch path: if the assignee has gone unreachable since the scan, the runner reschedules into the next available slot (clamped to fall after on_leave_until) or drops the nudge with an audit event rather than dispatching to a deaf channel.
     - "principal_brief_morning — Shift 3 recurring row that runs the `morning_brief` workflow and sends the artifact to EVERY active principal via `deliver_to_each_principal` — one DM each, on that person's own channels (preferred channel honoured, email through the MCP gateway; see `workflows` → morning_brief). When no channel can reach the principal the brief is still generated and stored as a run with its artifact (a web-only principal reads it on the Artifacts page); it is just not delivered, which is audited, and the next occurrence is chained. Seeded once per database at scheduler startup via `seed_principal_briefs()`; each fire chains the next occurrence in `_run_principal_brief()` so the recurring rhythm survives crashes. Time of day defaults to 08:00 in the user's zone (memory.workspace_settings.get_user_timezone: the workspace's zone, else USER_TIMEZONE, else UTC), computed DST-safe via `departments.cadence._parse_cadence_spec('daily@HH:MM', after, tz)`. A valid `PRINCIPAL_BRIEF_MORNING_TIME` (HH:MM) pins the time and is still read as UTC, as before zones existed, so a pinned time never moves; a malformed value is logged and ignored like an unset one. An install that set USER_TIMEZONE but pinned nothing does move to that zone, from each kind's first fire after the upgrade (rows seeded before it keep their old UTC time once). A change of zone runs `reschedule_principal_rhythm()`, which re-times each kind's PENDING, not-yet-due row IN PLACE (UPDATE run_at, guarded on the row being unchanged since it was read) and never inserts or cancels, so it cannot race the chain's mark_done → enqueue gap into a duplicate. New time: the next occurrence in the new zone after max(now, the kind's last fired run + 12h) — never two runs of a kind within 12h — except that if it is more than 12h later than the row's current time (moving would skip a day, e.g. at 07:59Z moving to Europe/London) the row keeps its time once. A kind with no such row (running, between mark_done and its chain insert, or a due row held by a pause / missing profile) is left alone; its chain times the next one in the new zone, and the chain itself starts from max(now, fired run_at + 12h) so a zone change mid-run cannot put a second brief hours after the first."
+    - "teammate briefs — right after principal_brief_morning, scheduler.runner._send_teammate_briefs sends each active team person (not the principal, not archived, NotificationSettings.morning_brief on) their own brief from briefing.teammate_brief: read from their Home slice (today._viewer_slice) only, written only when something is on their plate and its fingerprint moved, with per-person item memory (briefing.brief_items, kind teammate_brief_morning), delivered by deliver_to_person (email only when they used the Executive or chose email), recorded only once delivered, audit rows private_to_person. Sent one at a time; one failure never stops the rest."
+    - "brief item memory — briefing.brief_items keeps per brief and per reader a state for each card, goal at risk, department, waited-on person and dated item it told (never a time), in briefing_narrative under brief_items:<kind>[:<person id>], recorded after delivery. render_briefing_context(told=...) splits open cards into changed-or-new and ALREADY TOLD (one closing Still open line), drops unchanged told goals and people, and tells a card due past 14 days once. The fingerprint hashes only what reflection flags are about (brief_state.reflection_keys) and leaves the owner's own chats out, so a reworded reflection or a chat no longer re-sends the same brief. drop_empty_lines removes lines that only say a part is empty or talk about the brief itself."
     - "principal_brief_eod — same shape as morning_brief, fires once per day at 18:00 in the user's zone (an explicitly set `PRINCIPAL_BRIEF_EOD_TIME` is read as UTC). Runs `end_of_day_digest` workflow. Both brief kinds bypass the per-channel anti-spam guards because the principal is by definition deliverable (channel_ref=`principal`, channel=`__internal__` triggers the workflow run rather than a direct send)."
     - "executive_reflection — Shift 5 recurring row. Seeded alongside the principal briefs (idempotent via `_has_pending_brief`), default 07:30 in the user's zone (an explicitly set `PRINCIPAL_REFLECTION_TIME` is read as UTC). The scheduler runs `_run_executive_reflection`: invokes the `executive_reflection` workflow, stores the artifact via `complete_run`, audits the outcome, then chains the next occurrence — same crash-survival pattern as principal briefs. Unlike the briefs, the artifact is NOT delivered to the principal — the morning brief that fires 30 minutes later surfaces what reflection decided via the existing /today/activity rail."
     - "principal_weekly_review — solo-only recurring row that runs the `weekly_review` workflow and delivers the artifact through `deliver_to_each_principal`, exactly like the briefs (`runner._PRINCIPAL_WORKFLOWS` maps each kind to its workflow; the delivery outcome is recorded under `brief_delivery:principal_weekly_review` and counted by `brief_state.last_delivery_outcome` via `DELIVERY_KINDS`, so the Briefing notice and Setup status report a weekly review that was not sent). Default Friday 16:00 in the user's zone (`weekly@fri@16:00` through the DST-safe cadence parser); `PRINCIPAL_WEEKLY_REVIEW_TIME` takes a whole weekly spec (`weekly@DOW@HH:MM`) read as UTC when valid, like the other pinned times, and a malformed value is logged and ignored. Seeded by `seed_principal_briefs()` only when the workspace is solo; `set_workspace_mode('solo')` seeds it (`seed_weekly_review`), `set_workspace_mode('team')` cancels its pending row (`cancel_weekly_reviews`); a row that fires while the STORED mode is team is marked cancelled without running or chaining, and a solo run chains only while the workspace is still solo. Both checks use `_team_for_sure` → `workspace_settings.read_stored_mode()` (None when the read fails or the stored value is not a mode) and fail open: an unreadable mode is not team, so a locked DB neither retires the row nor breaks the chain (`get_workspace` would have read it as team). The weekly chain (`_enqueue_next_principal_brief`) also skips when a weekly row is already pending (`_has_pending_brief`), so a switch to solo that seeds one while a run finishes cannot leave two. Minimum gap between two runs (`_min_gap`, used by `_chain_after` and `reschedule_principal_rhythm`) is 3.5 days instead of 12h, so a zone change can neither run it twice in a week nor skip one."
@@ -6336,9 +6609,11 @@ chat:
     excluded) or the reply, and the lesson deny patterns and non-Latin check
     refuse links, handles, markup, instruction and approval talk. Withheld
     from unattended, private-to-principal and MCP-client turns; private
-    dispatch row. The tool description asks for only lasting numbers about
-    the business (its own prices, plans, targets, terms, a customer's or deal's
-    numbers, ids it was issued); shopping and web-search lookups and live
+    dispatch row. The tool description asks for only lasting numbers they
+    will need again: about the business (its own prices, plans, targets, terms,
+    a customer's or deal's numbers, ids it was issued) or, with life personal,
+    their own life (their own plan, account, loan or statement); one-off
+    shopping and web-search lookups and live
     counts it would look up again (sign-ups, a waitlist, open issues, stars)
     are left out, since they filled the list with noise. Same subject (stem
     key) replaces, and so does the same value under another name for it
@@ -6352,6 +6627,13 @@ chat:
     or from_host. A mail turn's figures are marked private and stay theirs.
     GET / DELETE /memories/worked-out (api/routes/worked_out.py), the
     caller's own only.
+    Work and Personal: each figure has a life column (work, the default, or
+    personal), added in place on an older table. keep_figure takes life, and
+    a lasting number from the person's own life (their own plan, household,
+    health, family or travel) is kept as personal rather than dropped; one-off
+    lookups still keep nothing. The Memories page shows the two as sections
+    (lib/figureSections.ts) and PATCH takes life to move one. Rufus asked on
+    2026-11-29 that personal figures get their own section, not be deleted.
     Never the app's own status: what the Executive tracks itself (follow-ups
     people owe, reminders, watchlist, goals, roster) changes hourly and is
     always read live, so a count of it is no figure about the person. Tools
@@ -6407,8 +6689,10 @@ chat:
     and whether the reply knew it (covered / not_known). Questions it could
     not answer (memory/knowledge_gaps.py): a not_known question backed by
     half its content words in their message, whose reply's saved sources name
-    no company document, from a turn not private to its person, goes on
-    knowledge_gaps; a matching question from the same person is kept as
+    no company document, from a turn not private to its person, and that no
+    later turn of the same chat answered (covered), goes on knowledge_gaps
+    (a figure in a connected app, e.g. payments or a CRM, is a live record,
+    not a question); a matching question from the same person is kept as
     another ask on their line (knowledge_gap_asks); a covered answer to that person that drew on a company document,
     a document added, a taught answer (a standing fact) or a dismiss closes
     it. The principal sees each open line built only from its asks in chats
@@ -6439,7 +6723,9 @@ chat:
     (_LESSON_DENY) or non-Latin letters, re-checked with its length (8-240 chars) on every render. The review's audit row lists each refused learn/fix and why
     (refused: tool + check wording or reason code, never their text).
     Stored in chat_review_lessons (shared is legacy, always 0); chat_review_lesson_uses
-    records which turn id, and whose, saw which lesson. Reaches a turn by keyword match (two shared content words
+    records which turn id, and whose, saw which lesson, and the verdict that turn was
+    then graded (kept there for lessons.went_right, the Learning card's "replies that went right
+    with a lesson", since the review prunes fine turns after a week). Reaches a turn by keyword match (two shared content words
     between lesson+quote and the message, or the name the lesson defines, like
     "Atlas means ..." or "your name is R2", written mid-sentence in the message;
     no vector index): the Executive's
@@ -6502,7 +6788,7 @@ chat:
     prompt change or a person approving it; the counters are the check that
     it helped.
   module: openexecutive.api.routes.chat
-  endpoint: POST /chat — server-sent events stream of the live turn. POST /chat/stop halts one mid-flight. POST /chat/add hands it a message the person typed while it works. POST /chat/hand-over (I'll finish it) asks it to stop working and write up what it has; the loop takes it at its next step, runs no more tools, and the reply is the write-up. POST /chat/background starts a new chat the server answers to the end with no reader (202 + session_id; the caller request is wrapped so is_disconnected is always false, the stream is drained by a task kept in _background_tasks; at most 3 per owner key in _background_counts, claimed before the first await so a burst cannot pass together, else 429).
+  endpoint: POST /chat — server-sent events stream of the live turn. POST /chat/stop halts one mid-flight. POST /chat/add hands it a message the person typed while it works. POST /chat/hand-over (I'll finish it) asks it to stop working and write up what it has; the loop takes it at its next step, runs no more tools, and the reply is the write-up. POST /chat/background starts a new chat the server answers to the end with no reader (202 + session_id; the caller request is wrapped so is_disconnected is always false, the stream is drained by a task kept in _background_tasks; at most 3 per owner key in _background_counts, claimed before the first await so a burst cannot pass together, else 429). An optional session_id carries on in the caller's own chat (or one shared with them, _turn_access); any other id gets a fresh chat minted there, and the response names the chat used. The Texts page's Text someone uses it so the ask runs without leaving the page (components/lists/PageAsks.tsx).
   sse_event_types:
     - "chunk — one text delta from the assistant response stream. Fields: type, content, session_id."
     - "thinking — keepalive emitted at the start of EVERY tool-use round, not just specialist ones. Fields: type, session_id. It carries no tool information, so the UI uses it purely as an in-flight boolean and takes the wording from the `activity` event that immediately precedes it. It used to be the sole driver of a hardcoded 'Consulting specialists…' string, which is why an MCP or calendar round looked like a specialist fan-out."
@@ -6516,6 +6802,7 @@ chat:
     - "form_patch — emitted when the Executive calls `propose_form_values` (Ask OE panel form-fill tier). Fields: type, form_id, fields (name → proposed value map), rationale, iteration. The panel applies the values into the registered on-screen form as highlighted suggestions; nothing is saved server-side and the user submits through the form's normal Save. NOT persisted with the assistant message (same deferred-persistence bucket as the action-chip note below predating chip persistence) — reopening a panel session loses the proposal cards, though values already applied to a form are unaffected."
     - "stopped — the user halted the turn via POST /chat/stop. Carries type + session_id. ALWAYS followed by `done` over the same still-open stream: the server winds the turn down and reports, rather than the connection simply dying, so a consumer's state machine reaches its normal terminal state and there is no abort path to special-case. Deliberately NOT an `error` — a stop is a user decision, not a failure — so a consumer that ignores the event degrades to 'the turn ended normally', which is the safe reading. Whatever the Executive produced before the stop is persisted and flagged (chat_messages.stopped)."
     - "sources — sent by the route once per turn after the reply, also when it was stopped or timed out, before the stopped / error / done frames; only when the reply has text and the turn looked at something or had to leave an area out. Fields: type, session_id, sources ([{kind: company|knowledge|notion|research|document|web, title, url: http(s), /artifacts/<id> for a document, or null}], ≤12, ≤6 web, cited pages first), unavailable ([area], e.g. \"finance\" — never a specialist name). Persisted as chat_messages.sources; see routing.answer_sources."
+    - "timeline — what the turn has done so far, sent whole by the route each time a tool round, a show_progress call or an action chip changes it (orchestrator/turn_timeline.TurnTimeline). Fields: type, session_id, task, seconds, done, steps ([{label, kind: look|work|do, at (seconds into the turn), state: done|current|waits|tried|stopped (stopped: the step running when the turn was stopped or timed out), detail (what it read, e.g. \"4 emails\"), found (lines from show_progress), card_id (the approval card a waiting step is on), icon (what it touched, orchestrator/step_icons.ICONS: mail, calendar, web, page, click, doc, person, chat, phone, memory, think, task, workflow, card, app), site (the website a browser step that ran was on: the page the browser reported after the step, posted by browser/tools as a step_site event on turn_live that the route keeps off the client stream, never the address the model asked for, and kept by the rounds after it on that page; sent only on done or current steps; or the connected app a step reached (an activity's site: step_icons.app_site for a gateway server it knows, like stripe__* -> stripe.com, or an extension tool's ExtraTool.site; that step's icon is app); the chat shows that site's favicon from GET /favicon/{site} on the step that opened it or the app step, and on the reply's chip while that step runs, which fetches server-side through fetch_bounded, every address and redirect https on a public name with no port (fetch_bounded's hop_ok), one lookup per person and site, four at once, 20s each, 32 waiting in all and 12 per person at most, cached per person; a step's line names the site only once the browser reports the step ran there)}]), reads ([\"4 emails\", \"Your calendar\"]). The last one (done: true) follows the reply and its sources event, and is persisted as chat_messages.steps and returned as steps on GET /sessions/{id}/messages. Steps held for an outside read are added as waiting. It records only; it decides nothing."
     - "message_added — the running turn took messages the person sent while it worked (POST /chat/add). Fields: type, ids (the client-minted message ids). Emitted by the agent loop at the step boundary where it took them. A message the client queued that no `message_added` names was never seen, and the client sends it as the next turn."
     - "hand_over — a step in the person's browser only they can do (browser_hand_over), asked in their own chat before the round runs (browser/tools.hand_over_asks). Fields: type, session_id, id (the hand-over's id, reserved by browser.handover.reserve), text, detail, done_label, stop_label, all the server's words. The web chat shows it under the live line with Done and Stop (POST /browser/hand-over/{id}) until the next activity or reply text; its Needs you card waits CARD_AFTER_S and goes out only if this is unanswered. Never saved, never sent to others in a shared chat."
     - "handing_over — the running turn took an I'll finish it request (POST /chat/hand-over). Fields: type. Emitted by the agent loop at the step boundary; it runs no tool after it, and its reply is a write-up of what it found and did so far."
@@ -7314,6 +7601,7 @@ external_monitoring:
       - "edgar — SEC EDGAR filings. Watchlist `target` is a ticker (e.g. 'AAPL') or CIK; polls SEC's browse-edgar Atom feed (`/cgi-bin/browse-edgar?action=getcompany&CIK=…&output=atom`, whose CIK param resolves a ticker server-side, so no ticker→CIK table is shipped), parsed with feedparser. Emits one Signal per new filing whose form is in the filter (`trigger.forms`, default {8-K, 10-K, 10-Q}; amendments like 8-K/A match their base form). Dedup on the filing's accession number (globally unique — the cleanest natural key of any source). Provenance is the filing-index URL. Severity hint: 8-K HIGH (material-event report), 10-K/10-Q MEDIUM, else LOW. Keyless, but SEC's fair-access policy requires a descriptive User-Agent with a contact — sent via the EDGAR_USER_AGENT setting (operators should override the default with a real contact). Reuses fetch_bounded (now with a per-call user_agent override), validate_target_url, and the standard dedup/Signal pattern. The entry's <updated> lands on Signal.published_at and the adapter declares `seed_on_first_poll`, so a new watch baselines past filings instead of replaying them and filings older than EXTERNAL_MONITOR_MAX_SIGNAL_AGE_DAYS are `suppressed_stale`."
       - "page_watch — generic web-page change detection for feed-less pages (pricing, careers, leadership, ToS). Watchlist `target` is the page URL. STATEFUL (the first stateful adapter): each poll fetches the page (bounded, SSRF-guarded), reduces it to normalized visible text (drops script/style/comments/tags, unescapes entities, collapses whitespace — so markup/layout churn doesn't register), hashes the FULL normalized text (so a change anywhere registers — no length blind spot), and compares to the last-seen hash in `page_watch_state`. First observation stores a baseline and emits NOTHING; an unchanged page emits nothing; a changed page emits ONE Signal carrying a difflib-based change summary (~N% differs + the added text; the diff/snapshot are length-capped but detection is not) and updates the baseline. Severity hint LOW (page diffs are noisy), so like query the pipeline grades it from the capture-time relevance read BEFORE the floor gate; before that, every research page watch (MEDIUM floor) was silenced. The summary names the headlines the change added (title-like links not on the page last time, kept in page_watch_state.links_json, also in raw_payload.new_links and as New: lines in the alert body), else the added text. A watch that alerted in the last 24 hours holds further changes as held_digest; the end of the next scan past the window sends them as one alert. Research may not propose a page that never changes (target_validation.page_watch_target_problem: sign-in-walled sites, document files, dated or title-slug single articles), and the sweep retires existing research rows on such targets. Rows are polled on their own cadence, never faster than the 6-hour floor; research page watches default to daily. Dedup key folds slug + UTC date + content hash (mirrors stock — a state seen again on a later day re-alerts; same-day repeats dedup). Optional `trigger.keywords` only surfaces a change when the change itself (summary + added text) matches. Reads/writes its state via the db_path threaded through Source.poll. The reduction (html_to_text, which insert-time validation also runs on the request path) takes whatever the server sends and runs synchronously on the event loop, so every step is one forward pass: comments and script/style/noscript blocks by a scan, the remaining tags by utils.html_tags.strip_tags (shared with delegation.gmail), never a backtracking regex. That reduction is utils.html_tags.visible_text (with its _strip_blocks scan), shared with the chat's client-side web_fetch; html_to_text keeps only the utf-8 decode of the bytes. The scan lowercases ASCII only, because str.lower() lengthens some characters (İ becomes two) and the scan slices the original by positions found in the lowered copy; a watched page whose old reduction that misalignment altered (an İ before a script or style block, for instance) therefore hashed differently once after that fix and raised one change signal. The `<[^>]+>` strip it replaced rescanned to the end of the page from every '<' that nothing closed — about 40 minutes of CPU for a 2 MB page, with the API frozen meanwhile. Such a '<' stays text, and a unit test times crafted pages. The keyless httpx fetcher is the only fetch path. A row written before the xcrawl scrape path was removed still carries `config.fetch = \"xcrawl\"` (PAGE_WATCH_FETCH_LEGACY_XCRAWL) and a baseline hashed from scraped markdown; the adapter treats that marker as a stale baseline — the next poll re-captures the baseline from the plain fetch WITHOUT emitting a signal and clears the marker in place (store.remove_watchlist_config_key, a SQL json_remove so a concurrent edit to another config key is kept), so the change of fetcher is never reported as a page change. An unsaved item (no id) cannot have its marker cleared and is compared normally."
       - "mailbox — email watch (monitoring/mailbox.py, sources/mailbox.py), the person who set it is its owner (config.mailbox_of; no one asking, no watch). It covers mail to the Executive and, only while connected, their own inbox. Mail to the Executive: email_poller._handle_mail (its own mailbox and every MailSource) calls _note_watches -> mailbox.note_executive_mail for every message, automated senders included; a match is kept in mailbox_executive_mail (watchlist_id, message_id, thread, sender, subject) only when its owner could already see it, the audit log's reach (mailbox.seen_by: a teammate's proven own mail theirs alone, every other email the principal's; automated mail is passed as private); the sender's proof is asked only on a match and an unproven email keeps no thread, so it never joins a card (security review: a forged From with a real References header could append its subject to an open Approve card); at most EXECUTIVE_MAIL_PER_POLL (50) rows a poll; the watch is made due (store.poll_soon) and a scan is asked for; the poll emits one HIGH signal per kept row (dedup mailbox:<id>:exec:<message id>) and drops the rows. Own inbox: gmail_for(...).received_since since config.read_through (10 min overlap), dedup mailbox:<id>:<message id>. Signals carry raw_payload mail_thread and mail_from; monitoring.pipeline passes them to AlertEvent, and alerts.pipeline gives them to one_card.about as thread and person (one_card.mail_person = mail:<sender>), so the card joins the one open on that mail thread. If nothing by a day: config.quiet_by and quiet_since (quiet_by on add and tune, at most QUIET_MAX_DAYS 90); from QUIET_PING_AT 9:00 in get_user_timezone on that day, with nothing fired since quiet_since, one choice card (needs choice; Ask <who> / Wait another day; dedup mailbox:<id>:quiet:<day>). Watch list words: describe.trigger_line <senders> emails the Executive or you, describe.quiet_line Ping if nothing by Wed Nov 25 (WatchlistView.quiet_line, web and phone). Why: Rufus (2026-11-21) asked for one watch over the Executive's inbox that joins the existing card and pings when nothing comes; privacy hides, never stops."
+      - "own watch — a watch someone sets up for themselves in their own chat (add_watchlist_entry: it tells the person asking and serves no goal) records them as config.set_by (monitoring/mailbox.set_by, own_config). It is theirs like the chat: mailbox.shown_to lists and shows it only to them, mailbox.audit_privacy keeps its rows theirs, and monitoring.pipeline routes its cards to them with AlertEvent.own_watch_of, kept as alerts.owner_person_id; alerts.models.own_watch_owner (a watch: card with an owner) makes visible_alert show it only to that reader, so Home, the brief and the rail leave it out for everyone else. It is routed to them by id (the principal too) and named with mailbox.own_slug,; its cards (alerts.models.is_one_persons: the review, triage context, delivery, the approval audit) and recent signals (list_recent_signals) keep to them too; its cards key as watch:<slug>#own:<id> so they never fold into anyone else's. A watch for someone else, a goal, or from research stays the company's. Why: Test lab 11-25, a teammate's egg-price watch showed on an admin's Home."
   insert_validation: |
     monitoring.target_validation.validate_and_normalize_target — runs at
     insert time on BOTH watchlist surfaces (POST /watchlist and the
@@ -7446,6 +7734,52 @@ external_monitoring:
     the person who said it); the card has no Undo any more. 60 calls an
     hour. No approval and no gate: it changes only the watch's
     notes, the same field the watch page and tune_watchlist_entry edit.
+  finds_placement: |
+    Where a find that met its trigger shows (monitoring.pipeline.placement),
+    decided after enrichment and before the page digest: for query,
+    page_watch and rss finds with a relevance read, >= RELEVANCE_CARD (0.7)
+    is a card, >= RELEVANCE_BRIEF (0.4) is a brief line (outcome brief_line
+    plus a watch_found_quietly audit row "Noticed on ..."), lower is kept on
+    the watch page only (suppressed_low_relevance). Email watches, other
+    sources, no read, and trigger every_change always get a card. Why - the
+    audit of real watch lists found most cards were dismissed or expired
+    unopened, while the relevance score that could tell them apart was used
+    only for severity. This is where a find is shown, never whether a step
+    runs, so it does not touch levels or the gate.
+    Triage's answer is kept: schedule_evaluation(event, then=...) and
+    evaluate_and_dispatch(..., on_card=...) report the card an event landed
+    on (a coalesced repeat reports the card it joined); _after_triage writes
+    it to external_signals.promoted_alert_id (never filled before, so the
+    noise question counted nothing) or marks suppressed_triage with
+    enrichment_json.triage_reason, audits it, and rewrites last_check_note.
+    A failed evaluation reports no card (triage_error).
+    Web search: each poll shows up to 30 headlines found in the last 30 days
+    by this watch, plus those other live company query watches showed (card,
+    brief line, digest; never a suggestion's or a page-only find)
+    (store.recent_query_finds) in a fenced <already_reported> block, drops
+    results with a reported link or a headline that is the same story
+    (query.story_words / same_story: the watched subject's words left out,
+    the shorter headline's distinctive words all in the longer, within 2x
+    length, numbers equal - a changed verb is another story, since dropping
+    a real story costs more than a repeat triage still catches), and reads a
+    publish date into published_at so the age gate applies.
+    Pages: only_counts_or_marks observes a change with no new links whose
+    only differences are bare counts moved by 25 percent or less, and punctuation (no decimal, date or
+    time; no currency or rate mark on a changed number, and no money, rate,
+    size, month, quarter or version word within 3 words of it)
+    and sends nothing, unless every_change.
+    Steer: steer_watch has stop_watch; /alerts/{id}/say turns the watch off
+    (stopped in the reply). Before, "stop" only rewrote notes.
+    Noise: an expired card (only unread cards expire) counts as half a
+    dismissal (WatchNoise.recent_expired_unread).
+    Review: a watch's card already reviewed is a candidate again after a
+    find joins it (last_seen_at after last_reviewed_at), else only every 4th
+    interval (its other evidence can still move).
+    Chat tools: add_watchlist_entry defaults cadence to daily (15min for
+    stock and vendor_status, real_time for mailbox) and lists overlapping
+    company watches under overlaps (informational, never stops the add).
+    Reflection reads 7 days of card and brief_line finds, fenced untrusted,
+    with the initiative each touched.
   alerts_integration: |
     `promote_signal_to_alert` builds an `AlertEvent(source=signal_kind,
     external_id=dedup_key, subject, body)` whose body interleaves the
@@ -8425,6 +8759,21 @@ workflows:
     files must be str -> valid base64 (b64decode validate=True) or the job
     errors, so a bad runner reply can't raise in the handler. The runner is
     trusted to isolate jobs.
+    Streamed result files: the job sends stream_files: true and
+    stream_max_bytes _MAX_STREAMED_BYTES (200 MB), keeping max_* at the old
+    25 MB so a runner that ignores them works as before; the reply is the
+    result JSON, a
+    newline, then each file in file_sizes ([name, size] pairs) back to back.
+    _listed_sizes rejects the whole reply on any bad entry or a total over the
+    cap (every byte after the result belongs to some file); _receive writes
+    each file to python_jobs/.incoming/<uuid>/ as it arrives (a name failing
+    _SAFE_NAME is read past, not kept), raising _CutOff on a short reply, and
+    the handler moves them into the job folder (_keep paths); only files up
+    to conversation_files.MAX_FILE_BYTES (and within its total) get a
+    handle; files inside and after the result are kept under one job. Only
+    a result listing file_sizes is read as streamed; a result followed by
+    whitespace alone is the old format (files inside the result). _prune drops .incoming
+    folders older than a day; _KEEP_TOTAL_BYTES is 500 MB.
     A non-200 reply whose JSON body has run_locally: true (and an optional
     reason, at most 300 chars; body read up to 4 KiB, _turned_away) makes
     run_job run the job in the local sandbox when _local_sandbox_ready(),
@@ -8437,9 +8786,48 @@ workflows:
     pushed to machines that must boot) is appended to the tool description by
     python_job.offered_definition (cached per process, so the tool prefix
     stays stable) for chat, research and reflection toolkits alike; the description otherwise says only the listed libraries
-    are installed, and the model refused jobs needing scipy and the like. The
+    are installed, and the model refused jobs needing scipy and the like.
+    PYTHON_JOB_EXTRA_COMMANDS (same rules; each a command name with an
+    optional one-word product name, "soffice (LibreOffice)") names command-line tools the
+    runner has, which a job runs with subprocess (ffmpeg, pandoc and the like). The
     workflows group label says jobs work with or without files: "on files"
     alone made the model refuse jobs on data typed into the chat.
+    Long jobs carry on (workflows/python_job_later.py): on a web chat turn
+    (not unattended) with a runner, the handler waits WAIT_IN_TURN_S (60 s)
+    then answers running: true with the job's label; the job runs on with
+    PYTHON_JOB_BACKGROUND_TIMEOUT_S (900 s; run_job's local_timeout_s keeps a
+    turned-away job here at PYTHON_JOB_TIMEOUT_S) and a python_jobs_running row
+    (GET /python-jobs/running, caller's own chat only, else []). When it
+    ends, an unattended Executive turn under the chat's turn lock, in a
+    fresh Session for the asker (_asker keeps only who asked and privacy;
+    a teammate gets run_for_person_id and set_by_person_id as in
+    scheduler.runner, so their rules and cards apply;
+    the result is a python_job untrusted block that outside_content checks
+    like quoted mail; save_as reads the outside state before the job) posts the
+    reply (fallback _plain text), saves it and publishes turn_ended so open
+    pages reload; on_posted listeners hear it. Cancelling the turn first
+    cancels the job; recover() at startup posts CUT_OFF_REPLY to chats that
+    still exist and clears the table.
+    Sites in jobs: with PYTHON_JOB_RUNNER_SITES the offered tool gains
+    sites (max 10 hosts; site_name: ASCII host names, no addresses or
+    address-spelling names like nip.io, no local names, and no *. at all,
+    since a wildcard over a shared platform opens strangers' sites). Why it is a reason and not a
+    check: reaching a site is reaching outside, so the dispatch guard notices
+    levels.JOB_SITES (not in BALANCED_WAITS) and the level decides; Careful
+    cards it. Why it is carriable although run_python_job is TURN_OWN: the
+    guard stamps _chat with this turn's session id, and the tap
+    (take_the_lead.carrying_out / carried_for) runs it in that chat as the
+    asker (person_may_write checked), never saves it, and posts the result
+    through python_job_later.start_approved, so the tap has a chat to answer
+    in (web chat only; held elsewhere it runs on the tap and answers
+    there). Carriable only when held as JOB_SITES or for what the turn read
+    (levels._JOB_CARDS: own mail, outside text), and on a tie the read
+    reason wins (levels.stronger) so the card names it; held for anything
+    else (unattended, stranger, not the owner) it stays the turn's own.
+    After a mail or outside read the lockdown notices a sites job too
+    (mail_touched_withholds), and its result counts as a web read
+    (outside_content.source_of gives WEB). A sites job never falls back to
+    the local sandbox (no network).
     Kept jobs, attachments, metering: run_python_job takes save_as +
     description (kept as saved_tools kind 'python', tools [], code as the
     script; only when the job worked) and tool + inputs to run one again
@@ -9353,7 +9741,7 @@ auth:
     session_store.own_messages_since (a scheduled follow-up's "since"
     block, which can stand it down), own_conversation_since (the
     end-of-day digest; whole host-written conversations) and
-    chat_topics.owner_only. A failed mark still holds the chat through the
+    chat_topics.private_to_owner. A failed mark still holds the chat through the
     in-process chat._host_sessions set. Suggested starter prompts skip
     host-written chats' titles (fail closed); the Markdown export labels
     host lines "(from another app's page)".
@@ -13274,7 +13662,7 @@ delegation:
     one-line note into the card's conversation and gist. Note only = the ask
     is the person's to do. A mailbox-kept reply is replaced by a new draft
     with the files. An auto_execute card waits for the work, then goes once
-    handle_it.content_hold passes on the new words, else waits on its card.
+    take_the_lead.as_you passes on the new words, else waits on its card.
     The card's "Tell me what to change" box sends work (needs_tools from the
     rewrite model, answers.NeedsWork) to the same turn with the person's
     words as the ask. Why: an email that asked for a spreadsheet made from its
@@ -13364,6 +13752,56 @@ delegation:
     a rate limit, an error reaching Gmail or a crash backs off from 5
     minutes, doubling to 2 hours. Neither turns the switch off; the card
     shows the status.
+  mail_context: |
+    delegation.mail_context + delegation.noticed (2026-11) - what reaches a
+    person's own inbox becomes the Executive's context, for everyone with Act
+    as me on and their mailbox connected, Draft replies on or off. A
+    scheduler hook (_maybe_read_mail_context -> maybe_look, every
+    DELEGATION_INBOX_POLL_MINUTES per person, one task, not during a client
+    slot) reads received_since from the read point in delegation_mail_context
+    (first look one day back, then 5 minutes of overlap; paged with the
+    email watch's _read_back_to so a busy day loses nothing), every tab but
+    promotions, social and forums, never spam, trash, drafts, their own mail,
+    the Executive's or our ghostwritten drafts. One classifier-model call per
+    batch of 10 (GIST_PROMPT, forced note_emails tool, no other tools, the
+    emails as data) writes a one-line gist, a tie to something known (a
+    meeting in their next 48 h with Read my calendar on, an open task of
+    theirs, a sender on the team or in contacts) and act; an email whose
+    call fails or that the answer leaves out is not kept, the read point
+    stays at it (and a failed call backs off), so the next look gists it
+    again, up to GIST_TRIES (3) looks, then it is kept bare. Each email is one
+    delegation_noticed row (person_id, source, item_key = message id,
+    match_key = sender name + start of subject, gist, tie, acted_at,
+    updates), the person's alone, deleted after 2 days and on Act as me off
+    (forget(source="email")). The same item from another source (a phone
+    alert) within 30 minutes of the same match_key is dropped; a source
+    whose item changes in place passes refresh=True (new words, updates+1,
+    new again). A look that finds Act as me turned off by the time its
+    gists are written keeps nothing. Acting: wants_act is stored on the row
+    and waiting_to_act picks up any not acted on (a turn that failed to
+    start is tried on the next look; one that failed after starting is not; only mail from the last hour (act_max_age: longer, GRACE + 4 polls, on a long poll interval)
+    that came after Act as me was last turned on (settings.enabled_since;
+    unreadable is context only) can start a turn, so a backlog is context only,
+    since it may have taken steps); only act with a non-empty tie, claimed
+    once (claim_to_act), and never for mail that has a reply card or went
+    to the Executive's own address too (those have their own turn); with
+    Draft replies on it waits for the reply watcher to look first
+    (inbox.GRACE + two polls), so a card's own work and this turn never
+    both act on one email; the turn starts outside the look's private
+    audit scope (unscoped_audit_rows) and sets its own; one unattended
+    turn per look as the person (DelegationOverride inbox_work=True, so it
+    can read the mail; sender_off_team unless every email of the look is
+    from a verified teammate (answered by the gist call or not) and no
+    meeting was in it, since they share one gist call; an unverified
+    From is a stranger, inbox.handling_relation; the emails go in as
+    email_quoted blocks so the content check reads them), whose
+    every step goes through levels like any unattended run. Read by chat's
+    what_came_in tool (mail_read_tools, behind the mailbox fence, redacted
+    in audit) and by live_signals.own_inbox (gists on the watcher's lines;
+    kept mail the watcher passed over is a line when tied, else Also in).
+    Why: Rufus (2026-11-27) found the Executive knew nothing of the person's
+    inbox unless they asked or a reply was needed; deliveries, bank alerts
+    and flight changes never reached chat or the brief.
   inbox_classifier: |
     delegation.inbox_classifier — one forced-tool call (classify_email →
     needs_reply, kind, confidence) on DELEGATION_CLASSIFIER_MODEL, else
@@ -13601,11 +14039,13 @@ delegation:
     sent and no longer read as a switch (PUT /delegation/handle-it is
     gone; "handle_it" as a reach step is read as inbox). The company's
     Approvals level (outside_mode: ask Careful, outsiders Balanced, trust
-    Hands-off) decides what goes; handle_it.approvals_hold() is True on
-    Careful (and when unreadable). Above it the person's own In training
-    (delegation.training, setting training, one row per person in
-    delegation_training; PUT /delegation/training {training}, leaving it
-    needs a provable caller): on, every reply, follow-up, invite answer and
+    Hands-off) decides what goes, through the one gate every step as a
+    person passes: take_the_lead.as_you (Your rules on every level, Careful,
+    In training, then the reason the feature noticed and the 7 Balanced
+    topics; Hands-off runs all but rules). Above it the company's one In
+    training switch (take_the_lead SCOPE_EXECUTIVE training, PUT
+    /take-the-lead; delegation.training.get reads it, delegation_training
+    keeps only drafts): on, every reply, follow-up, invite answer and
     suggested action waits on its card on any level (refusal "training",
     REASONS "In training: you haven't let it send to them on its own
     yet.") until the person allows everyone it goes to. Send / Accept /
@@ -13641,12 +14081,12 @@ delegation:
     correspondent), and sensitive: on Balanced, a topic the words of the
     email, its subject or the reply are about (who it goes to is the
     recipients check above)
-    (handle_it.content_hold -> take_the_lead.held_topic, also on follow-ups
+    (take_the_lead.as_you -> held_topic, also on follow-ups
     and, topic only, invite titles); Hands-off sends them. No word list,
     link or password check of its own: the same topics and Goes rules as
     any other step (take_the_lead._released, shared with _balanced). The
     owner's rules (take_the_lead_rules, company scope) apply here too,
-    inside content_hold: a Waits rule (take_the_lead.rule_waits, against
+    inside as_you: a Waits rule (take_the_lead.rule_waits, against
     the texts and the reply's recipients) holds as reason "rule" on every
     level; on Balanced Goes rules release by kind (goes_kinds, amounts read
     in the reply too, sent_texts). Words rules only wait. Unreadable rules
@@ -13700,11 +14140,11 @@ delegation:
     not team/contact, below Hands-off), signing_off, calendar_unread,
     clash, calendar_write, then count_refusal. Never declines on its own.
     Suggested actions (action_cards.on_its_own_refusal): Act as me on,
-    the inbox on, Approvals above Careful (level), In training allowed for
-    every address (training), signing_ok, no
-    drive_files / save_files (tap_only), below Hands-off
-    _known_people_refusal (no add_contact, every recipient settled on the
-    roster for SETTLED_AFTER 7 days), no daily cap; run_on_its_own claims it, gate_mode auto_execute,
+    the inbox on, signing_ok, then take_the_lead.as_you with the cards'
+    words and addresses and one noticed reason (_someone_new:
+    new_contact for add_contact, shared for save_files, new_person for a
+    recipient on the roster under SETTLED_AFTER 7 days), which wait below
+    Hands-off; drive_files follows the level; no daily cap; run_on_its_own claims it, gate_mode auto_execute,
     status executed; a refusal there hand_back()s it to an ordinary card.
     An invite run on its own skips
     calendar_tools.approved_by, so the meeting gate decides (a mail-chosen
@@ -13812,7 +14252,7 @@ delegation:
     changed rows for ten seconds. It sits beside the one Delegate page
     (/delegate; /delegate/what-it-may-do redirects there). It reads the same settings the gates read, so it cannot say
     something they don't do: As you from settings.is_enabled,
-    inbox.get_watch, handle_it.get / approvals_hold, training.in_training and
+    inbox.get_watch, handle_it.get, training.in_training and
     action_cards.on_its_own_refusal; As the Executive (principal only) from
     the Approvals level (take_the_lead._gated: Hands-off goes, otherwise an
     Approve card) and Meetings asked for in chat (the owner asking books
@@ -13937,7 +14377,7 @@ delegation:
     One answer everywhere: new_people (the egress list) and lets_go (a
     topic Goes rule, where mcp_gateway._goes_rules_apply) are what the
     gate, the gateway checks and schedule_tools._off_roster_runs ask;
-    what goes out as a person (handle_it.content_hold) reads its topics
+    what goes out as a person (take_the_lead.as_you) reads its topics
     with topics_in(text, recipients), the same _topics, so a Someone new
     Waits rule holds a reply on Hands-off too. Held cards carry offers
     (rule_offers): Goes rules verified by re-running _balanced with them;
@@ -14035,6 +14475,86 @@ delegation:
     company — in memory.company_tables.PER_COMPANY_TABLES, so every company
     swap wipes them. A reply card is a decision_instances
     row (see trust_ledger).
+  texts: |
+    Texts (delegation.texts, texts_watch, orchestrator.text_tools,
+    api/routes/texts.py): the person's own texts through Google Messages for
+    web in their browser, Android only. Off until the person turns on Texts on
+    the Delegate page; OE_TEXTS_OFF=1 or OE_BROWSER_OFF=1 turns it off for the
+    install. Tables delegation_text_settings, delegation_text_conversations,
+    delegation_texts, delegation_text_sends; 30 days, 5000 a person; off
+    forgets them. The Texts page (/texts, GET /delegation/texts/conversations,
+    texts.threads) lists the person's own conversations with the turn's last
+    line (note/note_at on the conversation), how the latest send went and
+    what was said; it and its menu entry under Conversations show only while texts are
+    on for the install and that person. New incoming texts wake one unattended turn for that person
+    with the texts as untrusted_content source text_message, as a sender off
+    the team (Session.sender_off_team, every text: its number can be one the
+    sender picked, so a teammate's number earns nothing). send_text is an
+    acting tool: the one gate decides; its card records own_device_for
+    (acting_for, to_words) so a tap carries it out as that person
+    (take_the_lead._asker). A reply's card, only when it is its phone owner's own and holds
+    one reply, also keeps replying_to (text_tools.replying_to: the ids of
+    their texts since the person's last one, the latest three; never the
+    words). card_details.served reads the words as kept now
+    (text_tools.they_wrote) and shows them first as "They wrote", only to
+    that person (served's reader_id equal to acting_for; /decisions passes
+    the caller), so they go when the texts do (off, 30 days, tidy). The
+    card also keeps seen_upto (text_tools.seen_upto: the highest id kept
+    in that conversation when it was held), and served shows any text
+    kept after it, and not from before the minute of the newest text it
+    saw (an old text found on a scroll back isn't news), as "Since then" (text_tools.since_seen:
+    theirs, the person's own marked "You: ", the latest three, same
+    reader only), so a tap never sends a reply the conversation has moved
+    past unseen; only while the card waits (served's waiting, from
+    /decisions' status), display only, nothing waits on it. Both details carry
+    quote: true (a step's own fields never do); a chat-app card quotes only
+    those and, when it is long, cuts They wrote first and Since then to its
+    head and its newest text, short, with "(more in the app)". They wrote is left out of the card's
+    version (channel_cards._without_quote); Since then is in it, so a tap
+    on a card drawn before a new text came shows the card again with it. A held text is always on its phone owner's own
+    card, whatever held it (In training, Careful, a Waits rule, someone
+    outside the team; a hold for the asker's role, NOT_OWNER or READ_ONLY,
+    stays with the owner): take_the_lead.card_of and levels._approver both
+    route _OWN_DEVICE_TOOLS to acting_for, and only that person's tap
+    relaxes the gate for it (carry_out own_ok); anyone else's Approve runs
+    as nobody, so no phone sends and the card says nothing went. A turn
+    answering a text, an inbox reply card's email (reply_card_work), or
+    someone outside the team, sees none of the
+    person's other texts (read_texts shows nothing there; Session
+    answers_a_text): a text's number can be one its sender picked, so
+    seeming to come from a teammate earns no more. Why: it goes as them,
+    from their own phone, which they could text from themselves, so their
+    OK gives them nothing they lack, and their texts stay off other lists.
+    A send waits for the browser (long-poll
+    GET /delegation/texts/next, at most 20 s); untaken in an hour it fails
+    with a reason and the chat is told. A text booked for later (send_text
+    at, ISO 8601 with offset, up to 30 days ahead; Rufus 2026-11-28 wanted
+    Texts to schedule like Calls) keeps send_at: not handed out before then,
+    its hour counts from then, hidden from the Texts list until it goes, and
+    listed, moved or cancelled under Coming up (GET/PUT/DELETE
+    /delegation/texts/booked); its Take the lead row is "sending" until it goes. Never claims sent before Google
+    Messages shows it. A turn no chat shows (new texts, an approved card)
+    tells a text that didn't go on a card of the person's own (source texts,
+    a personal source). A turn that read mail never reads texts
+    (read_texts is mail-touched withheld). Why: Rufus (2026-11-25) wanted texts only, through the
+    extension, not a phone app reading notifications.
+    Its Take the lead row is "sending" while the text is on its way
+    (take_the_lead.device_status, tied by delegation_text_sends.log_id) and
+    becomes done/approved, failed or unsure when the browser settles it
+    (device_settled), so Done for you shows only texts that went, noted
+    "From your phone" (on_own_device). Why: Rufus (2026-11-27) saw handed-over
+    tries that never sent listed as done.
+    Done for you rows say what was done and for whom, as done
+    (briefing.done_words: "Texted JR", never "Send a text (after a yes)").
+    A yes is the row's note (DoneRow.approved, "You said yes first"), and
+    where a send went from is DoneRow.sent_from ("your mailbox", "your
+    phone", "<Executive>’s mailbox"); a row that sent nothing has no note.
+    An email asked for in chat and sent from the person's own mailbox is
+    listed from delegation_drafts.sent_at (drafts.sent_from_chat); the
+    table still keeps ids and times only, so the row says what the chat
+    said of it. Why: Rufus (2026-12-02) found "Send a text (after a yes)"
+    and the "Done as OE" tag unclear, and an email sent from his mailbox
+    in chat missing from the list.
   later_phases: |
     Each is its own change behind its own switch, off by default: more
     kinds under Handle it for me (meetings, handing to a teammate,
@@ -14106,6 +14626,13 @@ browser:
     In the extension's own window, Approvals in
     the step (extensions.workflow_hold), and extensions.workflow_wait when
     not connected; browser.relay resumes the run when the extension asks.
+  texts: |
+    texts.js runs on messages.google.com only: reports changed conversations
+    and pairing (texts_seen, via the background to an Open Executive tab that
+    posts /delegation/texts/seen), and types, sends and confirms a text it is
+    handed (texts_send_here). The background keeps Google Messages pinned in
+    the extension's own window while Texts is on; a send is ignored while the
+    Stop bar holds steps.
   customizing: |
     packages/extension/build.mjs stamps name, icons and version and zips it
     for an operator's own store listing. site-rules.js holds the sending

@@ -90,6 +90,9 @@ SIDE_EFFECTING_TOOLS: frozenset[str] = frozenset({
     "save_my_email_attachment",
     # Act as me: a reminder to the speaker alone
     "remind_me",
+    # Texts: a text from the person's own phone, through their browser
+    # (orchestrator/text_tools.py): sent, on its way, or not known to have gone
+    "send_text",
     # Act as me: a card of actions left for the speaker to approve
     "propose_actions",
     # Meetings: booked, or proposed on an approval card
@@ -379,6 +382,40 @@ def summarize_action(
         summary = f"Reminder set for {when}" if when else "Reminder set"
         payload["summary"] = f"{summary}: {text}" if text else summary
         payload["target"] = None
+    elif tool_name == "send_text":
+        # Only a text handed over earns a chip; what the browser said decides
+        # the words, never more than it confirmed.
+        status = (parsed or {}).get("status")
+        if status not in ("sent", "on_its_way", "unsure", "booked"):
+            return None
+        # Who, as send_text worked it out: no database read here, on the loop.
+        who = str((parsed or {}).get("who") or "").strip() or "someone"
+        if status == "booked":
+            from openexecutive.orchestrator.text_tools import when_words
+
+            when = when_words(tool_input)
+            payload["summary"] = f"Text to {who} booked {when}" if when else f"Text to {who} booked"
+            # Not gone yet: a page showing the chip says it is booked.
+            payload["booked"] = True
+        elif status == "sent":
+            payload["summary"] = f"Texted {who}"
+        elif status == "on_its_way":
+            payload["summary"] = f"Text to {who} on its way"
+            # Not confirmed yet: how it went is said later in this chat
+            # (``texts._tell``), and a page showing the chip waits for that.
+            payload["pending"] = True
+        else:
+            payload["summary"] = f"Not sure the text to {who} went"
+            # The browser couldn't say: a page showing the chip reads it as a
+            # doubt, never as done.
+            payload["unsure"] = True
+        payload["target"] = who
+        payload["link"] = "/texts"
+        # Which send: the line saying how it went later carries the same id
+        # (``texts._outcome_chips``).
+        send_id = (parsed or {}).get("send_id")
+        if isinstance(send_id, int) and not isinstance(send_id, bool):
+            payload["send_id"] = send_id
     elif tool_name == "propose_actions":
         # A card carried out on its own (allowed in training) says what it did.
         if (parsed or {}).get("status") == "done_on_its_own":
@@ -453,12 +490,14 @@ def summarize_action(
         item = " ".join(str(tool_input.get("item", "") or "").split())[:60]
         payload["summary"] = f"Left out of your brief: {item}" if item else "Left an item out of your brief"
     elif tool_name == "cancel_followup":
-        payload["summary"] = "Cancelled a follow-up"
+        # A booked text or call names what was cancelled ("Cancelled: Call Dana").
+        said = (parsed or {}).get("summary")
+        payload["summary"] = str(said)[:120] if isinstance(said, str) and said else "Cancelled a follow-up"
     elif tool_name == "move_followup":
         moved_to = (parsed or {}).get("run_at")
-        payload["summary"] = (
-            f"Moved a follow-up to {_humanize_iso(str(moved_to))}" if moved_to else "Moved a follow-up"
-        )
+        said = (parsed or {}).get("summary")
+        what = str(said)[:100] if isinstance(said, str) and said else "Moved a follow-up"
+        payload["summary"] = f"{what} to {_humanize_iso(str(moved_to))}" if moved_to else what
     elif tool_name == "mark_draft_sent":
         payload["summary"] = "Marked your draft sent"
     elif tool_name == "close_open_loop":
@@ -489,8 +528,15 @@ def summarize_action(
             payload["link"] = f"/people/{pid}"
     elif tool_name == "archive_person":
         pid = tool_input.get("person_id")
-        payload["summary"] = f"Archived person #{pid}" if pid else "Archived a person"
-        payload["target"] = str(pid) if pid else None
+        into = (parsed or {}).get("into") if parsed else None
+        if parsed is not None and parsed.get("status") == "merged" and isinstance(into, int):
+            name = str(parsed.get("full_name") or "")
+            payload["summary"] = f"Merged #{pid} into {name}" if name else f"Merged #{pid} into #{into}"
+            payload["target"] = name or str(into)
+            payload["link"] = f"/people/{into}"
+        else:
+            payload["summary"] = f"Deleted person #{pid}" if pid else "Deleted a person"
+            payload["target"] = str(pid) if pid else None
     elif tool_name == "set_department_head":
         slug = tool_input.get("department_slug", "")
         payload["summary"] = f"Set {slug} department head" if slug else "Set department head"

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
 
 SETTINGS_TABLE = "delegation_settings"
 VOICE_TABLE = "delegation_voice"
@@ -28,6 +27,17 @@ SAVED_FILES_TABLE = "delegation_saved_files"
 SAVED_FOLDER_TABLE = "delegation_saved_folder"
 UPGRADES_TABLE = "delegation_upgrades"
 CARD_FILES_TABLE = "delegation_card_files"
+# The person's own texts, through Google Messages in their browser
+# (``delegation.texts``).
+TEXT_SETTINGS_TABLE = "delegation_text_settings"
+TEXT_CONVERSATIONS_TABLE = "delegation_text_conversations"
+TEXTS_TABLE = "delegation_texts"
+TEXT_SENDS_TABLE = "delegation_text_sends"
+# What came in for a person, kept a short while as their private context
+# (``delegation.noticed``), and where the inbox read for it got to
+# (``delegation.mail_context``).
+NOTICED_TABLE = "delegation_noticed"
+MAIL_CONTEXT_TABLE = "delegation_mail_context"
 
 TABLES: tuple[str, ...] = (
     SETTINGS_TABLE,
@@ -48,9 +58,115 @@ TABLES: tuple[str, ...] = (
     SAVED_FOLDER_TABLE,
     UPGRADES_TABLE,
     CARD_FILES_TABLE,
+    TEXT_SETTINGS_TABLE,
+    TEXT_CONVERSATIONS_TABLE,
+    TEXTS_TABLE,
+    TEXT_SENDS_TABLE,
+    NOTICED_TABLE,
+    MAIL_CONTEXT_TABLE,
 )
 
 _DDL: tuple[str, ...] = (
+    # One row per thing that came in for a person (an email, a phone
+    # alert), theirs alone, deleted after ``noticed.KEEP``. ``item_key`` is
+    # the source's own id; ``match_key`` the same item seen another way.
+    f"CREATE TABLE IF NOT EXISTS {NOTICED_TABLE} ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  person_id INTEGER NOT NULL,"
+    "  source TEXT NOT NULL,"
+    "  item_key TEXT NOT NULL,"
+    "  match_key TEXT NOT NULL DEFAULT '',"
+    "  sender_name TEXT NOT NULL DEFAULT '',"
+    "  sender TEXT NOT NULL DEFAULT '',"
+    "  subject TEXT NOT NULL DEFAULT '',"
+    "  gist TEXT NOT NULL DEFAULT '',"
+    "  tie TEXT NOT NULL DEFAULT '',"
+    "  thread_id TEXT NOT NULL DEFAULT '',"
+    "  received_at TEXT NOT NULL,"
+    "  noted_at TEXT NOT NULL,"
+    "  acted_at TEXT,"
+    # Times the source changed it in place (``noticed.note(refresh=True)``).
+    "  updates INTEGER NOT NULL DEFAULT 0,"
+    # Something should be done because of it (``noticed.waiting_to_act``).
+    "  wants_act INTEGER NOT NULL DEFAULT 0,"
+    "  UNIQUE(person_id, item_key)"
+    ")",
+    f"CREATE INDEX IF NOT EXISTS idx_{NOTICED_TABLE}_person_received "
+    f"ON {NOTICED_TABLE}(person_id, received_at)",
+    f"CREATE TABLE IF NOT EXISTS {MAIL_CONTEXT_TABLE} ("
+    "  person_id INTEGER PRIMARY KEY,"
+    "  read_through TEXT,"
+    "  last_poll_at TEXT,"
+    "  backoff_until TEXT,"
+    "  failures INTEGER NOT NULL DEFAULT 0"
+    ")",
+    # Texts: the person's switch, and what their browser last said about
+    # Google Messages. One row per person; absent means off.
+    f"CREATE TABLE IF NOT EXISTS {TEXT_SETTINGS_TABLE} ("
+    "  person_id INTEGER PRIMARY KEY,"
+    "  enabled INTEGER NOT NULL DEFAULT 0,"
+    "  paired INTEGER NOT NULL DEFAULT 0,"
+    "  seen_at TEXT,"
+    "  updated_at TEXT"
+    ")",
+    # One conversation in their Google Messages (a person or a group). ``id``
+    # is ours and random; ``key`` is Google Messages' own.
+    f"CREATE TABLE IF NOT EXISTS {TEXT_CONVERSATIONS_TABLE} ("
+    "  id TEXT PRIMARY KEY,"
+    "  person_id INTEGER NOT NULL,"
+    "  key TEXT NOT NULL,"
+    "  title TEXT NOT NULL DEFAULT '',"
+    "  number TEXT NOT NULL DEFAULT '',"
+    "  is_group INTEGER NOT NULL DEFAULT 0,"
+    "  updated_at TEXT NOT NULL,"
+    # The Executive's own line on what it last did about this conversation
+    # (``texts_watch``), shown on the Texts page, and when.
+    "  note TEXT NOT NULL DEFAULT '',"
+    "  note_at TEXT,"
+    "  UNIQUE (person_id, key)"
+    ")",
+    f"CREATE TABLE IF NOT EXISTS {TEXTS_TABLE} ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  person_id INTEGER NOT NULL,"
+    "  conversation_id TEXT NOT NULL,"
+    "  ref TEXT NOT NULL,"
+    "  sender TEXT NOT NULL DEFAULT '',"
+    "  text TEXT NOT NULL DEFAULT '',"
+    "  outgoing INTEGER NOT NULL DEFAULT 0,"
+    "  at TEXT NOT NULL,"
+    "  handled INTEGER NOT NULL DEFAULT 0,"
+    "  UNIQUE (person_id, ref)"
+    ")",
+    f"CREATE INDEX IF NOT EXISTS idx_{TEXTS_TABLE}_conv ON {TEXTS_TABLE} (conversation_id, at)",
+    # What the Executive asked their browser to send, until it says how it
+    # went: in a conversation, or to a number (a new conversation).
+    f"CREATE TABLE IF NOT EXISTS {TEXT_SENDS_TABLE} ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  person_id INTEGER NOT NULL,"
+    "  conversation_id TEXT,"
+    "  to_number TEXT NOT NULL DEFAULT '',"
+    "  text TEXT NOT NULL,"
+    "  status TEXT NOT NULL DEFAULT 'pending',"
+    "  error TEXT NOT NULL DEFAULT '',"
+    "  created_at TEXT NOT NULL,"
+    # When the browser took it, then when it said how it went.
+    "  done_at TEXT,"
+    # The chat that was told "on its way": how it went is said there.
+    "  tell_session TEXT,"
+    # Its words came back once in the list (``texts._echo_of``): the same
+    # words again are someone's reply.
+    "  echoed INTEGER NOT NULL DEFAULT 0,"
+    # The Take the lead log row that says it is on its way, told how it
+    # went (``take_the_lead.device_settled``).
+    "  log_id INTEGER,"
+    # The chat whose person asked for it (an errand), however fast it went;
+    # NULL for a reply a texts turn or an approved card sent. Its first answer
+    # is kept as a heard note (``memory.history_heard``).
+    "  asked_in TEXT,"
+    # When to send it (a text booked for later); NULL to send now. Its
+    # browser isn't handed it before then, and its hour counts from then.
+    "  send_at TEXT"
+    ")",
     # The owner's "Let team members use Act as me": one row, absent means off.
     f"CREATE TABLE IF NOT EXISTS {TEAM_TABLE} ("
     "  id INTEGER PRIMARY KEY CHECK (id = 1),"
@@ -91,6 +207,8 @@ _DDL: tuple[str, ...] = (
     # replaced_by: the row of the newer chat draft that retired this one.
     # from_executive: a chat draft switched on its card to go from the
     # Executive (``delegation.chat_draft_card.switch``), 1, else 0.
+    # sent_at: when a chat draft went, sent on their yes, for their own Done
+    # for you (``drafts.sent_from_chat``). Still ids and times only.
     f"CREATE TABLE IF NOT EXISTS {DRAFTS_TABLE} ("
     "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  person_id INTEGER NOT NULL,"
@@ -103,7 +221,8 @@ _DDL: tuple[str, ...] = (
     "  gone_at TEXT,"
     "  session_id TEXT,"
     "  replaced_by INTEGER,"
-    "  from_executive INTEGER NOT NULL DEFAULT 0"
+    "  from_executive INTEGER NOT NULL DEFAULT 0,"
+    "  sent_at TEXT"
     ")",
     f"CREATE INDEX IF NOT EXISTS idx_{DRAFTS_TABLE}_person_created "
     f"ON {DRAFTS_TABLE}(person_id, created_at)",
@@ -256,8 +375,7 @@ _DDL: tuple[str, ...] = (
     "  current INTEGER NOT NULL DEFAULT 1,"
     "  PRIMARY KEY (provider, folder_id)"
     ")",
-    # One-time upgrades of what is stored (``_keep_the_old_opt_in``,
-    # ``_carry_per_setting_training``), by name.
+    # One-time upgrades of what is stored, by name.
     f"CREATE TABLE IF NOT EXISTS {UPGRADES_TABLE} ("
     "  name TEXT PRIMARY KEY,"
     "  done_at TEXT NOT NULL"
@@ -297,94 +415,6 @@ def _add_handle_it_mode(conn: sqlite3.Connection) -> None:
             conn.execute(f"UPDATE {HANDLE_IT_TABLE} SET enabled = 0 WHERE person_id = ?", (person_id,))  # noqa: S608
         elif stranger == "handle":
             conn.execute(f"UPDATE {HANDLE_IT_TABLE} SET mode = 'bold' WHERE person_id = ?", (person_id,))  # noqa: S608
-    conn.commit()
-
-
-def _move_training_off_the_dial(conn: sqlite3.Connection) -> None:
-    """In training was once a step on Handle it for me's dial (mode
-    ``training``); it is now a switch per Act as me setting. Such a row moves
-    to Balanced, the limits its allowed senders had, with Replies and
-    Follow-ups in training (follow-ups always waited there), so nothing more
-    goes on its own than before."""
-    rows = conn.execute(
-        f"SELECT person_id FROM {HANDLE_IT_TABLE} WHERE mode = 'training'"  # noqa: S608 — constant table name
-    ).fetchall()
-    if not rows:
-        return
-    for (person_id,) in rows:
-        for setting in ("replies", "follow_ups", "training"):
-            conn.execute(
-                f"INSERT INTO {TRAINING_TABLE} (person_id, setting, enabled, updated_by) "  # noqa: S608
-                "VALUES (?, ?, 1, 'migration') ON CONFLICT(person_id, setting) DO UPDATE SET enabled = 1",
-                (person_id, setting),
-            )
-        conn.execute(
-            f"UPDATE {HANDLE_IT_TABLE} SET mode = 'balanced' WHERE person_id = ?",  # noqa: S608
-            (person_id,),
-        )
-    conn.commit()
-
-
-def _keep_the_old_opt_in(conn: sqlite3.Connection) -> None:
-    """Handle it for me was a switch of its own (``enabled`` on
-    ``delegation_handle_it``, off until the person turned it on, and absent
-    was off too); now Approvals alone decides what goes from the inbox
-    replies. Once, on upgrade: everyone who had Act as me or the inbox
-    watcher set up and never turned that switch on is put In training, so
-    everything still waits on a card until they allow it. Turning it off
-    afterwards sticks (the row is only ever added), and anyone who sets up
-    Act as me later gets the new default: Approvals decides."""
-    name = "handle_it_opt_in"
-    if conn.execute(f"SELECT 1 FROM {UPGRADES_TABLE} WHERE name = ?", (name,)).fetchone():  # noqa: S608
-        return
-    opted_in = {
-        row[0] for row in conn.execute(
-            f"SELECT person_id FROM {HANDLE_IT_TABLE} WHERE enabled = 1"  # noqa: S608 — constant table name
-        ).fetchall()
-    }
-    people = {
-        row[0] for row in conn.execute(
-            f"SELECT person_id FROM {SETTINGS_TABLE} UNION SELECT person_id FROM {INBOX_WATCH_TABLE} "  # noqa: S608
-            f"UNION SELECT person_id FROM {HANDLE_IT_TABLE}"
-        ).fetchall()
-    }
-    for person_id in sorted(people - opted_in):
-        conn.execute(
-            f"INSERT INTO {TRAINING_TABLE} (person_id, setting, enabled, updated_by) "  # noqa: S608
-            "VALUES (?, 'training', 1, 'migration') ON CONFLICT(person_id, setting) DO NOTHING",
-            (person_id,),
-        )
-    conn.execute(
-        f"INSERT INTO {UPGRADES_TABLE} (name, done_at) VALUES (?, ?)",  # noqa: S608
-        (name, datetime.now(UTC).isoformat()),
-    )
-    conn.commit()
-
-
-def _carry_per_setting_training(conn: sqlite3.Connection) -> None:
-    """Training was once a switch per setting (``replies``, ``follow_ups``,
-    ``actions`` rows); it is now the one ``training`` switch, and those rows
-    are ignored. Once, on upgrade: anyone with one of them on is put In
-    training, so what waited on a card still does. ``_keep_the_old_opt_in``
-    skips anyone who had Handle it for me on, so without this their training
-    was dropped and replies could go on their own. Turning it off afterwards
-    sticks."""
-    name = "per_setting_training"
-    if conn.execute(f"SELECT 1 FROM {UPGRADES_TABLE} WHERE name = ?", (name,)).fetchone():  # noqa: S608
-        return
-    for (person_id,) in conn.execute(
-        f"SELECT DISTINCT person_id FROM {TRAINING_TABLE} "  # noqa: S608 — constant table name
-        "WHERE enabled = 1 AND setting IN ('replies', 'follow_ups', 'actions')"
-    ).fetchall():
-        conn.execute(
-            f"INSERT INTO {TRAINING_TABLE} (person_id, setting, enabled, updated_by) "  # noqa: S608
-            "VALUES (?, 'training', 1, 'migration') ON CONFLICT(person_id, setting) DO NOTHING",
-            (person_id,),
-        )
-    conn.execute(
-        f"INSERT INTO {UPGRADES_TABLE} (name, done_at) VALUES (?, ?)",  # noqa: S608
-        (name, datetime.now(UTC).isoformat()),
-    )
     conn.commit()
 
 
@@ -429,6 +459,50 @@ def _add_draft_from_executive(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def _add_draft_sent_at(conn: sqlite3.Connection) -> None:
+    """Give a drafts table made before ``sent_at`` existed the column."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({DRAFTS_TABLE})")}
+    if "sent_at" not in columns:
+        conn.execute(f"ALTER TABLE {DRAFTS_TABLE} ADD COLUMN sent_at TEXT")
+        conn.commit()
+
+
+def _add_text_send_log_id(conn: sqlite3.Connection) -> None:
+    """Give a text sends table made before ``log_id`` existed the column."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({TEXT_SENDS_TABLE})")}
+    if "log_id" not in columns:
+        conn.execute(f"ALTER TABLE {TEXT_SENDS_TABLE} ADD COLUMN log_id INTEGER")
+        conn.commit()
+
+
+def _add_text_send_asked_in(conn: sqlite3.Connection) -> None:
+    """Give a text sends table made before ``asked_in`` existed the column."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({TEXT_SENDS_TABLE})")}
+    if "asked_in" not in columns:
+        conn.execute(f"ALTER TABLE {TEXT_SENDS_TABLE} ADD COLUMN asked_in TEXT")
+        conn.commit()
+
+
+def _add_text_send_at(conn: sqlite3.Connection) -> None:
+    """Give a text sends table made before ``send_at`` existed the column."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({TEXT_SENDS_TABLE})")}
+    if "send_at" not in columns:
+        conn.execute(f"ALTER TABLE {TEXT_SENDS_TABLE} ADD COLUMN send_at TEXT")
+        conn.commit()
+
+
+def _add_text_conversation_note(conn: sqlite3.Connection) -> None:
+    """Give a text conversations table made before ``note`` existed the columns."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({TEXT_CONVERSATIONS_TABLE})")}
+    # Each column on its own, so one added before a crash never stops the other.
+    if "note" not in columns:
+        conn.execute(f"ALTER TABLE {TEXT_CONVERSATIONS_TABLE} ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        conn.commit()
+    if "note_at" not in columns:
+        conn.execute(f"ALTER TABLE {TEXT_CONVERSATIONS_TABLE} ADD COLUMN note_at TEXT")
+        conn.commit()
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the tables if missing. Idempotent."""
     for statement in _DDL:
@@ -439,6 +513,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     _add_draft_session_id(conn)
     _add_draft_replaced_by(conn)
     _add_draft_from_executive(conn)
-    _move_training_off_the_dial(conn)
-    _keep_the_old_opt_in(conn)
-    _carry_per_setting_training(conn)
+    _add_draft_sent_at(conn)
+    _add_text_send_log_id(conn)
+    _add_text_send_asked_in(conn)
+    _add_text_send_at(conn)
+    _add_text_conversation_note(conn)

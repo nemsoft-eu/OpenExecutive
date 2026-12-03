@@ -9,6 +9,127 @@ From 0.3.0 on, entries are written by release-please from the titles of the
 merged pull requests (`feat` → Added, `fix` → Fixed). The open release PR holds
 the next entry; edit it there before merging if a line needs rewording.
 
+## [0.8.1](https://github.com/ForeactLabs/OpenExecutive/compare/v0.8.0...v0.8.1) (2026-12-01)
+
+
+### Added
+
+* **alerts:** talk with the Executive on a card ([#1052](https://github.com/ForeactLabs/OpenExecutive/issues/1052)) ([ad834c3](https://github.com/ForeactLabs/OpenExecutive/commit/ad834c364ebbf852cf82cc36bf10a3e03d945e26))
+* **briefing:** learn from a person's own mail once, when they connect it ([#1041](https://github.com/ForeactLabs/OpenExecutive/issues/1041)) ([b03891d](https://github.com/ForeactLabs/OpenExecutive/commit/b03891dc2edc0634eba6fcb6fcd7ad9c7394caba))
+* **briefing:** retell only what moved and send teammates a brief ([#1015](https://github.com/ForeactLabs/OpenExecutive/issues/1015)) ([375275b](https://github.com/ForeactLabs/OpenExecutive/commit/375275b3374a25e61092f99696a0c34192f8965f))
+* **briefing:** stack texts and email replies in For you by kind ([#1049](https://github.com/ForeactLabs/OpenExecutive/issues/1049)) ([a8c055e](https://github.com/ForeactLabs/OpenExecutive/commit/a8c055ee11498ba197ec1097fe241ee918ce1a7d))
+* **browser:** connect the extension to a site set by Chrome policy ([#1027](https://github.com/ForeactLabs/OpenExecutive/issues/1027)) ([27d41f8](https://github.com/ForeactLabs/OpenExecutive/commit/27d41f846406284a6bf21882873bde83af201d5c))
+* **browser:** keep a look's screenshot as a file the Executive can attach ([#1045](https://github.com/ForeactLabs/OpenExecutive/issues/1045)) ([7f82887](https://github.com/ForeactLabs/OpenExecutive/commit/7f8288728580beefd98b0971f7ccea21e23fc6c9))
+* **chat:** drop or paste files into chat and send a picture on its own ([#1071](https://github.com/ForeactLabs/OpenExecutive/issues/1071)) ([b025a8e](https://github.com/ForeactLabs/OpenExecutive/commit/b025a8e2d373609e0bdc46242de97c5e01902a6d))
+* **chat:** move a chat that changed topic into a new chat ([#1075](https://github.com/ForeactLabs/OpenExecutive/issues/1075)) ([edebb75](https://github.com/ForeactLabs/OpenExecutive/commit/edebb752e223868cbdff1aa37340113333462ae2))
+* **chat:** show a connected app's name and icon on its steps ([#1073](https://github.com/ForeactLabs/OpenExecutive/issues/1073)) ([8f41250](https://github.com/ForeactLabs/OpenExecutive/commit/8f41250b07e0042976c64a62c2af43f97653109f))
+* **chat:** show what a turn did as a tappable timeline ([#1008](https://github.com/ForeactLabs/OpenExecutive/issues/1008)) ([48a4c99](https://github.com/ForeactLabs/OpenExecutive/commit/48a4c99d8b9543b5457664bae0d1aabf76c927f0))
+* **chat:** show what each timeline step touched, with a site's own icon ([#1026](https://github.com/ForeactLabs/OpenExecutive/issues/1026)) ([1114f7f](https://github.com/ForeactLabs/OpenExecutive/commit/1114f7ffe4b5f5bcc9a4b159b2bea0ea66138b67))
+* **chat:** show which chats have new replies ([#1081](https://github.com/ForeactLabs/OpenExecutive/issues/1081)) ([8cc8ac2](https://github.com/ForeactLabs/OpenExecutive/commit/8cc8ac28d6467dc64fce0ac1698da5d47a4284d4))
+* **delegation:** keep what reaches a person's inbox as Executive context ([#1007](https://github.com/ForeactLabs/OpenExecutive/issues/1007)) ([25dbe34](https://github.com/ForeactLabs/OpenExecutive/commit/25dbe34c90f16c0f927dbd529fd1c0800fab3795))
+* **monitoring:** show watch finds by how close they are to the company ([#1020](https://github.com/ForeactLabs/OpenExecutive/issues/1020)) ([39db36e](https://github.com/ForeactLabs/OpenExecutive/commit/39db36ed54c8791ed90190c303e2a5165a53a256))
+* **people:** add contact keeper hooks for people the principal called or told the Executive about ([#1053](https://github.com/ForeactLabs/OpenExecutive/issues/1053)) ([d69b536](https://github.com/ForeactLabs/OpenExecutive/commit/d69b5367edaa5f4366245f1d5f0202e3081d04c3))
+* **people:** delete a wrong entry or merge it into the right person ([#1074](https://github.com/ForeactLabs/OpenExecutive/issues/1074)) ([205203b](https://github.com/ForeactLabs/OpenExecutive/commit/205203bd8bc353f8a2fb49177ad35206d61314f8))
+* **people:** edit each line of a person's card in place, with relationship and company ([#1058](https://github.com/ForeactLabs/OpenExecutive/issues/1058)) ([7edd75d](https://github.com/ForeactLabs/OpenExecutive/commit/7edd75d471138be6899a454430bc655be960adfb))
+* **ui:** add the chat mic to the Home ask box ([#1016](https://github.com/ForeactLabs/OpenExecutive/issues/1016)) ([805cf80](https://github.com/ForeactLabs/OpenExecutive/commit/805cf806d8a33c87f86ad193d088ae1758c93865))
+* **ui:** book a text for later from the Texts page ([#1043](https://github.com/ForeactLabs/OpenExecutive/issues/1043)) ([1dfb1b4](https://github.com/ForeactLabs/OpenExecutive/commit/1dfb1b46700c69f9ff34ba534baab951aaad1df6))
+* **ui:** call Home's I could also section Ideas ([#1068](https://github.com/ForeactLabs/OpenExecutive/issues/1068)) ([6ca55e9](https://github.com/ForeactLabs/OpenExecutive/commit/6ca55e9761bd422c8843b4381172543163ff77f9))
+* **ui:** draw the chat working mark in purple and mark Home's sections ([#1009](https://github.com/ForeactLabs/OpenExecutive/issues/1009)) ([3c11079](https://github.com/ForeactLabs/OpenExecutive/commit/3c1107952c781271bef1c5b2234ee4ebe60c5e96))
+* **ui:** group the main menu into sections and add a Texts page ([#1024](https://github.com/ForeactLabs/OpenExecutive/issues/1024)) ([11f3718](https://github.com/ForeactLabs/OpenExecutive/commit/11f371824f03ecf4febb37fb60b40ff48d17cd82))
+* **ui:** group the Texts page by what needs you ([#1032](https://github.com/ForeactLabs/OpenExecutive/issues/1032)) ([6387665](https://github.com/ForeactLabs/OpenExecutive/commit/6387665d1c64b79e323eb54cddee066d88c1e8d7))
+* **ui:** let a page name a skipped ask in its own words ([#1047](https://github.com/ForeactLabs/OpenExecutive/issues/1047)) ([1495da9](https://github.com/ForeactLabs/OpenExecutive/commit/1495da9f0750b1e182625fc86a59ebf946647271))
+* **ui:** put Home alone at the top of the main menu ([#1031](https://github.com/ForeactLabs/OpenExecutive/issues/1031)) ([3249bb5](https://github.com/ForeactLabs/OpenExecutive/commit/3249bb5cc63bdfe5c4a69c56772632e7ee3d05cb))
+* **ui:** put Skip beside Do it and let a card be swiped away ([#1048](https://github.com/ForeactLabs/OpenExecutive/issues/1048)) ([ff77540](https://github.com/ForeactLabs/OpenExecutive/commit/ff77540bfc420505e9436a48bff8f2d405f33f4c))
+* **ui:** show Delegate as the jobs it handles, with the level as a dial ([#1076](https://github.com/ForeactLabs/OpenExecutive/issues/1076)) ([186c790](https://github.com/ForeactLabs/OpenExecutive/commit/186c790918b0f5c5467c5e3cb68059b3a31e68de))
+* **ui:** show Texts like Chats: search, by day or person, one line each ([#1036](https://github.com/ForeactLabs/OpenExecutive/issues/1036)) ([a130d28](https://github.com/ForeactLabs/OpenExecutive/commit/a130d284067d82eaa2fa072b478b17ab56ccf52e))
+* **ui:** tag Texts as Beta and rename the Talk heading to Conversations ([#1039](https://github.com/ForeactLabs/OpenExecutive/issues/1039)) ([7009faf](https://github.com/ForeactLabs/OpenExecutive/commit/7009fafa90ceb6fb094e67a183fb731601470258))
+* **ui:** text someone from the Texts page without going to the chat ([#1038](https://github.com/ForeactLabs/OpenExecutive/issues/1038)) ([0fa5d34](https://github.com/ForeactLabs/OpenExecutive/commit/0fa5d345206a673a98eda3dfd13606f558c5ce6c))
+* **ui:** walk through Texts setup on the Texts page ([#1030](https://github.com/ForeactLabs/OpenExecutive/issues/1030)) ([12ee271](https://github.com/ForeactLabs/OpenExecutive/commit/12ee271be3b902657bcc4c90415ee63872fb3423))
+* **workflows:** allow any interval cadence, hourly included ([#1062](https://github.com/ForeactLabs/OpenExecutive/issues/1062)) ([e447ca0](https://github.com/ForeactLabs/OpenExecutive/commit/e447ca0f8ed303dc123f9b830185975a7ab58a61))
+
+
+### Fixed
+
+* **api:** keep agent, voice and initiative changes to the principal ([#1063](https://github.com/ForeactLabs/OpenExecutive/issues/1063)) ([0efe42f](https://github.com/ForeactLabs/OpenExecutive/commit/0efe42f607094935926d53fef68f56594e3a4b36))
+* **api:** keep company profile edits to People administration ([#1065](https://github.com/ForeactLabs/OpenExecutive/issues/1065)) ([714b1e8](https://github.com/ForeactLabs/OpenExecutive/commit/714b1e89464fcd043b8f30fe363b6c75a6aa82a7))
+* **briefing:** count a held teammate brief as told only once it is sent ([#1018](https://github.com/ForeactLabs/OpenExecutive/issues/1018)) ([2bd763a](https://github.com/ForeactLabs/OpenExecutive/commit/2bd763aacd266d333cda31358a78ce5048e9a307))
+* **briefing:** never offer a step to the person it is offered to ([#1064](https://github.com/ForeactLabs/OpenExecutive/issues/1064)) ([311a202](https://github.com/ForeactLabs/OpenExecutive/commit/311a2020a9aac20189581b549dd5cb706691a5f1))
+* **briefing:** read First look's calendar in windows so meetings ahead are kept ([#1046](https://github.com/ForeactLabs/OpenExecutive/issues/1046)) ([6b3ad90](https://github.com/ForeactLabs/OpenExecutive/commit/6b3ad905b3e050bda7f41caf3f84943a83cbff70))
+* **briefing:** settle an asked-back step once its chat says how it went ([#1050](https://github.com/ForeactLabs/OpenExecutive/issues/1050)) ([ff5f0cb](https://github.com/ForeactLabs/OpenExecutive/commit/ff5f0cb90578a108128f93fdbb50cc4b318c9e48))
+* **browser:** find tabs in every window from a chat ([#1070](https://github.com/ForeactLabs/OpenExecutive/issues/1070)) ([ae7ac82](https://github.com/ForeactLabs/OpenExecutive/commit/ae7ac82f791605d01ebd177517ae4c75d4397910))
+* **chat:** leave an unfinished web search out of the next request ([#1072](https://github.com/ForeactLabs/OpenExecutive/issues/1072)) ([fb777c4](https://github.com/ForeactLabs/OpenExecutive/commit/fb777c463398670fab5fc0ab99d024fbe917373f))
+* **chat:** name a Do it chat by its step and say when its turn was lost ([#1051](https://github.com/ForeactLabs/OpenExecutive/issues/1051)) ([947b5f4](https://github.com/ForeactLabs/OpenExecutive/commit/947b5f491281e336b704f7ef017a59e972042e44))
+* **chat:** send chat times in UTC ([#1087](https://github.com/ForeactLabs/OpenExecutive/issues/1087)) ([993c696](https://github.com/ForeactLabs/OpenExecutive/commit/993c696f7b9a81c5bc390bb39d6d8e952a2c17d5))
+* **chat:** show a link with an attribute list as a plain link ([#1011](https://github.com/ForeactLabs/OpenExecutive/issues/1011)) ([f7ba9c2](https://github.com/ForeactLabs/OpenExecutive/commit/f7ba9c2f49da30a76c64f3376dfd377cd5ccddea))
+* **delegate:** count only what nobody asked for as on its own, and every held card as asked first ([#1082](https://github.com/ForeactLabs/OpenExecutive/issues/1082)) ([a367b53](https://github.com/ForeactLabs/OpenExecutive/commit/a367b533d87b38d26e6462002b74a4cf9512c990))
+* **delegation:** keep gate, door and wifi codes, and read a long text list in full ([#1017](https://github.com/ForeactLabs/OpenExecutive/issues/1017)) ([8cd4de8](https://github.com/ForeactLabs/OpenExecutive/commit/8cd4de83c513251b4bcdd08487fc779174e48679))
+* **delegation:** press Send once the page settles, read the whole text list, keep Messages grouped ([#1014](https://github.com/ForeactLabs/OpenExecutive/issues/1014)) ([ae885f9](https://github.com/ForeactLabs/OpenExecutive/commit/ae885f9ebd538aaa1d251d11498e0e2246c16f7f))
+* **delegation:** show a text in Done for you only once it went, as sent by you ([#1012](https://github.com/ForeactLabs/OpenExecutive/issues/1012)) ([ba8c86a](https://github.com/ForeactLabs/OpenExecutive/commit/ba8c86a02674f244fd7eaafa07df4d6f8fe2a202))
+* **integrations:** bring Google Messages on screen for the Send press ([#1019](https://github.com/ForeactLabs/OpenExecutive/issues/1019)) ([359e902](https://github.com/ForeactLabs/OpenExecutive/commit/359e902008f596a2e82a12a5be0812b800c60a42))
+* **integrations:** catch codes beside a home code and say "from your phone" on sent texts ([#1023](https://github.com/ForeactLabs/OpenExecutive/issues/1023)) ([42362ce](https://github.com/ForeactLabs/OpenExecutive/commit/42362ce3e5c7092f129f7697e08823e77773970a))
+* **integrations:** harden the texts press and keep home codes ([#1022](https://github.com/ForeactLabs/OpenExecutive/issues/1022)) ([45ec8b2](https://github.com/ForeactLabs/OpenExecutive/commit/45ec8b2bf734b4c6c0da108041a5dd00b3961e6b))
+* **integrations:** press Send from the front only when the words stayed in the box ([#1021](https://github.com/ForeactLabs/OpenExecutive/issues/1021)) ([508335c](https://github.com/ForeactLabs/OpenExecutive/commit/508335c923d922d43c3a27b6afd6ac7b57419d2c))
+* **memory:** keep answered questions off Questions I could not answer ([#1079](https://github.com/ForeactLabs/OpenExecutive/issues/1079)) ([13fcd3a](https://github.com/ForeactLabs/OpenExecutive/commit/13fcd3aa4d6a5f9fa8951bd27d0411ee93c088c9))
+* **memory:** keep answers and who people are, not errands, from chat ([#1034](https://github.com/ForeactLabs/OpenExecutive/issues/1034)) ([565a1e1](https://github.com/ForeactLabs/OpenExecutive/commit/565a1e1f262c719691eb2edd23f280b9b21b1b8e))
+* **memory:** keep what people tell the Executive and sort figures into Work and Personal ([#1055](https://github.com/ForeactLabs/OpenExecutive/issues/1055)) ([1968717](https://github.com/ForeactLabs/OpenExecutive/commit/19687170107d3e21e62457d54f9cca4cb4673fb2))
+* **memory:** read a card's question when noting its answer, and keep background facts off every email ([#1057](https://github.com/ForeactLabs/OpenExecutive/issues/1057)) ([78a0d03](https://github.com/ForeactLabs/OpenExecutive/commit/78a0d03f8fba13f931382476597d9dc719ce8cc4))
+* **monitoring:** tell a slowly growing page count and keep the check note true ([#1025](https://github.com/ForeactLabs/OpenExecutive/issues/1025)) ([2daa56e](https://github.com/ForeactLabs/OpenExecutive/commit/2daa56e7bf5274d3e832f51d626e3acc9fefb5bd))
+* **orchestrator:** keep words meant for the Executive off Done for you ([#1037](https://github.com/ForeactLabs/OpenExecutive/issues/1037)) ([ef101c1](https://github.com/ForeactLabs/OpenExecutive/commit/ef101c14e8435025d8e28e25bf216462c836fc05))
+* **orchestrator:** let the Executive see, move and cancel booked texts ([#1066](https://github.com/ForeactLabs/OpenExecutive/issues/1066)) ([44d233f](https://github.com/ForeactLabs/OpenExecutive/commit/44d233f3e5eb5b7624769be245680ab2b98a4aa7))
+* **people:** keep fields an upsert_person update leaves out ([#1040](https://github.com/ForeactLabs/OpenExecutive/issues/1040)) ([b5191ce](https://github.com/ForeactLabs/OpenExecutive/commit/b5191ceb018981409d7c21169985f9e946ae5a6f))
+* **people:** leave fields the viewer can't see alone when they save a person ([#1061](https://github.com/ForeactLabs/OpenExecutive/issues/1061)) ([2ca8692](https://github.com/ForeactLabs/OpenExecutive/commit/2ca869204efb0c4799546cfe6841a48218d0beea))
+* **people:** say "you" to the reader instead of their own name ([#1044](https://github.com/ForeactLabs/OpenExecutive/issues/1044)) ([85e2fd7](https://github.com/ForeactLabs/OpenExecutive/commit/85e2fd781975c59fefdede7aa72852783ede68e3))
+* **take-on:** say "you" where an offer names its reader ([#1059](https://github.com/ForeactLabs/OpenExecutive/issues/1059)) ([32a76bd](https://github.com/ForeactLabs/OpenExecutive/commit/32a76bd61a4d2b4f6693a125ba12940037a3e361))
+* **texts:** reach the person when they ask to be texted themselves ([#1067](https://github.com/ForeactLabs/OpenExecutive/issues/1067)) ([a8fc1d9](https://github.com/ForeactLabs/OpenExecutive/commit/a8fc1d96512ed48e973a591f15b457a60fd89835))
+* **texts:** show a text as sent once it comes back as theirs ([#1035](https://github.com/ForeactLabs/OpenExecutive/issues/1035)) ([a310c76](https://github.com/ForeactLabs/OpenExecutive/commit/a310c76c52bcb3ef5f4500439291aeaba48fab81))
+* **ui:** move the Handled dial with the arrow keys ([#1078](https://github.com/ForeactLabs/OpenExecutive/issues/1078)) ([6ab52d8](https://github.com/ForeactLabs/OpenExecutive/commit/6ab52d83acd70c2ef7404f467b2b3ba7f82cba33))
+* **ui:** say "You're all caught up." on Home when nothing needs you ([#1077](https://github.com/ForeactLabs/OpenExecutive/issues/1077)) ([2128d1a](https://github.com/ForeactLabs/OpenExecutive/commit/2128d1acaf7fce0f5c177626e2d537f0da04f7c0))
+* **ui:** show a card's Do it is working, then done ([#1028](https://github.com/ForeactLabs/OpenExecutive/issues/1028)) ([f5e8b82](https://github.com/ForeactLabs/OpenExecutive/commit/f5e8b827a6d6438a0e9de0915936e6834a8b7a74))
+* **ui:** stop showing 0 things the Executive now gets right on Learning ([#1080](https://github.com/ForeactLabs/OpenExecutive/issues/1080)) ([a4202e9](https://github.com/ForeactLabs/OpenExecutive/commit/a4202e973d26b8b7b0a777991190d7fc073bba08))
+* **workflows:** name the workflow in a run's message, not "the run" ([#1029](https://github.com/ForeactLabs/OpenExecutive/issues/1029)) ([0bb1aa6](https://github.com/ForeactLabs/OpenExecutive/commit/0bb1aa6e0b20ad096aeb9db1e708e4dbc24f0645))
+
+## [0.8.0](https://github.com/ForeactLabs/OpenExecutive/compare/v0.7.8...v0.8.0) (2026-11-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **delegation:** send as you through the one gate, with one In training ([#986](https://github.com/ForeactLabs/OpenExecutive/issues/986))
+
+### Added
+
+* **briefing:** offer a few real steps on Home with I can also take on ([#985](https://github.com/ForeactLabs/OpenExecutive/issues/985)) ([aa4627d](https://github.com/ForeactLabs/OpenExecutive/commit/aa4627d83664b27819be097f379a50dba4052df7))
+* **briefing:** tidy waiting steps the rules no longer hold ([#980](https://github.com/ForeactLabs/OpenExecutive/issues/980)) ([beef8da](https://github.com/ForeactLabs/OpenExecutive/commit/beef8daaddbed8ff3fd83d580511c4407eb59c1e))
+* **chat:** let the mic work with a Gemini key or the browser's own speech ([#1001](https://github.com/ForeactLabs/OpenExecutive/issues/1001)) ([c14631f](https://github.com/ForeactLabs/OpenExecutive/commit/c14631fbb4b25b1c31607622072255087e4998c1))
+* **delegation:** read and send texts through Google Messages in the browser extension ([#991](https://github.com/ForeactLabs/OpenExecutive/issues/991)) ([bdaf241](https://github.com/ForeactLabs/OpenExecutive/commit/bdaf241d2b71b59e47dc3c534c7e10284e7d82e8))
+* **providers:** run Claude on a company's own Amazon Bedrock or Google Vertex AI ([#999](https://github.com/ForeactLabs/OpenExecutive/issues/999)) ([dbfa546](https://github.com/ForeactLabs/OpenExecutive/commit/dbfa5468c5cc36700dc8c4aa91059b25bfcc8bee))
+* **providers:** run models a company deploys in its own Azure account ([#997](https://github.com/ForeactLabs/OpenExecutive/issues/997)) ([c4c819f](https://github.com/ForeactLabs/OpenExecutive/commit/c4c819f4271ab8633b58c06916bef0d7772e1001))
+* **providers:** send Gemini and Grok to Google's and xAI's own keys ([#998](https://github.com/ForeactLabs/OpenExecutive/issues/998)) ([2537573](https://github.com/ForeactLabs/OpenExecutive/commit/25375737a839e4bef196a9a082f6caf336effcbc))
+* **ui:** press Send in Google Messages with a real click through Chrome ([#1006](https://github.com/ForeactLabs/OpenExecutive/issues/1006)) ([60ca762](https://github.com/ForeactLabs/OpenExecutive/commit/60ca762e9bde3184e34dc643d897815b4b665800))
+* **ui:** put Texts under email on As you and show pairing in progress ([#1003](https://github.com/ForeactLabs/OpenExecutive/issues/1003)) ([f27d995](https://github.com/ForeactLabs/OpenExecutive/commit/f27d995ffb6641d7b7548c10bbd32fd2ade11724))
+* **ui:** simplify Home into For you, What I'm doing and I could also ([#996](https://github.com/ForeactLabs/OpenExecutive/issues/996)) ([fbe9d49](https://github.com/ForeactLabs/OpenExecutive/commit/fbe9d497b96d069bdb900eac303cf469d8b53477))
+
+
+### Fixed
+
+* **alerts:** keep own watches private and tighten five prompts and audits ([#988](https://github.com/ForeactLabs/OpenExecutive/issues/988)) ([ed86de8](https://github.com/ForeactLabs/OpenExecutive/commit/ed86de8f18823382d8b7f1676a02d2451fefbdf7))
+* **briefing:** keep a teammate's steps off the owner's Home ([#995](https://github.com/ForeactLabs/OpenExecutive/issues/995)) ([aa40f16](https://github.com/ForeactLabs/OpenExecutive/commit/aa40f162157207d33906d604db13e5f549ec0e28))
+* **briefing:** shorten the Careful reason on Waiting on rows ([#981](https://github.com/ForeactLabs/OpenExecutive/issues/981)) ([adb103b](https://github.com/ForeactLabs/OpenExecutive/commit/adb103ba89a5efbd68cfa8603720afc211492d00))
+* **briefing:** show a follow-up's short title, not its instruction ([#984](https://github.com/ForeactLabs/OpenExecutive/issues/984)) ([7acd49f](https://github.com/ForeactLabs/OpenExecutive/commit/7acd49fd1a8c18c05f5f132a385473606e88484e))
+* **chat:** end every background turn by its deadline and always report it ([#979](https://github.com/ForeactLabs/OpenExecutive/issues/979)) ([d6a6664](https://github.com/ForeactLabs/OpenExecutive/commit/d6a6664965765026e1cf90b7cba46ab99d04f491))
+* **delegation:** send as you through the one gate, with one In training ([#986](https://github.com/ForeactLabs/OpenExecutive/issues/986)) ([0b4bbc5](https://github.com/ForeactLabs/OpenExecutive/commit/0b4bbc5f1b4034ce175cec801afce3bb82958722))
+* **email:** treat proven mail from a teammate as them asking ([#976](https://github.com/ForeactLabs/OpenExecutive/issues/976)) ([92c3633](https://github.com/ForeactLabs/OpenExecutive/commit/92c3633a65206a5ca4ca07d29ca489b0f141fa29))
+* **memory:** let the chat look-back see what happened and put it right ([#992](https://github.com/ForeactLabs/OpenExecutive/issues/992)) ([95075db](https://github.com/ForeactLabs/OpenExecutive/commit/95075db114af376ed321bc1cb853345afc0229f1))
+* **orchestrator:** leave a card for the person's tap to turn on As you from chat ([#993](https://github.com/ForeactLabs/OpenExecutive/issues/993)) ([0d5164a](https://github.com/ForeactLabs/OpenExecutive/commit/0d5164a8e786ed593f3fa748045057e49a10b486))
+* **orchestrator:** let Balanced wait only on its own reasons ([#982](https://github.com/ForeactLabs/OpenExecutive/issues/982)) ([7c504ec](https://github.com/ForeactLabs/OpenExecutive/commit/7c504ec16f2de755585ce6c1dfcdac7a05f649d8))
+* **orchestrator:** run an approved script card and keep two slips out of Home ([#994](https://github.com/ForeactLabs/OpenExecutive/issues/994)) ([da4eb65](https://github.com/ForeactLabs/OpenExecutive/commit/da4eb655feb3add7e1ac9e155b31b5ea7ef6772e))
+* **orchestrator:** run app actions from chat through the one gate ([#989](https://github.com/ForeactLabs/OpenExecutive/issues/989)) ([55e2b47](https://github.com/ForeactLabs/OpenExecutive/commit/55e2b47db4130da47cea77019c553a8741631220))
+* **orchestrator:** run the rest of a turn at Balanced after a flagged read ([#977](https://github.com/ForeactLabs/OpenExecutive/issues/977)) ([6c391c2](https://github.com/ForeactLabs/OpenExecutive/commit/6c391c26ce6838d48463f59422aaeb9c16937d74))
+* **providers:** raise the anthropic floor and keep Anthropic's headers off the clouds ([#1000](https://github.com/ForeactLabs/OpenExecutive/issues/1000)) ([8c2a28a](https://github.com/ForeactLabs/OpenExecutive/commit/8c2a28ac970a058ccf4eb9fb34411ab715af60cf))
+* **scheduler:** never drop a follow-up on the run's own judgement ([#983](https://github.com/ForeactLabs/OpenExecutive/issues/983)) ([5db9b40](https://github.com/ForeactLabs/OpenExecutive/commit/5db9b4096df693530624105dfb901ed09ed3696e))
+* **ui:** keep the owner off setup while the backend can't be reached ([#1002](https://github.com/ForeactLabs/OpenExecutive/issues/1002)) ([5674d36](https://github.com/ForeactLabs/OpenExecutive/commit/5674d363817828a90fcee153080e2a643b2e4bfc))
+* **ui:** look for the editable box to type in on Google Messages first ([#1004](https://github.com/ForeactLabs/OpenExecutive/issues/1004)) ([9ab420d](https://github.com/ForeactLabs/OpenExecutive/commit/9ab420dd0682ada7a6f09c5a9e12313d3e6e1b2b))
+* **ui:** press the Send button that is on screen in Google Messages ([#1005](https://github.com/ForeactLabs/OpenExecutive/issues/1005)) ([5772453](https://github.com/ForeactLabs/OpenExecutive/commit/5772453d6bb9ca59736fe23cf8d0de8cd4fd3384))
+
 ## [0.7.8](https://github.com/ForeactLabs/OpenExecutive/compare/v0.7.7...v0.7.8) (2026-11-24)
 
 

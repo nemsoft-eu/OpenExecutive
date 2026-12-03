@@ -10,6 +10,7 @@ import {
   buildDestinations,
   buildHubs,
   buildMobilePrimary,
+  groupBySection,
   groupSettingsPages,
   hubForPath,
   isDestinationActive,
@@ -27,17 +28,49 @@ test("the main menu is seven places, team is the default", () => {
     "Chats → /chats",
     "Work → /tasks",
     "Company → /people",
-    "Delegate → /delegate",
+    "Handled → /delegate",
     "Knowledge → /knowledge",
     "Memory → /memories",
   ]);
   assert.deepEqual(buildDestinations({ mode: "team" }), buildDestinations());
 });
 
+test("Texts carries the Beta tag; the settled places do not", () => {
+  const on = buildDestinations({ textsEnabled: true });
+  assert.deepEqual(
+    on.filter((d) => d.beta).map((d) => d.key),
+    ["texts"],
+  );
+});
+
+test("Texts shows under Chats only while it is on for this person", () => {
+  const on = links(buildDestinations({ textsEnabled: true }));
+  assert.deepEqual(on.slice(1, 3), ["Chats → /chats", "Texts → /texts"]);
+  assert.ok(!links(buildDestinations()).includes("Texts → /texts"));
+});
+
+test("the sidebar puts Home on top, then Conversations, Get things done and Your company", () => {
+  const groups = (opts) =>
+    groupBySection(buildDestinations(opts)).map((g) => [g.label, g.items.map((d) => d.label)]);
+  assert.deepEqual(groups({ textsEnabled: true }), [
+    ["", ["Home"]],
+    ["Conversations", ["Chats", "Texts"]],
+    ["Get things done", ["Work", "Handled"]],
+    ["Your company", ["Company", "Knowledge", "Memory"]],
+  ]);
+  assert.deepEqual(groups({ mode: "solo" })[3], ["Your company", ["You", "Knowledge", "Memory"]]);
+  // Every entry lands under exactly one heading.
+  const all = buildDestinations({ textsEnabled: true });
+  assert.equal(groupBySection(all).flatMap((g) => g.items).length, all.length);
+  // An entry with no heading of its own goes under Get things done.
+  const extra = { key: "extra", href: "/x", label: "X", icon: "grid", description: "x" };
+  assert.ok(groupBySection([extra])[0].label === "Get things done");
+});
+
 test("solo swaps Company for You, which opens on Goals", () => {
   const solo = links(buildDestinations({ mode: "solo", roleKind: "owner" }));
   assert.equal(solo[3], "You → /goals");
-  assert.equal(solo[4], "Delegate → /delegate");
+  assert.equal(solo[4], "Handled → /delegate");
   assert.equal(solo.length, 7);
 });
 

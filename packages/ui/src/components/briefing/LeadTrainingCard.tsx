@@ -13,6 +13,7 @@ import { useEffect, useState } from "react";
 
 import GoOnItsOwnOffer from "@/components/briefing/GoOnItsOwnOffer";
 import Button from "@/components/ui/Button";
+import { YES } from "@/lib/cardWords";
 import {
   approveLeadCard,
   getLeadCard,
@@ -25,6 +26,7 @@ import {
 import HeldCardTop from "./HeldCardTop";
 import { parseOffers, useNextTimeRule } from "./NextTimeRule";
 import StepTalk from "./StepTalk";
+import SwipeToSkip from "./SwipeToSkip";
 
 // The tag a training card carries (orchestrator.take_the_lead.TRAINING_TAG).
 export const LEAD_TRAINING_TAG = "take_the_lead:training";
@@ -42,6 +44,8 @@ export default function LeadTrainingCard({
   const decisionId = proposal.decision_instance_id;
   const [card, setCard] = useState<LeadCardPayload | null>(null);
   const [editing, setEditing] = useState(false);
+  // Something on the card is running, so a swipe can't skip it meanwhile.
+  const [stepBusy, setStepBusy] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   const [learn, setLearn] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -77,6 +81,7 @@ export default function LeadTrainingCard({
   }
 
   const allowLabel = card?.allow?.label ?? null;
+  const yes = card?.yes ?? YES;
   const fields = card?.fields ?? [];
   // What it would send or set, shown in full: the card's own fields, or a
   // connected app's email.
@@ -104,11 +109,15 @@ export default function LeadTrainingCard({
   });
 
   return (
-    <div
+    <SwipeToSkip
       id={`alert-${proposal.alert_id}`}
       className={`rounded-2xl border bg-surface-elevated p-4 sm:p-5 ${
         emphasized ? "border-accent/60 ring-1 ring-accent/25 shadow-sm" : "border-line"
       }`}
+      title={headline}
+      enabled={!busy && !editing && !stepBusy && card !== null}
+      onSkip={(o) => rejectDecision(decisionId, "", o)}
+      onResolved={nextTime.resolved}
     >
       <HeldCardTop
         top={heldCardTop(proposal.view?.top) ?? card?.top ?? null}
@@ -223,7 +232,7 @@ export default function LeadTrainingCard({
                 )
               }
             >
-              Do it
+              {busy ? "Working on it…" : yes}
             </Button>
           </div>
         </div>
@@ -237,10 +246,10 @@ export default function LeadTrainingCard({
             turns={proposal.view?.turns ?? []}
             canSay={Boolean(proposal.view?.tell_me) && Boolean(card?.mayChange) && fields.length > 0}
             options={[
-              { label: "Do it", run: () => nextTime.withRule(() => approveLeadCard(decisionId, edits(false))) },
+              { label: yes, run: () => nextTime.withRule(() => approveLeadCard(decisionId, edits(false))) },
               ...(allowLabel
                 ? [{
-                    label: "Do it, and do this on its own next time",
+                    label: `${yes}, and do this on its own next time`,
                     detail: `From now on: ${allowLabel}. You can undo this in As me.`,
                     run: () => approveLeadCard(decisionId, edits(true)),
                   }]
@@ -256,12 +265,13 @@ export default function LeadTrainingCard({
             }}
             onResolved={nextTime.resolved}
             onSkip={() => rejectDecision(decisionId)}
+            onBusy={setStepBusy}
           />
           {nextTime.done}
           <GoOnItsOwnOffer leadKey={card?.allow?.key ?? null} />
         </>
       )}
       {error && <p className="mt-2 text-sm text-red-500">{error}</p>}
-    </div>
+    </SwipeToSkip>
   );
 }

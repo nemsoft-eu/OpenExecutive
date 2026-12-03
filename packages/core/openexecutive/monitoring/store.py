@@ -38,8 +38,12 @@ from openexecutive.monitoring.models import (
     ORIGIN_RESEARCH,
     ORIGIN_RESEARCH_PROPOSED,
     OUTCOME_ALERTED,
+    OUTCOME_BRIEF_LINE,
+    OUTCOME_FAILED,
+    OUTCOME_HELD_BRIEF,
     OUTCOME_HELD_DIGEST,
     OUTCOME_SUPPRESSED_BASELINE,
+    OUTCOME_SUPPRESSED_TRIAGE,
     SOURCE_KIND_MAILBOX,
     Signal,
     WatchlistDecline,
@@ -108,6 +112,9 @@ def initialize_db(db_path: Path | None = None) -> None:
                 ON external_signals(captured_at DESC);
             CREATE INDEX IF NOT EXISTS idx_signals_watchlist
                 ON external_signals(watchlist_id, captured_at DESC);
+            -- A card's finds (alerts/card_talk.py), read on every /today.
+            CREATE INDEX IF NOT EXISTS idx_signals_promoted
+                ON external_signals(promoted_alert_id, id DESC);
 
             -- Per-watchlist-row state for the stateful page_watch adapter:
             -- the last-seen normalized content hash + a snapshot used to
@@ -520,6 +527,24 @@ def set_last_check_note(
             "UPDATE watchlist SET last_check_note = ? WHERE id = ?",
             (note[:300], item_id),
         )
+
+
+def triage_outcomes(
+    signal_ids: list[int], db_path: Path | None = None,
+) -> dict[int, tuple[str, str]]:
+    """``{id: (processed_outcome, triage_reason)}`` for these signal rows,
+    so a last-check note can say what triage made of a find it told."""
+    if not signal_ids:
+        return {}
+    marks = ", ".join("?" * len(signal_ids))
+    with _get_conn(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, processed_outcome, CASE WHEN json_valid(enrichment_json) "
+            "THEN json_extract(enrichment_json, '$.triage_reason') END AS reason "
+            f"FROM external_signals WHERE id IN ({marks})",
+            tuple(signal_ids),
+        ).fetchall()
+    return {int(r["id"]): (str(r["processed_outcome"] or ""), str(r["reason"] or "")) for r in rows}
 
 
 def mark_fired(
@@ -1238,6 +1263,90 @@ def update_signal_enrichment(
         )
 
 
+def note_triage_outcome(
+    signal_ids: list[int],
+    *,
+    alert_id: int | None,
+    reason: str = "",
+    db_path: Path | None = None,
+) -> None:
+    """Record what triage did with signals sent on as one event: the card
+    they are on, or (no card) why not, kept as ``triage_reason`` beside the
+    relevance read."""
+    if not signal_ids:
+        return
+    now = datetime.now(UTC).isoformat()
+    marks = ", ".join("?" * len(signal_ids))
+    with _get_conn(db_path) as conn:
+        if alert_id is not None:
+            conn.execute(
+                "UPDATE external_signals SET processed_at = ?, processed_outcome = ?, "
+                f"promoted_alert_id = ? WHERE id IN ({marks})",
+                (now, OUTCOME_ALERTED, alert_id, *signal_ids),
+            )
+            return
+        conn.execute(
+            "UPDATE external_signals SET processed_at = ?, processed_outcome = ?, "
+            "enrichment_json = json_set(CASE WHEN json_valid(enrichment_json) "
+            "THEN enrichment_json ELSE '{}' END, '$.triage_reason', ?) "
+            f"WHERE id IN ({marks})",
+            (now, OUTCOME_SUPPRESSED_TRIAGE, reason[:80], *signal_ids),
+        )
+
+
+def recent_query_finds(
+    item: WatchlistItem,
+    *,
+    since: datetime,
+    limit: int = 200,
+    db_path: Path | None = None,
+) -> list[tuple[str, str]]:
+    """``(link, title)`` of web search finds since ``since``, newest first:
+    this watch's own (unless it could not be checked), and what another live
+    company-wide web search watch actually showed (a card, a brief line, a
+    held digest), never another person's own watch, a suggestion or a
+    switched-off watch, so a story one search already reported isn't
+    reported again as new, and one nobody was shown is never held back."""
+    resolved = _resolve_db_path(db_path)
+    if not resolved.exists():
+        return []
+    from openexecutive.monitoring import mailbox
+
+    others = {
+        i.id
+        for i in list_watchlist(every_watch=True, db_path=db_path)
+        if i.id is not None and i.id != item.id and i.signal_type == item.signal_type
+        and i.enabled and i.origin != ORIGIN_RESEARCH_PROPOSED and mailbox.set_by(i) is None
+    }
+    own = item.id if item.id is not None else -1
+    shown = (OUTCOME_ALERTED, OUTCOME_BRIEF_LINE, OUTCOME_HELD_DIGEST, OUTCOME_HELD_BRIEF)
+    marks = ", ".join("?" * len(others)) or "NULL"
+    # An own find that couldn't be checked (failed, or triage never read it)
+    # was never judged, so it must not hide the same story next time.
+    unchecked = ("rate_limited", "triage_error", "parse_error")
+    with _get_conn(db_path) as conn:
+        rows = conn.execute(
+            "SELECT raw_payload_json FROM external_signals WHERE captured_at >= ? AND "
+            "((watchlist_id = ? AND COALESCE(processed_outcome, '') != ? AND NOT "
+            "(processed_outcome = ? AND json_valid(enrichment_json) AND "
+            f"COALESCE(json_extract(enrichment_json, '$.triage_reason'), '') IN ({', '.join('?' * len(unchecked))}))) "
+            f"OR (watchlist_id IN ({marks}) "
+            f"AND processed_outcome IN ({', '.join('?' * len(shown))}))) "
+            "ORDER BY captured_at DESC LIMIT ?",
+            (since.isoformat(), own, OUTCOME_FAILED, OUTCOME_SUPPRESSED_TRIAGE, *unchecked,
+             *sorted(others), *shown, limit),
+        ).fetchall()
+    out: list[tuple[str, str]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["raw_payload_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            out.append((str(payload.get("link") or ""), str(payload.get("title") or "")))
+    return out
+
+
 def list_recent_signals(
     *,
     since: datetime | None = None,
@@ -1247,12 +1356,19 @@ def list_recent_signals(
 ) -> list[dict[str, Any]]:
     """Read recent signals — used by the reflection context extension in PR-C
     and by the audit/debug endpoints. The company's only: an email watch's
-    signals are its owner's (``monitoring.mailbox``)."""
+    signals are its owner's, and an own watch's its setter's
+    (``monitoring.mailbox.set_by``)."""
     resolved = _resolve_db_path(db_path)
     if not resolved.exists():
         return []
+    from openexecutive.monitoring import mailbox
+
     clauses: list[str] = ["source_kind != ?"]
     params: list[Any] = [SOURCE_KIND_MAILBOX]
+    own = [i.id for i in list_watchlist(every_watch=True, db_path=db_path) if i.id is not None and mailbox.set_by(i) is not None]
+    if own:
+        clauses.append(f"watchlist_id NOT IN ({', '.join('?' * len(own))})")
+        params.extend(own)
     if since is not None:
         clauses.append("captured_at >= ?")
         params.append(since.isoformat())
@@ -1421,5 +1537,6 @@ __all__ = [
     "update_signal_enrichment",
     "update_watchlist_fields",
     "upsert_page_watch_state",
+    "triage_outcomes",
     "watchlist_ids_with_held_signals",
 ]

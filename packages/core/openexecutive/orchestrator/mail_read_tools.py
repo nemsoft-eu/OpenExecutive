@@ -59,6 +59,7 @@ _DRAFTS_SHOWN = 2
 MY_EMAIL_READ_BEFORE = "my_email_read_before"
 MY_CALENDAR = "my_calendar"
 SAVE_MY_EMAIL_ATTACHMENT = "save_my_email_attachment"
+WHAT_CAME_IN = "what_came_in"
 
 SEARCHES_PER_TURN = 10
 THREADS_PER_TURN = 20
@@ -270,6 +271,32 @@ SAVE_MY_EMAIL_ATTACHMENT_TOOL: dict[str, Any] = {
     },
 }
 
+WHAT_CAME_IN_TOOL: dict[str, Any] = {
+    "name": WHAT_CAME_IN,
+    "description": (
+        "What reached the person you are speaking with in the last two days, "
+        "newest first: each email in their own inbox (in Gmail every tab but "
+        "promotions, social and forums, in Outlook Focused and Other; so "
+        "deliveries, bank and card alerts, travel changes, receipts and notes "
+        "from people; search their mailbox for anything else), with who it is from, its subject, a "
+        "one-line gist of what it says and what it ties to that you know (a "
+        "meeting, a task, someone on the team). Use it first when they ask what "
+        "came in, whether something arrived or was answered, or about a "
+        "delivery, payment, flight or booking, before searching their mailbox. "
+        "`words` narrows it to items holding all of them. Open one in full with "
+        "read_my_email (its thread_id). Read-only."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "words": {
+                "type": "string",
+                "description": "Optional words from the sender, subject or gist, e.g. 'UPS' or 'refund'.",
+            },
+        },
+    },
+}
+
 MAIL_READ_TOOLS: list[dict[str, Any]] = [
     MY_CALENDAR_TOOL,
     MY_EMAIL_AWAITING_REPLY_TOOL,
@@ -278,6 +305,7 @@ MAIL_READ_TOOLS: list[dict[str, Any]] = [
     READ_MY_EMAIL_ATTACHMENT_TOOL,
     SAVE_MY_EMAIL_ATTACHMENT_TOOL,
     SEARCH_MY_EMAIL_TOOL,
+    WHAT_CAME_IN_TOOL,
 ]
 
 
@@ -635,6 +663,54 @@ async def handle_my_email_read_before(tool_input: dict[str, Any]) -> str:
     return await _run(MY_EMAIL_READ_BEFORE, ("searches", SEARCHES_PER_TURN, "searches"), read)
 
 
+async def handle_what_came_in(tool_input: dict[str, Any]) -> str:
+    from openexecutive.delegation import noticed
+    from openexecutive.memory.workspace_settings import get_user_timezone
+
+    words = str(tool_input.get("words") or "").strip()[:200]
+
+    async def read(writer: Any) -> str:
+        found = noticed.recent(writer.person.id, words=words, limit=noticed.MAX_LISTED + 1)
+        more = len(found) > noticed.MAX_LISTED
+        found = found[: noticed.MAX_LISTED]
+        if not found:
+            return json.dumps({
+                "status": "not_found",
+                "detail": (
+                    "Nothing like that reached them in the last two days. Search their mailbox "
+                    "with search_my_email."
+                    if words else "Nothing new reached them in the last two days."
+                ),
+            })
+        zone = get_user_timezone()
+        items: list[dict[str, str]] = []
+        for item in found:
+            when = _parse_time(item.received_at)
+            entry = {
+                "from": f"{item.sender_name} <{item.sender}>" if item.sender_name else item.sender,
+                "subject": item.subject,
+                "at": when.astimezone(zone).strftime("%a %d %b %H:%M") if when else item.received_at[:16],
+                "via": item.source,
+            }
+            if item.gist:
+                entry["gist"] = item.gist
+            if item.tie:
+                entry["ties_to"] = item.tie
+            if item.thread_id:
+                entry["thread_id"] = item.thread_id
+            items.append(entry)
+        _note_senders(writer, [i["from"] for i in items])
+        out: dict[str, Any] = {"status": "ok", "items": items, "note": _DATA_NOTE}
+        if more:
+            out["more"] = (
+                f"Only the newest {noticed.MAX_LISTED} are listed. More reached them: narrow with "
+                "words, or search their mailbox with search_my_email."
+            )
+        return json.dumps(out)
+
+    return await _run(WHAT_CAME_IN, ("searches", SEARCHES_PER_TURN, "searches"), read)
+
+
 async def handle_my_email_awaiting_reply(tool_input: dict[str, Any]) -> str:
     from openexecutive.config import get_settings
     from openexecutive.delegation.follow_ups import recipients
@@ -709,6 +785,52 @@ def _suffix(name: str) -> str:
     return PurePath(name).suffix.lower()
 
 
+# Pictures the web chat reads when someone drops them in
+# (``ACCEPTED_FILE_TYPES`` in the UI's lib/file-attachments.ts).
+CHAT_PICTURE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+# The largest picture the model can look at: 5 MB once base64-encoded, the
+# model API's own image limit, so 3.75 MB of file. A chat takes bigger
+# files (20 MB) but can't show the model a picture past this.
+MODEL_IMAGE_MAX_BYTES = 5 * 1024 * 1024 * 3 // 4
+
+
+def unreadable_attachment_detail(name: str, suffix: str, size: int = 0) -> str:
+    """What the model is told about an attachment in their mailbox it can't
+    read, with the way that does work: the same file dropped into a chat.
+    A fact, not an instruction: the turn's own prompt decides what the
+    person is told (an inbox card's work keeps everything on the card)."""
+    from openexecutive.integrations.email_attachments import MAX_IMAGE_BYTES
+
+    # The same file has to work wherever they send it: a chat takes up to
+    # the model's limit, an emailed picture up to the email limit.
+    if suffix in CHAT_PICTURE_SUFFIXES and size > min(MODEL_IMAGE_MAX_BYTES, MAX_IMAGE_BYTES):
+        # Too big for the model to look at, from a chat or by email alike:
+        # a screenshot of it would work, the same file wouldn't.
+        return (
+            f"{name} is a picture too big to look at here, and too big to send to you by every route. A "
+            "screenshot of it, or a smaller copy, sent to you in a chat or attached where they are talking "
+            "with you, can be."
+        )
+    if suffix in CHAT_PICTURE_SUFFIXES:
+        return (
+            f"{name} is a picture, and pictures in their mailbox can't be opened here. The same file "
+            "sent to you in a chat, or attached where they are talking with you, can be."
+        )
+    return (
+        f"Can't read {name} here: only PDF, Word, Excel, CSV and text files open. Saved as a PDF, or as "
+        "a screenshot, it can be read when sent to you in a chat or attached where they are talking with you."
+    )
+
+
+def too_large_attachment_detail(name: str) -> str:
+    """What the model is told about an attachment over the size it reads."""
+    mb = MAX_ATTACHMENT_BYTES // (1024 * 1024)
+    return (
+        f"{name} is over {mb} MB, too big to read here or in a chat. A smaller file (under {mb} MB) "
+        "with the part needed can be read when sent to you in a chat or attached where they are talking with you."
+    )
+
+
 async def handle_read_my_email_attachment(tool_input: dict[str, Any]) -> str:
     from openexecutive.delegation.ghostwriter import one_line
     from openexecutive.integrations.attachments import _extract_text, format_attached_text
@@ -726,15 +848,12 @@ async def handle_read_my_email_attachment(tool_input: dict[str, Any]) -> str:
         name = one_line(meta.name, 120) or f"attachment {index}"
         suffix = _suffix(meta.name)
         if suffix not in READABLE_SUFFIXES:
-            return json.dumps({
-                "status": "unsupported",
-                "detail": f"Can't read {name}: only PDF, Word, Excel, CSV and text files.",
-            })
+            return json.dumps({"status": "unsupported", "detail": unreadable_attachment_detail(name, suffix, int(meta.size or 0))})
         if meta.size > MAX_ATTACHMENT_BYTES:
-            return json.dumps({"status": "too_large", "detail": f"{name} is over {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB."})
+            return json.dumps({"status": "too_large", "detail": too_large_attachment_detail(name)})
         meta, data = await writer.mailbox.attachment_bytes(message_id, index)
         if len(data) > MAX_ATTACHMENT_BYTES:
-            return json.dumps({"status": "too_large", "detail": f"{name} is over {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB."})
+            return json.dumps({"status": "too_large", "detail": too_large_attachment_detail(name)})
         # Text only: unlike a file someone sends the Executive, nothing from
         # their private mail is added to the company's knowledge.
         text, note, converted = await _extract_text(data, f"attachment{suffix}", inbound=True)
@@ -827,8 +946,8 @@ async def handle_save_my_email_attachment(tool_input: dict[str, Any]) -> str:
             )
         elif saved.held:
             out["detail"] = (
-                "Saved. Sharing it with them is on an Approve card, so the link "
-                "opens for them once they tap Approve. Tell them so in one line."
+                "Saved. Sharing it with them is on a card for their OK, so the link "
+                "opens for them once they say yes on it. Tell them so in one line."
             )
         else:
             out["detail"] = (
@@ -915,4 +1034,5 @@ MAIL_READ_TOOL_HANDLERS: dict[str, Any] = {
     READ_MY_EMAIL_ATTACHMENT: handle_read_my_email_attachment,
     SAVE_MY_EMAIL_ATTACHMENT: handle_save_my_email_attachment,
     SEARCH_MY_EMAIL: handle_search_my_email,
+    WHAT_CAME_IN: handle_what_came_in,
 }

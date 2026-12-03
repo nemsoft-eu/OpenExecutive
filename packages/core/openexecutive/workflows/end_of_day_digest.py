@@ -454,7 +454,7 @@ def _the_day(since: datetime, now: datetime) -> tuple[list[str], list[str], dict
         live = gather_live_signals(since, now=now, include_private=True, use_cached_calendar=False)
         # Chat titles add nothing to the chats themselves.
         live_lines = render_live_blocks(replace(live, conversations=(), own=()), window="today")
-        keys.update({k: v for k, v in live.keys.items() if k != "conversations" and v})
+        keys.update({k: v for k, v in live.keys.items() if k not in ("conversations", "inbox") and v})
     except Exception:
         logger.exception("eod_digest: reading today's mail failed")
     return conversation, live_lines, keys
@@ -615,7 +615,7 @@ class EndOfDayDigestWorkflow(Workflow):
             from openexecutive.briefing.brief_requests import render_parts
 
             try:
-                _raise, leave_out = await asyncio.to_thread(render_parts)
+                _raise, leave_out = await asyncio.to_thread(render_parts, today_route.principal_id())
             except Exception:
                 logger.exception("eod_digest: reading the leave-out list failed")
         found = await asyncio.to_thread(_research_found, since)

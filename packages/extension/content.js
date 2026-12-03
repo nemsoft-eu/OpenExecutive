@@ -18,14 +18,8 @@
   const API = "/api/backend/browser";
   let relaying = false;
 
-  async function connectedOrigins() {
-    try {
-      const { origins } = await chrome.storage.local.get("origins");
-      return Array.isArray(origins) ? origins : [];
-    } catch {
-      return [];
-    }
-  }
+  // The popup's sites and any set by the browser's administrator.
+  const connectedOrigins = () => OE.connectedOrigins();
 
   const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
@@ -82,9 +76,108 @@
   }
 
   chrome.storage.onChanged.addListener((changes) => {
-    if (changes.origins) void relay();
+    if (changes.origins) {
+      void relay();
+      void textsLoop();
+    }
   });
   void relay();
+
+  // ---- Texts (connected Open Executive sites only) ----
+  //
+  // Asks the site for the next text to send (texts the person's Approvals
+  // let go), has the background send it in Google Messages, and says how it
+  // went. Also says whether the person has Texts on, so the background keeps
+  // Google Messages open (``textsOn``).
+
+  const TEXTS = "/api/backend/delegation/texts";
+  let texting = false;
+
+  async function textsLoop() {
+    if (texting) return;
+    texting = true;
+    let backoff = 1000;
+    try {
+      while (OE.onConnected(location.href, await connectedOrigins())) {
+        let res;
+        try {
+          res = await fetch(`${TEXTS}/next?wait=20`, { cache: "no-store", credentials: "same-origin" });
+        } catch {
+          await pause(backoff);
+          backoff = Math.min(backoff * 2, 30000);
+          continue;
+        }
+        if (!res.ok) {
+          // Not here (texts off for the install), signed out, or not theirs.
+          if (res.status === 404 || res.status === 403) await textsState(false);
+          await pause(res.status === 401 || res.status === 403 || res.status === 404 ? 60000 : backoff);
+          backoff = Math.min(backoff * 2, 30000);
+          continue;
+        }
+        backoff = 1000;
+        const body = await res.json().catch(() => ({}));
+        const on = body.enabled === true;
+        await textsState(on);
+        if (!on) {
+          await pause(60000);
+          continue;
+        }
+        const send = body.send;
+        if (!send || !Number.isInteger(send.id)) continue;
+        let result;
+        try {
+          result = await chrome.runtime.sendMessage({ type: "text_send", send });
+        } catch {
+          result = { ok: false, unsure: true, error: "The browser extension didn't answer" };
+        }
+        const ok = Boolean(result && result.ok);
+        const unsure = !ok && Boolean(result && result.unsure);
+        await fetch(`${TEXTS}/sends/${send.id}`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            status: ok ? "sent" : unsure ? "unsure" : "failed",
+            error: ok ? "" : String((result && result.error) || "No answer from the browser.").slice(0, 300),
+            conversation: ok && typeof result.conversation === "string" ? result.conversation.slice(0, 300) : "",
+          }),
+        }).catch(() => undefined);
+      }
+    } finally {
+      texting = false;
+    }
+  }
+  void textsLoop();
+
+  // Whether Texts is on for the person signed in on this site. The
+  // background keeps one answer per site: on while any site says on.
+  async function textsState(on) {
+    try {
+      await chrome.runtime.sendMessage({ type: "texts_state", on: on === true });
+    } catch {
+      // The background is starting: the next answer tells it.
+    }
+  }
+
+  // What Google Messages shows, from the background: told to the site as
+  // the person signed in here.
+  async function postTexts(body) {
+    if (!OE.onConnected(location.href, await connectedOrigins())) return { ok: false };
+    try {
+      const res = await fetch(`${TEXTS}/seen`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) return { ok: false };
+      // An install with Texts off for them answers enabled: false: try the next tab.
+      const answer = await res.json().catch(() => ({}));
+      return { ok: answer.enabled === true };
+    } catch {
+      return { ok: false };
+    }
+  }
 
   async function hello() {
     try {
@@ -225,6 +318,56 @@
     };
   }
 
+  // A page's sign-in fields: each one's number (a click on it puts the
+  // cursor there), its label and its kind, never what is in it. Only the
+  // fields of the form that holds a password or a sign-in code (OE.
+  // signInFieldKind: a card or bank field is never one); for a password
+  // outside any form, the fields around it. A server can then ask the person
+  // for each one in its own form and type it in for them. Numbers a look
+  // gave stay as they were: a field the last look didn't number gets the
+  // next free one. `focused` is the number of the listed field the keyboard
+  // types into now, null when it is elsewhere (another field, the address
+  // bar), so a server types only once the cursor is really there.
+  const TEXTLIKE = new Set(["", "text", "email", "tel", "password", "number"]);
+  const MAX_FIELDS = 6;
+
+  function refOf(el) {
+    let last = 0;
+    for (const [n, known] of refs) {
+      if (known === el) return n;
+      if (n > last) last = n;
+    }
+    refs.set(last + 1, el);
+    return last + 1;
+  }
+
+  function signInFields() {
+    const inputs = [];
+    for (const el of document.querySelectorAll("input")) {
+      if (el.disabled || el.readOnly || !visible(el)) continue;
+      if (!TEXTLIKE.has(String(el.getAttribute("type") || "").toLowerCase())) continue;
+      const kind = OE.signInFieldKind(attrs(el));
+      if (kind) inputs.push({ el, kind });
+    }
+    const secrets = inputs.filter((f) => f.kind === "password" || f.kind === "code");
+    if (!secrets.length) return { fields: [], focused: null };
+    // Its form, or for one outside any form the fields right around it.
+    const all = inputs.map((f) => f.el);
+    const areas = secrets.map((f) => f.el.form || OE.signInAreaOf(f.el, all, document.body)).filter(Boolean);
+    const inArea = (el) => (el.form ? areas.includes(el.form) : areas.some((a) => a.tagName !== "FORM" && a.contains(el)));
+    const picked = OE.pickSignInFields(inputs.filter((f) => inArea(f.el)), MAX_FIELDS);
+    const typingIn = document.hasFocus() ? document.activeElement : null;
+    const here = picked.find((f) => f.el === typingIn);
+    return {
+      fields: picked.map((f) => ({
+        ref: refOf(f.el),
+        label: OE.squeeze(labelOf(f.el), 60).replace(/\n/g, " "),
+        kind: f.kind,
+      })),
+      focused: here ? refOf(here.el) : null,
+    };
+  }
+
   // What a step acts on: the focused element for a key, the element at a
   // point of the screenshot for click_at, else the one with that number.
   function targetOf(action, args) {
@@ -244,7 +387,16 @@
     const shown = bar && bar.isConnected;
     if (shown) bar.remove();
     try {
-      return document.elementFromPoint(x, y);
+      // A page built of components keeps its controls inside their shadow
+      // roots: the document only names the component, and a click on it
+      // never reaches the button inside. Go down to the element itself.
+      let el = document.elementFromPoint(x, y);
+      while (el && el.shadowRoot) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+      }
+      return el;
     } finally {
       if (shown) document.documentElement.appendChild(bar);
     }
@@ -278,7 +430,7 @@
   function click(el) {
     el.scrollIntoView({ block: "center", inline: "center" });
     const r = el.getBoundingClientRect();
-    const at = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, view: window };
+    const at = { bubbles: true, cancelable: true, composed: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, view: window };
     el.dispatchEvent(new PointerEvent("pointerdown", at));
     el.dispatchEvent(new MouseEvent("mousedown", at));
     if (typeof el.focus === "function") el.focus({ preventScroll: true });
@@ -289,7 +441,8 @@
 
   // A click at a point of the page, on the element there.
   function clickAt(el, x, y) {
-    const at = { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window };
+    // composed: the click is heard outside the component it lands in, as a person's is.
+    const at = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, view: window };
     el.dispatchEvent(new PointerEvent("pointerdown", at));
     el.dispatchEvent(new MouseEvent("mousedown", at));
     if (typeof el.focus === "function") el.focus({ preventScroll: true });
@@ -303,6 +456,7 @@
   function act(msg) {
     const { action, args = {} } = msg;
     if (action === "look") return { now: look() };
+    if (action === "fields") return { now: { ok: true, url: location.href, ...signInFields() } };
     if (action === "scroll") {
       if (args.ref != null) {
         const el = element(args.ref);
@@ -606,6 +760,11 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg && msg.type === "texts_post") {
+      if (_sender.id !== chrome.runtime.id || _sender.tab) return false;
+      postTexts(msg.body || {}).then(reply, () => reply({ ok: false }));
+      return true;
+    }
     if (!msg || typeof msg !== "object") return false;
     if (msg.type === "hello") {
       void hello().then(reply);
@@ -692,7 +851,7 @@
     void (async () => {
       // Checked again here: the tab may have moved on since the background looked.
       const here = location.href;
-      const shows = msg.action === "look" || msg.action === "scroll" || msg.action === "point";
+      const shows = msg.action === "look" || msg.action === "scroll" || msg.action === "point" || msg.action === "fields";
       if (!shows && OE.onConnected(here, await connectedOrigins())) {
         return { now: { ok: false, error: "That's Open Executive itself: point to what to press, and they press it." } };
       }

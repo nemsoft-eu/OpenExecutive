@@ -9,6 +9,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -257,6 +258,172 @@ def test_chat_endpoint_persists_messages_on_success(
     assert msgs[0]["message_count"] == 2  # user + assistant
 
 
+def test_a_turn_is_noted_while_it_runs_and_cleared_once_saved(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the reply runs, the person's message is on record
+    (``turns_in_flight``), so a restart mid-answer can still save it; once
+    the turn is saved the record is gone."""
+    from openexecutive.memory import turns_in_flight
+    from openexecutive.orchestrator import executive as exec_mod
+
+    seen: list[tuple[str, ...]] = []
+
+    def _noted() -> list[tuple[str, ...]]:
+        with sqlite3.connect(temp_db) as conn:
+            return conn.execute("SELECT session_id, message FROM turns_in_flight").fetchall()
+
+    class _Executive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            seen.extend(_noted())
+            assert turns_in_flight.running() >= 1
+            yield "Done"
+
+    monkeypatch.setattr(exec_mod, "Executive", _Executive)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    resp = TestClient(app).post("/chat", json={"message": "send the merge"})
+    assert '"type": "done"' in resp.text
+
+    assert [row[1] for row in seen] == ["send the merge"]
+    assert _noted() == []
+    assert turns_in_flight.recover() == 0
+
+
+def test_a_turn_cancelled_while_the_app_runs_leaves_no_record(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page closes mid-answer and the server cancels the stream, while
+    this process keeps running: not a turn a restart cut off, so no
+    "restarted" reply turns up in its chat at the next start."""
+    import json as _json
+
+    from openexecutive.memory import turns_in_flight
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _SlowExecutive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            yield "Working"
+            await asyncio.sleep(30)
+            yield "never"
+
+    monkeypatch.setattr(exec_mod, "Executive", _SlowExecutive)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+
+    async def _drive() -> None:
+        body = _json.dumps({"message": "send the merge"}).encode()
+        got_chunk = asyncio.Event()
+        sent_body = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await got_chunk.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.body" and b"Working" in message.get("body", b""):
+                got_chunk.set()
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "scheme": "http", "path": "/chat", "raw_path": b"/chat", "query_string": b"",
+            "root_path": "", "headers": [(b"content-type", b"application/json")],
+            "client": ("testclient", 1), "server": ("testserver", 80),
+        }
+        await asyncio.wait_for(app(scope, receive, send), timeout=20)
+
+    asyncio.run(_drive())
+
+    with sqlite3.connect(temp_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM turns_in_flight").fetchone() == (0,)
+    assert turns_in_flight.recover() == 0
+
+
+def test_a_turn_saved_while_the_app_stops_leaves_no_record(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server lets a reply finish after it was told to stop: the turn is
+    saved, so the next start adds no "restarted" reply after the answer."""
+    from openexecutive.memory import turns_in_flight
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _Executive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            turns_in_flight.stopping()  # the stop signal arrives mid-answer
+            yield "Done"
+
+    monkeypatch.setattr(exec_mod, "Executive", _Executive)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    try:
+        resp = TestClient(app).post("/chat", json={"message": "send the merge"})
+        assert '"type": "done"' in resp.text
+        with sqlite3.connect(temp_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM turns_in_flight").fetchone() == (0,)
+    finally:
+        turns_in_flight._stopping.clear()
+
+
+def test_a_stop_while_the_new_chat_is_being_named_leaves_no_record(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The question and answer are saved, then the stop cancels the turn while
+    the first turn names the chat: nothing was cut off, so the next start
+    must not repeat the question."""
+    from openexecutive.memory import turns_in_flight
+    from openexecutive.orchestrator import executive as exec_mod
+    from openexecutive.utils import chat_topics
+
+    class _Executive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            yield "Done"
+
+    async def _named_as_the_stop_lands(*_a: Any, **_k: Any) -> None:
+        turns_in_flight.stopping()
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(exec_mod, "Executive", _Executive)
+    monkeypatch.setattr(chat_topics, "name_chat", _named_as_the_stop_lands)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    try:
+        with contextlib.suppress(BaseException):
+            TestClient(app).post("/chat", json={"message": "send the merge"})
+        with sqlite3.connect(temp_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone() == (2,)
+            assert conn.execute("SELECT COUNT(*) FROM turns_in_flight").fetchone() == (0,)
+    finally:
+        turns_in_flight._stopping.clear()
+
+
 def test_chat_endpoint_persists_partial_turn_on_disconnect(
     temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -446,3 +613,181 @@ def test_chat_endpoint_survives_title_gen_exception(
     assert len(rows) == 1
     assert rows[0]["title"] == "what is the meaning of life?"  # fallback held
     assert rows[0]["message_count"] == 2  # user + assistant both persisted
+
+
+def test_a_reply_the_asker_watched_is_not_new_to_them(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Chats badge counts what landed while the person wasn't looking,
+    not the answer they just read as it streamed."""
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _RealExecutive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            yield "Calling him now."
+
+    monkeypatch.setattr(exec_mod, "Executive", _RealExecutive)
+    monkeypatch.setattr(chat_route, "_resolve_caller_person_id", lambda _req: 7)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    client = TestClient(app)
+
+    resp = client.post("/chat", json={"message": "Call Quentin"})
+    assert '"type": "done"' in resp.text
+    (row,) = _all_sessions(temp_db)
+    assert row["caller_person_id"] == 7
+    assert session_store.unread_chat_count(7) == 0
+
+    # The report back that lands later is new until they open the chat.
+    session_store.save_message(row["session_id"], "assistant", "Quentin answered.")
+    assert session_store.unread_chat_count(7) == 1
+
+
+def test_something_saved_while_the_turn_ran_stays_new(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text's outcome saved into the chat while a later turn streams is
+    not marked read with that turn's reply: the person never saw it."""
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _RealExecutive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            (row,) = _all_sessions(temp_db)
+            session_store.save_message(row["session_id"], "assistant", "I couldn't text Quentin.")
+            yield "Here is the follow-up."
+
+    monkeypatch.setattr(exec_mod, "Executive", _RealExecutive)
+    monkeypatch.setattr(chat_route, "_resolve_caller_person_id", lambda _req: 7)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    client = TestClient(app)
+
+    resp = client.post("/chat", json={"message": "And the follow-up?"})
+    assert '"type": "done"' in resp.text
+    assert session_store.unread_chat_count(7) == 1
+
+
+def test_a_report_the_page_never_showed_stays_new_after_a_turn(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report saved after the person last read the chat, and before they
+    asked again, is not marked read with the new reply."""
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _RealExecutive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            yield "An answer."
+
+    monkeypatch.setattr(exec_mod, "Executive", _RealExecutive)
+    monkeypatch.setattr(chat_route, "_resolve_caller_person_id", lambda _req: 7)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    client = TestClient(app)
+
+    first = client.post("/chat", json={"message": "Text Quentin"})
+    assert '"type": "done"' in first.text
+    (row,) = _all_sessions(temp_db)
+    sid = row["session_id"]
+    assert session_store.unread_chat_count(7) == 0
+    session_store.save_message(sid, "assistant", "I couldn't text Quentin.")
+
+    chat_route._sessions.clear()
+    second = client.post("/chat", json={"message": "And the board deck?", "session_id": sid})
+    assert '"type": "done"' in second.text
+    (row,) = _all_sessions(temp_db)
+    assert row["message_count"] == 5  # the same chat
+    assert session_store.unread_chat_count(7) == 1
+
+
+def test_a_background_turns_reply_is_new_to_its_asker(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn that runs on the server (an approved card's go) answers while
+    the person isn't watching: its reply lights the Chats badge."""
+    import time
+
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _RealExecutive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            yield "Called Quentin: he'll send the forms."
+
+    monkeypatch.setattr(exec_mod, "Executive", _RealExecutive)
+    monkeypatch.setattr(chat_route, "_resolve_caller_person_id", lambda _req: 7)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    with TestClient(app) as client:
+        resp = client.post("/chat/background", json={"message": "Call Quentin"})
+        assert resp.status_code == 202, resp.text
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            rows = _all_sessions(temp_db)
+            if rows and rows[0]["message_count"] == 2:
+                break
+            time.sleep(0.02)
+    (row,) = _all_sessions(temp_db)
+    assert row["message_count"] == 2
+    assert session_store.unread_chat_count(7) == 1
+
+
+def test_a_reply_its_asker_left_mid_answer_is_new_to_them(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import starlette.requests
+
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _SlowExecutive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            yield "partial answer"
+            while True:
+                await asyncio.sleep(0)
+                yield "..."
+
+    monkeypatch.setattr(exec_mod, "Executive", _SlowExecutive)
+    monkeypatch.setattr(chat_route, "_resolve_caller_person_id", lambda _req: 7)
+    poll_count = {"n": 0}
+
+    async def _fake_is_disconnected(self: Any) -> bool:
+        poll_count["n"] += 1
+        return poll_count["n"] > 1
+
+    monkeypatch.setattr(starlette.requests.Request, "is_disconnected", _fake_is_disconnected)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    client = TestClient(app)
+    _ = client.post("/chat", json={"message": "explain our burn rate"}).text
+
+    (row,) = _all_sessions(temp_db)
+    assert row["message_count"] == 2
+    assert session_store.unread_chat_count(7) == 1

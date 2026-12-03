@@ -70,7 +70,8 @@ def _sent_unchanged(owner: Any, to: str = KENJI, times: int = ttl.SUGGEST_AFTER)
 
 
 def test_three_unchanged_sends_in_training_offer_that_person(owner: Any) -> None:
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     _sent_unchanged(owner, times=ttl.SUGGEST_AFTER - 1)
     assert training.offers(owner.id) == []
     _reply(owner.id, KENJI, status=ledger.STATUS_APPROVED_WITH_EDIT)  # an edit doesn't count
@@ -88,7 +89,8 @@ def test_no_offer_outside_training(owner: Any) -> None:
 
 
 def test_let_it_go_allows_the_person(owner: Any) -> None:
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     _sent_unchanged(owner)
     [offer] = training.offers(owner.id)
     assert training.let_go(owner.id, "act_as_me|person:1|person|nobody@x.example") is None
@@ -98,7 +100,8 @@ def test_let_it_go_allows_the_person(owner: Any) -> None:
 
 
 def test_keep_asking_waits_for_three_more(owner: Any) -> None:
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     _sent_unchanged(owner)
     [offer] = training.offers(owner.id)
     assert training.keep_asking(owner.id, offer.key) is True
@@ -113,7 +116,8 @@ def test_someone_elses_cards_never_count(owner: Any) -> None:
     from openexecutive.people import store as people_store
 
     sam = people_store.upsert_person(full_name="Sam Teammate", email="sam@co.example")
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     for _ in range(ttl.SUGGEST_AFTER):
         _reply(sam, KENJI)
     assert training.offers(owner.id) == []
@@ -164,6 +168,61 @@ def test_the_week_counts_what_went_and_what_waited(owner: Any) -> None:
     assert go_on_its_own.week(owner.id, as_you=True, as_me_done=False).went == 2
 
 
+def test_the_week_splits_by_side_for_each_job(owner: Any) -> None:
+    _reply(owner.id, KENJI, status=ledger.STATUS_EXECUTED, gate="auto_execute")
+    _reply(owner.id, DANA, reason="stranger")
+    ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="reflection", tool="message_person", summary="Messaged Sam",
+               status="done")
+    ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="reflection", tool="message_person", summary="Messaged Lee",
+               status="done")
+    week = go_on_its_own.week(owner.id, as_you=True, as_me_done=True)
+    assert (week.went_as_you, week.waited_as_you) == (1, 1)
+    assert (week.went_as_me, week.waited_as_me) == (2, 0)
+    assert week.went == week.went_as_you + week.went_as_me
+
+
+def test_what_was_asked_for_in_chat_did_not_go_on_its_own(owner: Any) -> None:
+    ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="chat", tool="call_for_me", summary="Called Sam", status="done")
+    ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="chat", tool="send_text", summary="Texted Lee", status="done")
+    ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="scheduled", tool="message_person", summary="Messaged Sam",
+               status="done")
+    week = go_on_its_own.week(owner.id, as_you=False, as_me_done=True)
+    assert (week.went, week.went_as_me) == (1, 1)
+
+
+def _held(decision_class: str, person_id: int, payload: dict[str, Any], status: str) -> int:
+    card = ledger.create_decision_instance(
+        decision_class=decision_class, department="", originating_session_id=None, proposed_payload=payload,
+        idempotency_key=None, gate_mode="propose", approver_person_id=person_id, confidence=None,
+    )
+    if status != ledger.STATUS_PROPOSED:
+        ledger.mark_resolved(card, status, resolver_person_id=person_id)
+    return card
+
+
+def test_every_card_held_for_the_reader_counts_as_waited(owner: Any) -> None:
+    from openexecutive.orchestrator import app_control, department_gate
+
+    _held(department_gate.DECISION_CLASS, owner.id, {"summary": "Text Dana"}, ledger.STATUS_APPROVED_UNCHANGED)
+    _held(department_gate.DECISION_CLASS, owner.id, {"summary": "Call Dana"}, ledger.STATUS_REJECTED)
+    # The shape app_control._leave_card writes: the item's name, and the card's words.
+    _held(app_control.DECISION_CLASS, owner.id, {"action": "delete", "id": "s1", "value": "", "title": "Q3 plan",
+          "card": "Delete the chat \u201cQ3 plan\u201d\nIt can't be undone."}, ledger.STATUS_PROPOSED)
+    _held(ttl.DECISION_CLASS, owner.id, {"headline": "Chase the invoice"}, ledger.STATUS_PROPOSED)
+    week = go_on_its_own.week(owner.id, as_you=False, as_me_done=True)
+    assert (week.waited, week.waited_as_me, week.approved, week.declined) == (4, 4, 1, 1)
+    assert {i.label for i in week.items} == {"Text Dana", "Call Dana", "Delete the chat \u201cQ3 plan\u201d", "Chase the invoice"}
+    # A card closed because it couldn't be kept with its person never reached anyone.
+    lost = _held(app_control.DECISION_CLASS, owner.id, {"title": "x", "card": "Rename x"}, ledger.STATUS_PROPOSED)
+    ledger.close_externally(lost, reason=app_control.NOT_KEPT)
+    unseen = _held(app_control.DECISION_CLASS, owner.id, {"title": "y", "card": "Rename y"}, ledger.STATUS_PROPOSED)
+    ledger.close_externally(unseen, reason=app_control.NOT_ON_NEEDS_YOU)
+    assert go_on_its_own.week(owner.id, as_you=False, as_me_done=True).waited == 4
+    # Someone else's held step is theirs to count, not the reader's.
+    _held(department_gate.DECISION_CLASS, owner.id + 1, {"summary": "Text Kai"}, ledger.STATUS_PROPOSED)
+    assert go_on_its_own.week(owner.id, as_you=False, as_me_done=True).waited == 4
+
+
 def test_a_card_that_lapsed_is_not_declined(owner: Any) -> None:
     _reply(owner.id, KENJI, reason="stranger", status=ledger.STATUS_AUTO_NO_RESPONSE)
     week = go_on_its_own.week(owner.id, as_you=True, as_me_done=False)
@@ -175,11 +234,16 @@ def test_a_card_that_lapsed_is_not_declined(owner: Any) -> None:
 
 
 def test_the_route_lists_and_answers_offers(client: TestClient, owner: Any) -> None:
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     _sent_unchanged(owner)
     body = client.get("/approvals/summary").json()
     [offer] = body["offers"]
     assert offer["side"] == "as_you" and offer["address"] == KENJI and body["week"]["waited"] == 3
+    week = body["week"]
+    # The job cards read the week split by side, and the split adds up.
+    assert (week["waited_as_you"], week["waited_as_me"]) == (3, 0)
+    assert week["went"] == week["went_as_you"] + week["went_as_me"]
     assert client.post("/approvals/offers/let-go", json={"key": "act_as_me|person:999|person|x@y.example"}).status_code == 404
     assert client.post("/approvals/offers/let-go", json={"key": "nonsense"}).status_code == 404
     after = client.post("/approvals/offers/let-go", json={"key": offer["key"]}).json()
@@ -195,7 +259,8 @@ def test_a_teammate_cant_answer_someone_elses_offers(client: TestClient, owner: 
     people_registry.invalidate()
     ttl.set_(ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     as_me_key = _as_me_unchanged(ttl.SUGGEST_AFTER)
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     _sent_unchanged(owner)
     [as_you_key] = [o.key for o in training.offers(owner.id)]
     headers = {"x-caller-email": sam}
@@ -210,7 +275,8 @@ def test_a_teammate_cant_answer_someone_elses_offers(client: TestClient, owner: 
 
 
 def test_letting_go_needs_a_provable_person(client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     _sent_unchanged(owner)
     [offer] = client.get("/approvals/summary").json()["offers"]
     monkeypatch.delenv("OE_LOCAL_LOGIN", raising=False)
@@ -219,7 +285,8 @@ def test_letting_go_needs_a_provable_person(client: TestClient, owner: Any, monk
 
 
 def test_an_address_with_a_bar_is_offered_whole(owner: Any) -> None:
-    training.set_(owner.id, {training.TRAINING: True}, updated_by="t")
+    from openexecutive.orchestrator import take_the_lead as _ttl
+    _ttl.set_(_ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
     _sent_unchanged(owner, to="x|ceo@partner.example")
     [offer] = training.offers(owner.id)
     assert offer.address == "x|ceo@partner.example"

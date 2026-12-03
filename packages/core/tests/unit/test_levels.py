@@ -38,10 +38,24 @@ def test_hands_off_runs_every_noticed_step(reason: str) -> None:
     assert levels.decide(reason, mode=outside_mode.TRUST) == levels.RUN
 
 
-@pytest.mark.parametrize("mode", [outside_mode.ASK, outside_mode.OUTSIDERS])
 @pytest.mark.parametrize("reason", sorted(levels.REASONS))
-def test_below_hands_off_every_noticed_step_is_a_card(mode: str, reason: str) -> None:
-    assert levels.decide(reason, mode=mode) == levels.CARD
+def test_careful_makes_every_noticed_step_a_card(reason: str) -> None:
+    assert levels.decide(reason, mode=outside_mode.ASK) == levels.CARD
+
+
+@pytest.mark.parametrize("reason", sorted(levels.BALANCED_WAITS | {levels.STRANGER, levels.NOT_OWNER, levels.READ_ONLY}))
+def test_balanced_waits_for_planted_words_someone_new_a_share_and_unwatched_work(reason: str) -> None:
+    assert levels.decide(reason, mode=outside_mode.OUTSIDERS) == levels.CARD
+
+
+@pytest.mark.parametrize(
+    "reason", sorted(levels.REASONS - levels.BALANCED_WAITS - {levels.STRANGER, levels.NOT_OWNER, levels.READ_ONLY}),
+)
+def test_balanced_runs_every_other_noticed_step(reason: str) -> None:
+    """Reading someone's own mail, a script, a
+    click on a site: none of them is one of the seven topics, so Balanced
+    runs it."""
+    assert levels.decide(reason, mode=outside_mode.OUTSIDERS) == levels.RUN
 
 
 @pytest.mark.parametrize("mode", sorted(outside_mode.MODES))
@@ -65,14 +79,16 @@ def test_hands_off_is_not_for_anyone_outside_people(monkeypatch: pytest.MonkeyPa
 
 def test_the_level_belongs_to_whoever_asks(monkeypatch: pytest.MonkeyPatch) -> None:
     """A teammate's turn runs at their level like the owner's, and a shared
-    chat someone else wrote in follows that person's level too."""
+    chat a teammate wrote in follows that person's level too."""
     owner = people_store.upsert_person(full_name="Olivia Owner", is_principal=True, email=OWNER)
     mate = people_store.upsert_person(full_name="Ben Teammate", email="ben@co.example")
     people_registry.invalidate()
     monkeypatch.setattr(outside_mode, "get_mode", lambda **_: outside_mode.TRUST)
     assert outside_mode.for_turn(Session(from_web_chat=True, caller_person_id=mate)) == outside_mode.TRUST
     assert outside_mode.for_turn(Session(session_id="email:t", caller_person_id=owner)) == outside_mode.TRUST
-    assert outside_mode.for_turn(Session(shared_chat=True, others_spoke_last=True)) == outside_mode.TRUST
+    assert outside_mode.for_turn(Session(shared_chat=True)) == outside_mode.TRUST
+    # Someone not in People may have written last: never Hands-off.
+    assert outside_mode.for_turn(Session(shared_chat=True, others_spoke_last=True)) == outside_mode.OUTSIDERS
 
 
 def test_a_shared_chat_follows_the_level(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -141,6 +157,33 @@ def test_a_step_that_cant_be_carried_out_is_told_not_dropped() -> None:
         assert tool in levels.TURN_OWN and not levels.carriable(tool, mcp=False)
 
 
+def test_a_job_that_reaches_sites_can_wait_on_a_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its result is posted in its chat once tapped, so the tap has a turn
+    to answer: Careful waits on it, Balanced and Hands-off run it."""
+    monkeypatch.setenv("PYTHON_JOB_RUNNER_URL", "https://runner.example.com/run")
+    monkeypatch.setenv("PYTHON_JOB_RUNNER_KEY", "k-123")
+    monkeypatch.setenv("PYTHON_JOB_RUNNER_SITES", "true")
+    job = {"code": "1", "sites": ["api.example.com"]}
+    assert levels.carriable("run_python_job", mcp=False, tool_input=job, reason=levels.JOB_SITES)
+    assert not levels.carriable(
+        "run_python_job", mcp=False, tool_input={"code": "1", "sites": []}, reason=levels.JOB_SITES,
+    )
+    assert not levels.carriable("read_document", mcp=False, tool_input=job, reason=levels.JOB_SITES)
+    # What the turn read outranks the sites on a tie, so a job after a mail
+    # or web read waits for that, and its card names it.
+    assert levels.stronger(levels.JOB_SITES, levels.OWN_MAIL) == levels.OWN_MAIL
+    assert levels.stronger(levels.OWN_MAIL, levels.JOB_SITES) == levels.OWN_MAIL
+    for read in (levels.OWN_MAIL, levels.OUTSIDE_READ, levels.MAIL_FLAGGED, levels.OUTSIDE):
+        assert levels.carriable("run_python_job", mcp=False, tool_input=job, reason=read)
+    assert not levels.carriable("run_python_job", mcp=False, tool_input={"code": "1"}, reason=levels.OWN_MAIL)
+    # Held for another reason (an unattended run, a stranger): still the turn's own.
+    assert not levels.carriable("run_python_job", mcp=False, tool_input=job, reason=levels.UNATTENDED)
+    assert not levels.carriable("run_python_job", mcp=False, tool_input=job)
+    assert levels.decide(levels.JOB_SITES, mode=outside_mode.ASK) == levels.CARD
+    assert levels.decide(levels.JOB_SITES, mode=outside_mode.OUTSIDERS) == levels.RUN
+    assert levels.decide(levels.JOB_SITES, mode=outside_mode.TRUST) == levels.RUN
+
+
 _SPEAKERS_OWN: dict[str, dict[str, Any]] = {
     "keep_figure": {"subject": "Pine View net to owner", "figure": "$330,241", "source": "DCA statement"},
     "remember_fact": {"fact": "We close the books on Fridays"},
@@ -174,13 +217,17 @@ def test_an_app_link_is_for_the_turn_that_asked() -> None:
     assert "open_in_app" in levels.TURN_OWN and not levels.carriable("open_in_app", mcp=False)
 
 
-def test_a_look_up_or_a_card_is_never_put_on_a_card() -> None:
+def test_a_look_up_is_never_put_on_a_card() -> None:
     # Its answer is for the turn that asked, gone by the time anyone taps.
     assert not levels.carriable("google_workspace__search_gmail_messages", mcp=True)
     assert not levels.carriable("google_workspace__get_drive_file_content", mcp=True)
     assert levels.carriable("google_workspace__update_drive_file", mcp=True)
-    # Approving a card that makes a card would only make a note to oneself.
-    assert not levels.carriable("create_alert", mcp=False)
+
+
+def test_a_held_note_waits_on_a_card() -> None:
+    # The person reads what it says before it reaches anyone: a stop with
+    # nothing to tap helped no one.
+    assert "create_alert" not in levels.TURN_OWN and levels.carriable("create_alert", mcp=False)
 
 
 def test_hold_returns_the_card_and_the_chip_carries_it(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,7 +260,7 @@ def test_hold_that_fails_tells_the_model(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(department_gate, "hold", boom)
     out = json.loads(levels.hold("message_person", {}, mcp=False, reason=levels.OUTSIDE,
                                  session=SimpleNamespace(session_id="s")))
-    assert "Approve card" in out["error"]
+    assert "card for their OK" in out["error"]
 
 
 def test_card_or_with_no_turn_keeps_the_checks_own_error() -> None:
@@ -331,8 +378,83 @@ def test_a_card_someone_else_approves_says_whose(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(speaker_mod, "speaker", lambda session=None: None)
     message = json.loads(levels.waiting_result(card, "it's new"))["message"]
-    assert "for Olivia Owner" in message and "waiting on Olivia Owner's OK" in message
+    assert "for Olivia Owner's OK" in message and "waiting on Olivia Owner's OK" in message
 
     monkeypatch.setattr(speaker_mod, "speaker", lambda session=None: SimpleNamespace(id=owner))
     message = json.loads(levels.waiting_result(card, "it's new"))["message"]
-    assert "for them (in this chat" in message and "waiting for their tap" in message
+    assert "for their OK (in this chat" in message and "waiting for their tap" in message
+
+
+def test_balanced_waits_after_outside_text_too_big_to_check() -> None:
+    """On Balanced a clean outside read never marks the turn, so a marked
+    turn with no flag read something too big to check: it waits."""
+    assert levels.decide(levels.OUTSIDE_READ, mode=outside_mode.OUTSIDERS) == levels.CARD
+
+
+def test_mail_an_earlier_round_left_unchecked_waits_on_balanced_even_beside_a_new_read() -> None:
+    """A script ran beside a mail read, so that round's mail was never
+    checked: every later step waits on Balanced, whatever the next round
+    reads. Mail the check cleared doesn't."""
+    from openexecutive.delegation.settings import TurnDelegation
+
+    unvetted = TurnDelegation(read_mail=True, mail_vetted=False)
+    assert levels.mail_reason(unvetted) == levels.MAIL_UNCHECKED
+    assert levels.decide(levels.mail_reason(unvetted), mode=outside_mode.OUTSIDERS) == levels.CARD
+    cleared = TurnDelegation(read_mail=True, mail_vetted=True)
+    assert levels.mail_reason(cleared) == levels.OWN_MAIL
+    assert levels.decide(levels.mail_reason(cleared), mode=outside_mode.OUTSIDERS) == levels.RUN
+    # Posting to everyone or changing People after it is sharing or people.
+    shared = levels.mail_reason(cleared, tool="send_company_broadcast", tool_input={"message": "hi"})
+    assert shared == levels.MAIL_SHARED
+    assert levels.decide(shared, mode=outside_mode.OUTSIDERS) == levels.CARD
+    assert levels.decide(shared, mode=outside_mode.TRUST) == levels.RUN
+
+
+async def test_a_scripts_own_calls_are_not_asked_before_its_mail_was_seen() -> None:
+    """A step asked with this round's mail read runs on Balanced, a script's
+    sibling steps included. The script's own calls come after what it read:
+    inside them that round's mail counts as unchecked."""
+    from openexecutive.delegation.settings import TurnDelegation
+
+    pin = TurnDelegation()
+    levels.mark_round(pin, reads_mail=True)
+    pin.read_mail, pin.mail_vetted = True, False
+    assert levels.mail_reason(pin) == levels.OWN_MAIL
+
+    async def _call(tool: str) -> str:
+        return levels.mail_reason(pin, tool=tool)
+
+    inside = await levels.in_script_call(_call)("message_person")
+    assert inside == levels.MAIL_UNCHECKED
+    assert levels.decide(inside, mode=outside_mode.OUTSIDERS) == levels.CARD
+    # Back outside the script, the sibling steps still run.
+    assert levels.mail_reason(pin) == levels.OWN_MAIL
+    levels.mark_round(None, reads_mail=True)
+
+
+def test_a_clean_read_held_on_careful_is_not_called_unchecked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Careful holds every read, checked or not: its card says the mail was
+    read, not that it couldn't be checked. Below Careful a held read is one
+    the check couldn't clear."""
+    from openexecutive.delegation.settings import TurnDelegation
+
+    pin = TurnDelegation(read_mail=True, mail_vetted=True, mail_held=True)
+    monkeypatch.setattr(levels, "turn_level", lambda: outside_mode.ASK)
+    assert levels.mail_reason(pin) == levels.OWN_MAIL
+    assert levels.decide(levels.mail_reason(pin), mode=outside_mode.ASK) == levels.CARD
+    monkeypatch.setattr(levels, "turn_level", lambda: outside_mode.OUTSIDERS)
+    assert levels.mail_reason(pin) == levels.MAIL_UNCHECKED
+
+
+def test_a_round_that_never_finished_leaves_its_mail_unchecked() -> None:
+    """A turn stopped mid-round: once the round ends, its mail read counts
+    as unchecked, never as read after the steps were asked."""
+    from openexecutive.delegation.settings import TurnDelegation
+
+    pin = TurnDelegation()
+    levels.mark_round(pin, reads_mail=True)
+    pin.read_mail, pin.mail_vetted = True, False
+    assert levels.mail_reason(pin) == levels.OWN_MAIL
+    levels.end_round(pin)
+    assert levels.mail_reason(pin) == levels.MAIL_UNCHECKED
+    levels.end_round(None)

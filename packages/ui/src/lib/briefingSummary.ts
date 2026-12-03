@@ -122,7 +122,7 @@ export function homeHeadline(
   const lead = clear
     ? "All clear."
     : none
-      ? "Nothing needs you."
+      ? "Nothing waiting on your OK."
       : needsYou === 1
         ? "One thing needs you."
         : `${needsYou} things need you.`;
@@ -134,7 +134,7 @@ export function homeHeadline(
         : watching > 0
           ? `I'm watching ${watching} ${plural(watching, "thing", "things")} for you.`
           : "";
-  return { lead, rest: [clear ? "Nothing needs you." : "", did].filter(Boolean).join(" "), clear };
+  return { lead, rest: [clear ? "You're all caught up." : "", did].filter(Boolean).join(" "), clear };
 }
 
 /** Whether something is off track that isn't an item in Needs you: a
@@ -247,22 +247,6 @@ export function waitedFor(iso: string | null | undefined, now: Date = new Date()
   return days === 0 ? "today" : `${days} ${days === 1 ? "day" : "days"}`;
 }
 
-/** One row of Home's Waiting on list: the job in words, who started it,
- *  why it waits ("Waits: it's about money") and how long. */
-export function waitingRow(
-  item: WaitingItem,
-  now: Date = new Date(),
-): { title: string; started: string; because: string; age: string } {
-  const top = item.view?.top ?? {};
-  const because = (top.because ?? "").trim();
-  return {
-    title: (top.title ?? "").trim() || item.headline.trim(),
-    started: (top.started ?? "").trim(),
-    because: because ? `Waits: ${because}` : "",
-    age: waitedFor(item.created_at, now),
-  };
-}
-
 /** The line under Home's "Waiting on …" heading: that it needs nothing from
  *  the reader, whose OK it waits for, and how old the oldest is. */
 export function waitingNote(
@@ -287,4 +271,28 @@ export function waitingNote(
   const since =
     age === "" ? "" : age === "today" ? " Since today." : team.length === 1 ? ` Waiting ${age}.` : ` Oldest ${age}.`;
   return `Nothing for you to do. ${whose}${since}`;
+}
+
+// The quiet rows under the cards in Home's For you: whose OK the team's
+// cards wait on (opens them), each count to act on (overdue tasks, goals at
+// risk, people to follow up; each opens its page), then what changed on the
+// watches (opens them). Each is said here and nowhere else on Home.
+export type ForYouRow = {
+  key: string;
+  title: string;
+  detail: string;
+  open: "team" | "monitoring" | "link";
+  href?: string;
+};
+export function forYouRows(input: {
+  waiting: { title: string; detail: string } | null;
+  actOn: { key: string; text: string; href: string }[];
+  watched: { title: string; detail: string } | null;
+}): ForYouRow[] {
+  const rows: ForYouRow[] = [];
+  if (input.waiting) rows.push({ key: "waiting", title: input.waiting.title, detail: input.waiting.detail, open: "team" });
+  for (const c of input.actOn) rows.push({ key: c.key, title: c.text, detail: "", open: "link", href: c.href });
+  if (input.watched)
+    rows.push({ key: "monitoring", title: input.watched.title, detail: input.watched.detail, open: "monitoring" });
+  return rows;
 }

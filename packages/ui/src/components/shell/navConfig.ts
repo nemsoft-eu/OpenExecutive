@@ -23,6 +23,8 @@ export interface NavItem {
   badge?: number;
   /** A named feature: its tab shows the feature's brand label. */
   feature?: Feature;
+  /** Still new: the menu shows a small "Beta" tag beside it (BetaTag). */
+  beta?: boolean;
 }
 
 interface BuildOpts {
@@ -35,6 +37,8 @@ interface BuildOpts {
   isOnboarded?: boolean;
   /** Pending + needs-revision count shown on the Review entry. */
   reviewBadge?: number;
+  /** The caller's own chats with a reply they haven't opened yet. */
+  chatsBadge?: number;
   /**
    * "solo" (one person using Open Executive just for themselves) swaps the
    * Company group — Departments, People, Company profile — for "You":
@@ -55,6 +59,12 @@ interface BuildOpts {
    * that doesn't know keeps the tab.
    */
   hasDepartments?: boolean;
+  /**
+   * Show Texts (the texts the Executive read and sent for this person) under
+   * Chats. Only while texts are on for the install and the person turned
+   * theirs on (`useTextsNav`); nobody else sees it.
+   */
+  textsEnabled?: boolean;
 }
 
 // What the profile at /company-profile is called. A team's is its company.
@@ -194,7 +204,7 @@ const WORK_TABS: NavItem[] = [
 // The older tabs' addresses land on their block.
 export const DELEGATE_NAV_ITEM: NavItem = {
   href: "/delegate",
-  label: "Delegate",
+  label: "Handled",
   icon: "check-circle",
   description: "What your Executive does as you and in its own name, and what waits for your yes.",
 };
@@ -267,17 +277,71 @@ export interface Destination extends NavItem {
   key: string;
   /** Pages that light this entry up, besides `href` itself. */
   alsoActiveOn?: string[];
+  /** Which heading it sits under in the sidebar (`NAV_SECTIONS`). */
+  section?: NavSectionKey;
 }
 
-// The main menu, the same in the sidebar on every page: seven places, then
-// Settings at the bottom. Everything else is a tab inside one of them or a
-// tool under Settings.
+// The sidebar's headings, in order. Each folds its entries away; the one
+// holding the page you're on stays open (AppSidebar). "top" has no heading:
+// Home sits alone above the others and never folds.
+export type NavSectionKey = "top" | "talk" | "do" | "company";
+
+export const NAV_SECTIONS: { key: NavSectionKey; label: string }[] = [
+  { key: "top", label: "" },
+  { key: "talk", label: "Conversations" },
+  { key: "do", label: "Get things done" },
+  { key: "company", label: "Your company" },
+];
+
+// Where each main-menu entry sits. An entry with no `section` of its own and
+// none here goes under "Get things done".
+const SECTION_OF: Record<string, NavSectionKey> = {
+  chats: "talk",
+  texts: "talk",
+  home: "top",
+  work: "do",
+  delegate: "do",
+  company: "company",
+  you: "company",
+  knowledge: "company",
+  pulse: "company",
+};
+
+export function sectionOf(dest: Destination): NavSectionKey {
+  return dest.section ?? SECTION_OF[dest.key] ?? "do";
+}
+
+/** The main menu under its headings, each in menu order; empty ones left out. */
+export function groupBySection(
+  destinations: Destination[],
+): { key: NavSectionKey; label: string; items: Destination[] }[] {
+  return NAV_SECTIONS.map((s) => ({ ...s, items: destinations.filter((d) => sectionOf(d) === s.key) })).filter(
+    (s) => s.items.length > 0,
+  );
+}
+
+// The main menu, the same in the sidebar on every page: Home on top, then
+// six places (seven with Texts) under three headings, then Settings at the bottom. Everything
+// else is a tab inside one of them or a tool under Settings.
+// Texts' main-menu entry (see BuildOpts.textsEnabled).
+export const TEXTS_DESTINATION: Destination = {
+  key: "texts",
+  href: "/texts",
+  label: "Texts",
+  icon: "text",
+  section: "talk",
+  beta: true,
+  description: "Texts your Executive read and sent for you from your own number, and what it did about each.",
+};
+
 export function buildDestinations({
   isOnboarded = true,
   reviewBadge = 0,
+  chatsBadge = 0,
   mode = "team",
   roleKind = null,
   hasDepartments = true,
+  textsEnabled = false,
 }: BuildOpts = {}): Destination[] {
   const hubs = buildHubs({ isOnboarded, mode, roleKind, hasDepartments });
   const hubEntry = (hub: Hub): Destination => ({
@@ -295,8 +359,10 @@ export function buildDestinations({
       href: "/chats",
       label: "Chats",
       icon: "chat",
+      badge: chatsBadge,
       description: "Every conversation, searchable — including Slack, Telegram and Discord.",
     },
+    ...(textsEnabled ? [TEXTS_DESTINATION] : []),
     ...hubs.map(hubEntry),
     { key: "delegate", ...DELEGATE_NAV_ITEM },
     {

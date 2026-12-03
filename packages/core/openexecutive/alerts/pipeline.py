@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +18,7 @@ from openexecutive.alerts.models import (
     AlertEvent,
     AlertSeverity,
     TriageDecision,
+    is_one_persons,
 )
 
 if TYPE_CHECKING:
@@ -211,7 +213,7 @@ async def _triage(event: AlertEvent, path: Path) -> TriageDecision:
         # Never anyone's drafted documents or personal cards: they are their
         # owners' alone (``models.visible_alert``).
         for a in store.recent_alerts(limit=20, db_path=path, exclude_source="artifact")
-        if a.source not in PERSONAL_SOURCES
+        if not is_one_persons(a)
     ]
     try:
         initiatives = get_active_initiatives()
@@ -272,16 +274,36 @@ def _as_written_decision(event: AlertEvent) -> TriageDecision:
     )
 
 
+# Told which card an event ended up on: the new card, or the open one it
+# folded into. Not called when no card holds it.
+OnCard = Callable[[int], None]
+# Told how an evaluation ended: the decision, and the card the event is on
+# (None when no card holds it).
+AfterEvaluation = Callable[[TriageDecision, int | None], None]
+
+
 async def evaluate_and_dispatch(
     event: AlertEvent,
     db_path: Path | None = None,
+    *,
+    on_card: OnCard | None = None,
 ) -> tuple[TriageDecision, int | None]:
     """Run triage on a single event and dispatch the alert.
 
     Returns (decision, alert_id). alert_id is None when the alert is
-    suppressed or a duplicate.
+    suppressed or a duplicate. ``on_card`` hears the id of the card the
+    event is on, a new one or an open one it folded into, so its producer
+    can say where it went (a watch's find: ``monitoring.pipeline``).
     """
     path = db_path or store.DB_PATH
+
+    def _landed(card_id: int | None) -> None:
+        if on_card is None or card_id is None:
+            return
+        try:
+            on_card(card_id)
+        except Exception:
+            logger.exception("alerts.pipeline: on_card failed for alert=%s", card_id)
 
     if not await _wait_for_slot(bounded=event.source not in PERSONAL_SOURCES):
         logger.warning(
@@ -323,9 +345,10 @@ async def evaluate_and_dispatch(
         effective_channels = [
             c for c in effective_channels if c != AlertChannel.COMPANY_BROADCAST
         ]
-    if event.source in PERSONAL_SOURCES:
+    if event.source in PERSONAL_SOURCES or event.own_watch_of is not None:
         # A card that is one person's alone (an email watch's sender and
-        # subject, say) reaches only them: their page, their own DM. Never a
+        # subject, or a card from a watch they set up for themselves) reaches
+        # only them: their page, their own DM. Never a
         # room, and never the Executive's own mailbox, whatever triage made
         # of its words.
         effective_channels = [c for c in effective_channels if c in _PERSONAL_CHANNELS]
@@ -345,6 +368,11 @@ async def evaluate_and_dispatch(
             sorted(t for t in topic_tags if t.startswith("department:"))
         )
         dedup_key = f"raised_by:{(event.from_ or event.raised_by).lower()}:{for_whom}:{dedup_key}"
+    if event.own_watch_of is not None:
+        # Someone's own watch never folds into a card others can see (a
+        # company watch that once had the same slug), nor theirs into one of
+        # another person's: the owner is part of the key.
+        dedup_key = f"{dedup_key}#own:{event.own_watch_of}"
     if event.private:
         topic_tags, routed_to, dedup_key, effective_channels = _make_private(
             topic_tags, dedup_key
@@ -352,13 +380,15 @@ async def evaluate_and_dispatch(
 
     # A replay of the SAME upstream event (webhook retry, re-poll) is a
     # no-op, exactly as before: the (source, external_id) row already exists.
-    if event.external_id and store.get_alert_by_external(
-        event.source, event.external_id, db_path=path
-    ) is not None:
+    replayed = store.get_alert_by_external(event.source, event.external_id, db_path=path) if event.external_id else None
+    if replayed is not None:
         logger.info(
             "alerts.pipeline duplicate suppressed source=%s ext_id=%s",
             event.source, event.external_id,
         )
+        # Already on that card: say so to whoever sent it.
+        if replayed.id is not None:
+            _landed(replayed.id)
         return decision, None
 
     # Coalesce a repeat of an open alert into the existing row instead of
@@ -381,6 +411,7 @@ async def evaluate_and_dispatch(
             "alerts.pipeline coalesced source=%s ext_id=%s into alert=%d raised=%s",
             event.source, event.external_id, existing_id, raised,
         )
+        _landed(existing_id)
         if not (raised and decision.severity.value in _REDISPATCH_SEVERITIES):
             return decision, None
         alert = store.get_alert(existing_id, db_path=path)
@@ -418,23 +449,37 @@ async def evaluate_and_dispatch(
             event.source,
             event.external_id,
         )
+        raced = store.get_alert_by_external(event.source, event.external_id, db_path=path) if event.external_id else None
+        if raced is not None and raced.id is not None:
+            _landed(raced.id)
         return decision, None
 
     alert = store.get_alert(alert_id, db_path=path)
     if alert is None:
         logger.error("alerts.pipeline could not re-read alert id=%s", alert_id)
+        _landed(alert_id)
         return decision, alert_id
+    _landed(alert.superseded_by_alert_id or alert_id)
+    from openexecutive.alerts import card_talk
+
     if alert.superseded_by_alert_id is not None:
         # It joined an open card on its topic (alerts.one_card). A grave one
         # (a fraud warning), or a message passed on to its reader, still
         # reaches them, on the card it joined.
         logger.info("alerts.pipeline alert=%d joined alert=%d", alert_id, alert.superseded_by_alert_id)
         survivor = store.get_alert(alert.superseded_by_alert_id, db_path=path)
+        if survivor is not None and survivor.id is not None:
+            # The card it joined may now show the newer subject: its title
+            # line is written again, whether or not anyone is told.
+            card_talk.fill_new(survivor.id, db_path=path)
         notify = event.as_written or decision.severity.value in _REDISPATCH_SEVERITIES
         if not notify or survivor is None:
             return decision, alert_id
         alert = survivor
 
+    # A card about something that came in goes out under its title line
+    # (alerts.card_talk), not the subject it was made from.
+    alert = await card_talk.titled(alert, db_path=path)
     await dispatcher.dispatch_all(
         alert,
         effective_channels,
@@ -468,7 +513,8 @@ def _insert(
         routed_to_person_id=routed_to,
         # A card a team member raised is theirs and its reader's
         # (``models.visible_alert``): who raised it is kept beside whom it is for.
-        owner_person_id=event.raised_by_person_id if event.source == TEAM_RAISED_SOURCE else None,
+        # A card from someone's own watch is theirs alone (``models.own_watch_owner``).
+        owner_person_id=event.raised_by_person_id if event.source == TEAM_RAISED_SOURCE else event.own_watch_of,
         needs=event.needs,
         question=event.question,
         choices=event.choices,
@@ -510,8 +556,11 @@ def schedule_chat_message_evaluation(
     )
 
 
-def schedule_evaluation(event: AlertEvent) -> None:
+def schedule_evaluation(event: AlertEvent, *, then: AfterEvaluation | None = None) -> None:
     """Fire-and-forget evaluation. Safe to call from sync or async context.
+
+    ``then`` hears how it ended, once: the decision and the card the event
+    is on (None when none holds it, or when the evaluation itself failed).
 
     Mirrors memory.episodic.schedule_extraction's GC-safe pattern, including
     its audit-context snapshot: the triage model call happens in a task that
@@ -529,13 +578,13 @@ def schedule_evaluation(event: AlertEvent) -> None:
     audit_sid, audit_tid = get_active_ids()
     try:
         loop = asyncio.get_running_loop()
-        task = loop.create_task(_evaluate_in_turn(event, audit_sid, audit_tid))
+        task = loop.create_task(_evaluate_in_turn(event, audit_sid, audit_tid, then))
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
     except RuntimeError:
         threading.Thread(
             target=lambda: asyncio.run(
-                _evaluate_in_turn(event, audit_sid, audit_tid)
+                _evaluate_in_turn(event, audit_sid, audit_tid, then)
             ),
             daemon=True,
         ).start()
@@ -545,8 +594,11 @@ async def _evaluate_in_turn(
     event: AlertEvent,
     audit_session_id: str | None,
     audit_turn_id: str | None,
+    then: AfterEvaluation | None = None,
 ) -> None:
-    """Re-bind the scheduling caller's audit ids, then evaluate."""
+    """Re-bind the scheduling caller's audit ids, then evaluate. ``then``
+    hears how it ended, a failed evaluation too (no card), so its producer
+    never reads an event as on a card it never reached."""
     from openexecutive.audit.context import get_active_ids, set_turn
 
     # Per-field fallback — see memory.episodic.extract_and_store for why a
@@ -555,9 +607,27 @@ async def _evaluate_in_turn(
     effective_session = audit_session_id if audit_session_id is not None else ambient_session
     effective_turn = audit_turn_id if audit_turn_id is not None else ambient_turn
 
-    if (effective_session, effective_turn) == (ambient_session, ambient_turn):
-        await evaluate_and_dispatch(event)
+    landed: list[int] = []
+    on_card = landed.append if then is not None else None
+    decision: TriageDecision | None = None
+    try:
+        if (effective_session, effective_turn) == (ambient_session, ambient_turn):
+            decision, _ = await evaluate_and_dispatch(event, on_card=on_card)
+        else:
+            with set_turn(session_id=effective_session, turn_id=effective_turn):
+                decision, _ = await evaluate_and_dispatch(event, on_card=on_card)
+    except Exception:
+        if then is None:
+            raise
+        logger.exception(
+            "alerts.pipeline: evaluation failed source=%s ext_id=%s", event.source, event.external_id,
+        )
+    if then is None:
         return
-
-    with set_turn(session_id=effective_session, turn_id=effective_turn):
-        await evaluate_and_dispatch(event)
+    try:
+        then(
+            decision or TriageDecision(alert=False, dedup_key="", reason_if_suppressed="triage_error"),
+            landed[-1] if landed else None,
+        )
+    except Exception:
+        logger.exception("alerts.pipeline: after-evaluation hook failed")

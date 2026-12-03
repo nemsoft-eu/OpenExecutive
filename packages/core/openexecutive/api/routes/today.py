@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from openexecutive.briefing import done_words
 from openexecutive.briefing.card_view import CardView, attach_views
 from openexecutive.briefing.value_summary import ValueSummary
 from openexecutive.clients.cockpit import ClientCockpitCard, format_practice_for_today
@@ -284,6 +285,12 @@ class ProposalItem(BaseModel):
     # Who else is waiting on this card: the teammate whose ask was held for
     # the reader's OK. Home puts these first. '' when nobody else waits.
     waiting_on: str = ""
+    # The ask that made this card (Alert.origin_*, alerts.origin). Only its
+    # ``view`` says it, to whom it may: the asker's words never go out raw,
+    # so another reader never gets them.
+    origin_person_id: int | None = Field(default=None, exclude=True)
+    origin_ask: str = Field(default="", exclude=True)
+    origin_session_id: str = Field(default="", exclude=True)
     # What the card shows, words and buttons (briefing.card_view): the web
     # draws it as it is and decides none of it itself.
     view: CardView | None = None
@@ -312,6 +319,9 @@ def proposal_item(
         source=alert.source or "",
         headline=alert.headline,
         body=_proposal_body(alert),
+        origin_person_id=alert.origin_person_id,
+        origin_ask=alert.origin_ask,
+        origin_session_id=alert.origin_session_id,
         routed_to_person_id=alert.routed_to_person_id,
         suggested_action=alert.suggested_action,
         action_label=alert.action_label,
@@ -543,12 +553,16 @@ def one_card(alert: Alert, viewer: Any = None) -> ProposalItem:
     item = proposal_item(alert)
     _mark_plan_changes([item], viewer)
     names: dict[int, str] = {}
-    for pid in {alert.routed_to_person_id, getattr(viewer, "person_id", None)}:
+    for pid in {alert.routed_to_person_id, alert.origin_person_id, getattr(viewer, "person_id", None)}:
         if pid is not None:
             person = people_store.get_person(pid)
             if person is not None:
                 names[pid] = person.full_name
     attach_views([item], names, talk=card_talks([alert], viewer), viewer_id=getattr(viewer, "person_id", None))
+    from openexecutive.briefing.card_view import for_reader
+    from openexecutive.people.you import names_for
+
+    for_reader([item], names_for(getattr(viewer, "person_id", None)))
     return item
 
 
@@ -812,6 +826,16 @@ class FirstWeekCardModel(BaseModel):
     brief_tomorrow: bool = False
 
 
+class FirstLookCardModel(BaseModel):
+    """Home's First look card (``briefing.first_look.card_for``): still
+    reading the caller's newly connected mail, or what it learned."""
+
+    reading: bool = False
+    lines: list[str] = Field(default_factory=list)
+    more: list[str] = Field(default_factory=list)
+    finished_at: str | None = None
+
+
 class HeldBackItem(BaseModel):
     """Lines grounding left out of one of the principal's briefs (the
     "Left out of your brief" block on Home, which the brief's note names)."""
@@ -921,23 +945,28 @@ class DoneRow(BaseModel):
     alert_id: int | None = None
     approval_id: int | None = None
     artifact_id: str | None = None
-    # Whose name it went out in: "Sent as you", "Sent as <the Executive's
-    # name>", or "Done as …" when nothing was sent (``_as_tag``). "" when the
-    # title already says it (a card you approved) or it isn't done.
-    as_tag: str = ""
+    # Where what it sent went out from, read after "From": "your mailbox",
+    # "your phone", "<the Executive's name>’s mailbox" (``_sent_from``). ""
+    # when the row sent nothing.
+    sent_from: str = ""
+    # The reader said yes to it first (a held step they approved): a note on
+    # the row, never part of its title.
+    approved: bool = False
 
 
 class WatchingItem(BaseModel):
     """One line of Home's Following up: something the Executive is keeping
     an eye on and when it acts on it next. ``key`` is ``action:<id>`` (a
-    follow-up or nudge it will send) or ``job:<id>`` (a standing job);
+    follow-up or nudge it will send), ``booked:<booking>`` (a text or call
+    the reader booked to go later, ``orchestrator.booked``) or ``job:<id>``
+    (a standing job);
     ``POST /today/watching/stop`` ends that one thing. ``detail`` says what
     it does next, to the reader ("I'll follow up with Priya Nair", "I'll
     tell you"), ``at`` when (ISO), which
     the page writes as "tomorrow at 9:00 AM"."""
 
     key: str
-    kind: Literal["follow_up", "standing_job"]
+    kind: Literal["follow_up", "booked", "standing_job"]
     title: str
     detail: str = ""
     at: str | None = None
@@ -1045,6 +1074,8 @@ class TodayResponse(BaseModel):
     # Home shows the first-week card instead of calling the day quiet.
     first_week: bool = False
     first_week_card: FirstWeekCardModel | None = None
+    # What First look learned from the caller's own mail (theirs only).
+    first_look: FirstLookCardModel | None = None
     # Following up (``_watching``): what it is keeping an eye on for the
     # reader, with when it acts next. The owner sees the company's; anyone
     # else only what they asked it to do.
@@ -1057,7 +1088,7 @@ class TodayResponse(BaseModel):
     # up lists (``GET /alerts/tidied``). Home shows one row while any is.
     tidied_today: int = 0
     tidied_week: int = 0
-    # What waits on the reader on other pages (``_waiting_elsewhere``):
+    # What waits on the reader on other pages (a connection to reconnect):
     # Needs you shows one row each and the day isn't quiet while any wait.
     waiting_elsewhere: list[WaitingElsewhereItem] = Field(default_factory=list)
 
@@ -1090,8 +1121,25 @@ class ActivityItem(BaseModel):
     # what came of it (``_lead_line``). Never served, like the mail fields.
     lead_line: str = Field(default="", exclude=True)
     # It sent something to someone (an email, a message), for Done for
-    # you's "Sent as …" (``_as_tag``). Never served.
+    # you's "From …" note (``_sent_from``). Never served.
     sent: bool = Field(default=False, exclude=True)
+    # It went from the person's own device (a text from their phone), so
+    # Done for you says "From your phone". Never served.
+    own_device: bool = Field(default=False, exclude=True)
+    # Done for you's own line for the row, when it can say more than
+    # ``summary`` to its one reader (a held step they approved: what the
+    # text said). Never served.
+    done_title: str = Field(default="", exclude=True)
+    # Whose phone a text went from when it isn't the reader's (they said yes
+    # to a step someone else asked for): "From Curt Hale’s phone". Never
+    # served.
+    device_of: str = Field(default="", exclude=True)
+    # What it sent was an email, when ``mail_to`` isn't kept for the row.
+    mailed: bool = Field(default=False, exclude=True)
+    # The chat a step ran in and the card it went through, so Done for you
+    # leaves out a step a take-on row already shows. Never served.
+    session_id: str = Field(default="", exclude=True)
+    decision_id: int | None = Field(default=None, exclude=True)
 
 
 class ActivityResponse(BaseModel):
@@ -1807,19 +1855,34 @@ def _department_action_done(instance: Any, viewer: int | None) -> ActivityItem |
 
         payload = json.loads(instance.final_payload_json or instance.proposed_payload_json or "{}")
         tool_input = payload.get("input") if isinstance(payload.get("input"), dict) else {}
-        what = take_the_lead.title(
-            str(payload.get("tool") or ""), tool_input, mcp=bool(payload.get("mcp")), private=True,
+        tool = str(payload.get("tool") or "")
+        what = take_the_lead.title(tool, tool_input, mcp=bool(payload.get("mcp")), private=True)
+        # Theirs alone (they approved it), so Done for you says what it sent.
+        done_title = done_words.step(tool, tool_input, what, queued=take_the_lead.on_own_device(tool))
+        mailed = take_the_lead.is_mail_send(tool)
+        sent = mailed or take_the_lead.is_message_send(tool)
+        # A text goes from the phone of whoever asked for it, who is not
+        # always the one who said yes: "From your phone" only to them.
+        on_device = take_the_lead.on_own_device(tool)
+        own_device = on_device and take_the_lead.asker_of(tool, payload) == viewer
+        device_of = "" if own_device or not on_device else (
+            str(payload.get("requested_by") or "").strip() or done_words.SOMEONE_ELSE
         )
     except Exception:
         logger.warning("today: couldn't read approved step %s", instance.id, exc_info=True)
         return None
     return ActivityItem(
         kind="decision_resolved",
-        summary=f"{what} (after a yes)"[:240],
+        summary=f"{what} {done_words.AFTER_A_YES}"[:240],
         actor="Executive",
         target=None,
         department=instance.department or None,
         at=instance.resolved_at or instance.created_at,
+        done_title=done_title[:240],
+        sent=sent or on_device,
+        own_device=own_device,
+        device_of=device_of,
+        mailed=mailed,
     )
 
 
@@ -1914,7 +1977,7 @@ def _build_activity(
         if d.config.authority_level == "propose_only"
     }
 
-    from openexecutive.alerts.models import PERSONAL_SOURCES, is_private_alert, visible_alert
+    from openexecutive.alerts.models import is_one_persons, is_private_alert, visible_alert
 
     for action in list_scheduled_actions(status="done", limit=pool, exclude_internal=True):
         if action.kind == "nudge_scan" or action.channel == "__internal__":
@@ -2023,8 +2086,9 @@ def _build_activity(
             continue  # its card quotes the message: the Take the lead rows below say what it did
         if instance.decision_class == DEPARTMENT_ACTION_CLASS:
             # It quotes a teammate's conversation, so only the one who
-            # approved it reads it here, by what it did ("Email Dana Price"),
-            # never what it said; the audit log keeps the rest.
+            # approved it reads it here. The feed says what it did ("Email
+            # Dana Price"), never what it said; their own Done for you adds
+            # what the card they approved showed (``done_title``).
             done = _department_action_done(instance, viewer)
             if done is not None:
                 items.append(done)
@@ -2058,8 +2122,11 @@ def _build_activity(
         ))
 
     # Take the lead as the Executive: what it did on its own, and what it
-    # did once someone approved it (orchestrator.take_the_lead). Named, never
-    # quoted: this feed is the whole team's.
+    # did once someone approved it (orchestrator.take_the_lead). A step a
+    # teammate asked for (``asked_by``) is theirs and reaches no one else:
+    # not the owner's Activity, Home header or brief, or what the Executive
+    # tells them it did. The rest (the owner's, the company's) is the team's, named,
+    # never quoted.
     from openexecutive.orchestrator import take_the_lead
 
     try:
@@ -2076,6 +2143,13 @@ def _build_activity(
     for row in led:
         if row.status not in ("done", "approved"):
             continue
+        # A text went from its asker's own phone: theirs alone, the owner's
+        # too (Privacy hides one person's own messages from everyone else).
+        own_device = take_the_lead.on_own_device(row.tool)
+        if own_device and row.asked_by is None and not everyone:
+            continue
+        if not _theirs(row.asked_by if own_device else None if row.asked_by == owners.principal_id else row.asked_by):
+            continue
         if "__" in row.tool and not take_the_lead.mcp_tool_acts(row.tool):
             # A connected-app read logged before reads stopped being gated
             # ("Get gmail messages content batch") did nothing for anyone.
@@ -2090,7 +2164,7 @@ def _build_activity(
         summary = f"Emailed {team}" if team else "Sent an email" if mailed else row.summary
         items.append(ActivityItem(
             kind="took_the_lead",
-            summary=summary if row.status == "done" else f"{summary} (after a yes)",
+            summary=summary if row.status == "done" else f"{summary} {done_words.AFTER_A_YES}",
             actor="Executive",
             target=team or None,
             department=None,
@@ -2099,6 +2173,10 @@ def _build_activity(
             mail_to=row.mail_to,
             lead_line=_lead_line(row, jobs, answers),
             sent=mailed or take_the_lead.is_message_send(row.tool),
+            # "From your phone" only for the person whose phone it went from.
+            own_device=own_device and viewer is not None and row.asked_by == viewer,
+            session_id=row.session_id,
+            decision_id=row.decision_id,
         ))
 
     # Operational alerts the Executive raised. For the rail, all statuses are
@@ -2114,7 +2192,7 @@ def _build_activity(
     for alert in (alerts_store.recent_alerts(
         limit=pool, exclude_source=decision_ledger.DECISION_ALERT_SOURCE,
     ) if include_alert_raised else []):
-        personal = alert.source in PERSONAL_SOURCES
+        personal = is_one_persons(alert)
         if is_private_alert(alert) or (not personal and not visible_alert(alert, None)):
             continue  # the rail is shown to everyone
         if personal and (viewer is None or alert.routed_to_person_id != viewer):
@@ -2439,7 +2517,10 @@ def _header_live(include_private: bool, now: datetime | None = None) -> tuple[An
     hour = now.astimezone(tz).replace(minute=0, second=0, microsecond=0)
     start = _live_start(now, tz)
     window = "today so far" if start == hour.replace(hour=0) else f"since {start:%a %H:%M}"
-    now_label = f"{hour:%A %d %B}, between {hour:%H}:00 and {(hour + timedelta(hours=1)):%H}:00 local time"
+    # Only the hour, so the key moves at most hourly. Said as a time, not a
+    # span: "between 15:00 and 16:00" read as a window, and a header told the
+    # reader to decide "before the 16:00 end of this window".
+    now_label = f"{hour:%A %d %B}, some time after {hour:%H}:00 local time"
     signals = gather_live_signals(
         start.astimezone(UTC), now=now, include_private=include_private,
     )
@@ -2486,7 +2567,8 @@ def _narrative_context(
     resolved = _narrative_reader(scope, viewer) if reader is _LOOKUP else reader
     if viewer_desc is None:
         return _header_context(today_data, viewer, mode, scope, resolved, sources_out)  # type: ignore[arg-type]
-    if _nothing_needs_attention(today_data, mode):
+    # A line their chat raised or put right is told even on a quiet board.
+    if _nothing_needs_attention(today_data, mode) and not _has_brief_lines(viewer):
         return narrative_cache.QUIET_CONTEXT, None
     activity = _narrative_activity(viewer, viewer_desc)
     context = render_briefing_context(
@@ -2494,10 +2576,26 @@ def _narrative_context(
         today_data=today_data,
         activity=activity,
         mode=mode,
-        brief_requests=False,
+        # Their own brief lines: what they asked of it in a chat.
+        requests_of=getattr(viewer, "id", None),
         reader=resolved,  # type: ignore[arg-type]
     )
     return context, activity
+
+
+def _has_brief_lines(viewer: PersonBriefItem | None) -> bool:
+    """Whether ``viewer`` has a raise or put-right line waiting in their own
+    brief (``brief_requests``). Never raises."""
+    pid = getattr(viewer, "id", None)
+    if not isinstance(pid, int):
+        return False
+    try:
+        from openexecutive.briefing import brief_requests
+
+        return bool(brief_requests.render_parts(pid)[0])
+    except Exception:
+        logger.warning("today: couldn't read a person's brief lines", exc_info=True)
+        return False
 
 
 def _header_context(
@@ -2533,12 +2631,13 @@ def _header_context(
     # the day it was saved, an open item after that.
     raise_lines: list[str] = []
     raise_older: list[str] = []
+    fixed_lines: list[str] = []
     leave_out = ""
     dismissed: list[Any] = []
     if own:
         from openexecutive.briefing import right_now
 
-        raise_lines, raise_older, leave_out = brief_requests.raise_split(tz)
+        raise_lines, raise_older, fixed_lines, leave_out = brief_requests.raise_split(tz, principal_id())
         # What they cleared from Right now today stays out of the next one.
         dismissed = right_now.dismissed(narrative_cache.DEFAULT_SCOPE, narrative_cache.local_today())
     # A person's own header reads their private decisions too; the whole
@@ -2549,6 +2648,10 @@ def _header_context(
         else None
     )
     standing_facts = render_facts_for_prompt(reader=facts_reader)
+
+    today_data = _with_step_lines(
+        today_data, tz, viewer_id=getattr(viewer, "id", None), principal=own,
+    )
 
     def render(activity: list[dict[str, Any]]) -> HeaderContext:
         return render_header_context(
@@ -2562,6 +2665,7 @@ def _header_context(
             standing_facts=standing_facts,
             raise_lines=raise_lines,
             raise_older=raise_older,
+            fixed_lines=fixed_lines,
             leave_out_block=leave_out,
             reader=reader,
             dismissed=dismissed,
@@ -2586,6 +2690,46 @@ def _header_context(
     if sources_out is not None:
         sources_out.update(ctx.sources)
     return ctx.text, activity
+
+
+def _with_step_lines(
+    today_data: dict[str, Any], tz: tzinfo, *, viewer_id: int | None, principal: bool,
+) -> dict[str, Any]:
+    """``today_data`` with each held step's card carrying what the step does
+    (``card_details.step_words``) under ``step``, so Right now can say what
+    the decision is: a held step's own title is often only "Call to Dana".
+    Only for a reader who may open that step's decision (``step_payload``):
+    the whole-company header gets none. Never raises."""
+    if not principal and viewer_id is None:
+        return today_data
+    from openexecutive.alerts.store import get_alert
+    from openexecutive.memory.decision_ledger import DECISION_ALERT_SOURCE, instance_id_of
+    from openexecutive.orchestrator.card_details import step_payload, step_words
+
+    proposals = today_data.get("proposals") or []
+    if not proposals:
+        return today_data
+    out: list[Any] = []
+    for p in proposals:
+        step = ""
+        alert_id = p.get("alert_id") if isinstance(p, dict) else None
+        # Only a held step's card is read (``instance_id_of`` checks it).
+        if (
+            isinstance(alert_id, int) and not isinstance(alert_id, bool)
+            and p.get("source") == DECISION_ALERT_SOURCE
+        ):
+            try:
+                alert = get_alert(alert_id)
+                decision = instance_id_of(alert) if alert is not None else None
+                payload = (
+                    step_payload(decision, viewer_id=viewer_id, principal=principal)
+                    if decision is not None else None
+                )
+                step = step_words(payload, tz) if payload else ""
+            except Exception:
+                logger.warning("today: couldn't read a held step for Right now", exc_info=True)
+        out.append({**p, "step": step} if step else p)
+    return {**today_data, "proposals": out}
 
 
 def _narrative_reader(scope: str | None, viewer: PersonBriefItem | None) -> Reader | None:
@@ -3059,6 +3203,7 @@ async def get_today(request: Request, background_tasks: BackgroundTasks) -> Toda
         viewer=viewer_for_person(caller),
     )
     response.caller_person_id = caller
+    response.first_look = await asyncio.to_thread(_first_look_card, caller)
     if stale:
         background_tasks.add_task(_regen_stale_insights, stale)
     _attach_narrative(
@@ -3077,14 +3222,18 @@ async def get_today(request: Request, background_tasks: BackgroundTasks) -> Toda
     # A connection that needs reconnecting goes first: everything that runs
     # through it waits on it. Everyone's own mailbox is theirs to reconnect;
     # the Executive's accounts and the Watch list are the principal's.
-    response.waiting_elsewhere = [
-        *await asyncio.to_thread(_needs_reconnecting, caller, accounts=principal),
-        *(_waiting_elsewhere() if principal else []),
-    ]
-    response.done_for_you = _done_for_you(request, caller, datetime.now(UTC))
+    # A watch it would like to add shows on "I can also take on" instead.
+    response.waiting_elsewhere = await asyncio.to_thread(_needs_reconnecting, caller, accounts=principal)
+    response.done_for_you = await asyncio.to_thread(_done_for_you, request, caller, datetime.now(UTC))
     response.watching = _watching(request, caller)
     response.to_act_on = await asyncio.to_thread(_to_act_on, response, caller)
     response.tidied_today, response.tidied_week = await asyncio.to_thread(_tidied_counts, caller, principal)
+    # Cards that name the reader say "you" to them: last, so the header was
+    # worked out (and cached) from the cards as written.
+    from openexecutive.briefing.card_view import for_reader
+    from openexecutive.people.you import names_for
+
+    for_reader(response.proposals, await asyncio.to_thread(names_for, caller))
     return response
 
 
@@ -3162,6 +3311,38 @@ def _done_for_you(request: Request, caller: int | None, now: datetime) -> list[D
                 ))
         except Exception:
             logger.warning("today: reading approvals for Done for you failed", exc_info=True)
+    # Steps they started from "I can also take on" that finished. They leave
+    # that list when done and show here, the caller's own: what each run
+    # did (in its chat while it ran, or once the card it went to was
+    # approved) is that row, never a second one. A later ask in that chat is
+    # its own step and still shows.
+    ran_in: dict[str, list[tuple[datetime, datetime]]] = {}
+    ran_cards: set[int] = set()
+    try:
+        from openexecutive.api.routes import take_on as take_on_route
+        from openexecutive.briefing import take_on
+
+        email = take_on_route.reader(request).email
+        for o in take_on.finished(email, since) if email else []:
+            began, ended = _parse_aware(o.started_at), _parse_aware(o.finished_at)
+            if o.session_id and began and ended:
+                ran_in.setdefault(o.session_id, []).append((began, ended))
+            if o.decision_id:
+                ran_cards.add(o.decision_id)
+            title = o.title[6:] if o.title.startswith("I can ") else o.title
+            artifact = next((u for _, u in o.done if u.startswith("/artifacts/")), "")
+            rows.append(DoneRow(
+                key=f"take_on:{o.key}",
+                kind="take_on",
+                title=(title[:1].upper() + title[1:])[:240],
+                detail=o.done[0][0] if o.done else o.outcome,
+                status="done",
+                at=o.finished_at,
+                session_id=o.session_id,
+                artifact_id=artifact.removeprefix("/artifacts/") or None,
+            ))
+    except Exception:
+        logger.warning("today: reading finished take-on steps for Done for you failed", exc_info=True)
     try:
         # What the Executive did for the team, plus the reader's own items
         # (``_build_activity``'s viewer rule): a teammate never gets the
@@ -3187,6 +3368,8 @@ def _done_for_you(request: Request, caller: int | None, now: datetime) -> list[D
         at = _parse_aware(item.at)
         if item.kind in _DONE_SKIP_KINDS or at is None or at < since:
             continue
+        if item.decision_id in ran_cards or any(a <= at <= b for a, b in ran_in.get(item.session_id, ())):
+            continue
         if reader and " ".join((item.target or "").split()).casefold() == reader:
             continue
         mailed = {a for a in item.mail_to.split(",") if a}
@@ -3196,22 +3379,62 @@ def _done_for_you(request: Request, caller: int | None, now: datetime) -> list[D
         if key in seen:
             continue
         seen.add(key)
-        title = item.summary or item.kind
+        # What was done, as done ("Texted Dana Ruiz", not "Text Dana Ruiz
+        # (after a yes)"): that they said yes first is the row's note.
+        line, approved = done_words.split_yes(item.summary or item.kind)
+        # "You said yes first" only to the one who said it: the row of a
+        # step someone else approved reaches others too.
+        approved = approved and _said_yes(item, caller)
+        # Only a step's own line is an order to say as done. Any other row's
+        # words are its own (a reminder's "Call the bank" is what it told
+        # someone, not something it did).
+        title = item.done_title or (done_words.did(line) if item.kind in _STEP_KINDS else line)
         # The owner's Done for you says who an email went to and what; so
         # does a teammate's, for one that went to them (they got it too).
         if item.mail_to and (owner or {a.strip().lower() for a in mailed} & reader_emails):
-            who = _mail_names(item.mail_to)
-            title = f"Emailed {who}" + (" (after a yes)" if title.endswith("(after a yes)") else "")
+            title = f"Emailed {_mail_names(item.mail_to)}"
             if item.mail_subject:
                 title = f"{title}: {item.mail_subject}"
         rows.append(DoneRow(
             key=key, kind=item.kind, title=title[:240],
             detail=(item.lead_line if owner else "") or item.detail or "", at=item.at, artifact_id=item.artifact_id,
-            as_tag=_as_tag(item),
+            sent_from=_sent_from(item), approved=approved,
+            session_id=item.session_id if item.kind == "sent_as_you" and item.session_id else None,
         ))
     rows.sort(key=lambda r: _parse_aware(r.at) or datetime.min.replace(tzinfo=UTC), reverse=True)
     rows.sort(key=lambda r: 0 if r.status == "working" else 1)
-    return rows[:_DONE_MAX]
+    rows = rows[:_DONE_MAX]
+    # A row that names the reader says "you" ("Calling you", not "Calling
+    # Rufus" to Rufus).
+    from openexecutive.people import you
+
+    names = you.names_for(caller)
+    for row in rows if names else ():
+        row.title = you.title_to_reader(row.title, names)
+        row.detail = you.to_reader(row.detail, names)
+    return rows
+
+
+def _said_yes(item: ActivityItem, caller: int | None) -> bool:
+    """Whether the reader is the one who approved ``item``'s step. A held
+    step's own row is only ever its approver's (``_department_action_done``);
+    a Take the lead row is checked against its card. Never raises."""
+    if item.kind == "decision_resolved":
+        return True
+    if not item.decision_id:
+        return False
+    try:
+        from openexecutive.memory import decision_ledger
+
+        card = decision_ledger.get_decision_instance(int(item.decision_id))
+        return card is not None and card.resolver_person_id == caller
+    except Exception:
+        logger.warning("today: couldn't read who approved a step", exc_info=True)
+        return False
+
+
+# The rows whose summary is a step's line (``take_the_lead.summarize``).
+_STEP_KINDS = frozenset({"took_the_lead", "decision_resolved"})
 
 
 def _executive_name() -> str:
@@ -3223,15 +3446,51 @@ def _executive_name() -> str:
         return "Open Executive"
 
 
-def _as_tag(item: ActivityItem) -> str:
-    """Whose name a Done for you row went out in: "Sent as you" for what
-    Handle it for me sent from the reader's own mailbox; "Sent as <the
-    Executive>" for an email or message it sent; else "Done as <the
-    Executive>"."""
-    if item.kind == "sent_as_you":
-        return "Sent as you"
-    verb = "Sent" if item.sent or item.mail_to else "Done"
-    return f"{verb} as {_executive_name()}"
+def _sent_from(item: ActivityItem) -> str:
+    """Where what a Done for you row sent went out from, read after "From":
+    "your mailbox" for what went as the reader (a reply Handle it for me
+    sent, an email chat wrote and they sent), "your phone" for a text from
+    their own phone, "<the Executive>’s mailbox" for an email it sent, its
+    name for a message. "" when the row sent nothing."""
+    return done_words.sent_from(
+        own_mailbox=item.kind == "sent_as_you",
+        own_device=item.own_device,
+        mailed=bool(item.mail_to) or item.mailed,
+        sent=item.sent,
+        executive=_executive_name(),
+        device_of=item.device_of,
+    )
+
+
+# The longest a chat turn runs, so the longest after a draft was written
+# that its own answer is saved.
+_DRAFTS_TURN = timedelta(minutes=5)
+
+
+def _chat_said_of_draft(session_id: str, written_at: str, sent_at: str) -> str:
+    """The first sentence of the answer that offered an email chat wrote
+    ("Here is the note to Dana Price about Friday."), for that email's row
+    in its sender's own Done for you once it went. That answer is the first
+    one saved after the draft was written (its turn ends then) and before
+    the send: a tap on Send says nothing in the chat, so anything saved
+    after it is about another ask. "" when there is none. Never raises."""
+    from openexecutive.memory.session_store import answers_with_times
+    from openexecutive.workflows.run_outcome import first_sentence
+
+    written, sent = _parse_aware(written_at), _parse_aware(sent_at)
+    if not session_id or written is None or sent is None:
+        return ""
+    try:
+        for saved_at, content in answers_with_times(session_id):
+            saved = _parse_aware(saved_at)
+            # Its own turn's answer: saved before that turn's time ran out.
+            # A turn that was stopped saved none, and a later one is about
+            # something else.
+            if saved is not None and written <= saved <= min(sent, written + _DRAFTS_TURN):
+                return first_sentence(content) or ""
+    except Exception:
+        logger.warning("today: couldn't read what a chat said of its draft", exc_info=True)
+    return ""
 
 
 def _chat_said(session_id: str | None) -> str:
@@ -3257,7 +3516,7 @@ def _lead_line(row: Any, jobs: dict[int, Any], answers: dict[tuple[int, str], st
     what made it look (or the standing job it was for) and what came of it.
     "When new mail came in · Riley Park answered at 9:40 AM", or "On
     Slack · …" for a channel the title doesn't name. Whose name it went out
-    in is the row's tag (``_as_tag``), not this line. Never raises."""
+    in is the row's note (``_sent_from``), not this line. Never raises."""
     from openexecutive.orchestrator import take_the_lead
 
     try:
@@ -3273,7 +3532,11 @@ def _lead_line(row: Any, jobs: dict[int, Any], answers: dict[tuple[int, str], st
         if answered:
             parts.append(answered)
         elif row.outcome:
-            parts.append(row.outcome)
+            # A text logged before it said "your phone" read "their phone".
+            outcome = row.outcome
+            if row.tool == "send_text" and outcome.endswith(" from their phone."):
+                outcome = outcome.removesuffix(" from their phone.") + " from your phone."
+            parts.append(outcome)
         return " · ".join(parts)
     except Exception:
         logger.warning("today: couldn't write As me's line", exc_info=True)
@@ -3430,13 +3693,15 @@ def _watching(request: Request, caller: int | None, *, limit: int = _WATCHING_MA
             items.append(WatchingItem(
                 key=f"action:{action.id}",
                 kind="follow_up",
-                title=_cut_at_word(action.intent_text, 200),
+                # Its short plain title; the instruction it runs on is for the
+                # run, not for the person.
+                title=action.title or _cut_at_word(action.intent_text, 200),
                 detail=detail,
                 at=action.run_at,
             ))
     except Exception:
         logger.warning("today: reading follow-ups for Following up failed", exc_info=True)
-    items = items[:limit]
+    items = sorted(items + _booked_lines(caller), key=lambda i: i.at or "")[:limit]
     if principal:
         try:
             if take_the_lead.executive_on():
@@ -3452,6 +3717,30 @@ def _watching(request: Request, caller: int | None, *, limit: int = _WATCHING_MA
         except Exception:
             logger.warning("today: reading standing jobs for Following up failed", exc_info=True)
     return items[: limit + take_the_lead.JOBS_MAX]
+
+
+def _booked_lines(caller: int | None) -> list[WatchingItem]:
+    """The texts and calls the reader booked to go later, each with when it
+    goes (``orchestrator.booked``): theirs alone. Never raises."""
+    from openexecutive.orchestrator import booked
+    from openexecutive.people import you
+
+    if caller is None:
+        return []
+    try:
+        found = booked.mine(caller)
+        names = you.names_for(caller)
+    except Exception:
+        logger.warning("today: reading booked texts and calls failed", exc_info=True)
+        return []
+    return [
+        WatchingItem(
+            # "Call Quinton, your son" for the reader who booked it.
+            key=f"booked:{b.booking}", kind="booked", title=_cut_at_word(you.title_to_reader(b.doing(), names), 200),
+            detail="Booked for", at=b.at or None,
+        )
+        for b in found
+    ]
 
 
 def _cut_at_word(text: str, limit: int) -> str:
@@ -3526,70 +3815,6 @@ def _right_now_rows(now: datetime | None = None) -> list[RightNowRow]:
         )
         for r in found
     ]
-
-
-# How many watch suggestions Home's row names before "and N more".
-_ELSEWHERE_NAMED = 2
-
-
-def _watch_label(target: str) -> str:
-    """A suggestion's short name: a URL's host, or the target itself."""
-    from urllib.parse import urlsplit
-
-    text = " ".join(str(target or "").split())
-    try:
-        host = urlsplit(text).hostname if "://" in text else None
-    except ValueError:  # a malformed bracketed host
-        host = None
-    if host:
-        return host.removeprefix("www.")
-    return text if len(text) <= 40 else text[:39].rstrip() + "…"
-
-
-def _named(labels: list[str]) -> str:
-    """ "a, b and 3 more" from the first few labels."""
-    seen: list[str] = []
-    for label in labels:
-        if label and label not in seen:
-            seen.append(label)
-    if not seen:
-        return ""
-    shown = seen[:_ELSEWHERE_NAMED]
-    rest = len(seen) - len(shown)
-    if rest > 0:
-        return f"{', '.join(shown)} and {rest} more"
-    return " and ".join(shown) if len(shown) == 2 else shown[0]
-
-
-def _waiting_elsewhere() -> list[WaitingElsewhereItem]:
-    """The principal's things waiting on other pages: the Watch list's
-    suggestions waiting for a yes or no. Never raises."""
-    from openexecutive.monitoring import store as monitoring_store
-
-    items: list[WaitingElsewhereItem] = []
-    try:
-        # A suggestion routed to a department head is that head's to answer
-        # (watch_policy._nudge_if_piled_up); the rest are the principal's.
-        suggestions = [
-            w for w in monitoring_store.list_pending_suggestions() if w.route_to_person_id is None
-        ]
-    except Exception:
-        logger.exception("today: reading watch suggestions failed")
-        suggestions = []
-    if suggestions:
-        n = len(suggestions)
-        items.append(
-            WaitingElsewhereItem(
-                key="watch-suggestions",
-                title=f"{n} {'thing' if n == 1 else 'things'} I'd like to watch",
-                detail=_named([_watch_label(w.target) for w in suggestions]),
-                count=n,
-                href="/watchlist",
-                action="Look",
-                at=max((w.created_at or "" for w in suggestions), default=""),
-            )
-        )
-    return items
 
 
 def _counted(n: int, one: str, many: str) -> str:
@@ -3714,11 +3939,21 @@ async def stop_watching(body: StopWatchingRequest, request: Request) -> dict[str
     from openexecutive.orchestrator import take_the_lead
 
     kind, _, raw = body.key.partition(":")
+    caller = _resolve_caller_person_id(request)
+    if kind == "booked":
+        # The reader's own booked text or call: it never goes.
+        from openexecutive.orchestrator import booked
+
+        cancelled = await booked.cancel(caller, raw) if caller is not None else None
+        if cancelled is None:
+            raise HTTPException(status_code=404, detail="That isn't there any more.")
+        audit_log("scheduled_action_cancelled", f"Stopped from Following up: {cancelled.booking}", actor="user",
+                  details={"booking": cancelled.booking, "via": "watching_next"})
+        return {"stopped": True}
     try:
         item_id = int(raw)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="That isn't there any more.") from exc
-    caller = _resolve_caller_person_id(request)
     owner = _caller_is_principal_or_unclaimed(request)
     if kind == "job":
         # The owner's alone, the same check as DELETE /take-the-lead/jobs.
@@ -3769,6 +4004,46 @@ async def dismiss_right_now_row(body: DismissRowRequest, request: Request) -> di
     if not _is_principal(_resolve_caller_person_id(request)):
         return {"dismissed": False}
     return {"dismissed": right_now_list.dismiss(body.key)}
+
+
+@router.get("/today/first-look", tags=["today"])
+async def get_first_look(request: Request) -> FirstLookCardModel | None:
+    """What First look kept for the caller, whether or not its Home card was
+    dismissed (Memory lists it with Forget this). Null when nothing is kept.
+    Only ever the caller's own."""
+    from dataclasses import asdict
+
+    from openexecutive.api.routes.chat import _resolve_caller_person_id
+    from openexecutive.briefing import first_look
+
+    kept = await asyncio.to_thread(first_look.learned_for, _resolve_caller_person_id(request))
+    return FirstLookCardModel.model_validate(asdict(kept)) if kept else None
+
+
+@router.post("/today/first-look/dismiss", tags=["today"])
+async def dismiss_first_look(request: Request) -> dict[str, bool]:
+    """Got it on the caller's own First look card: it leaves Home, and what
+    was learned stays."""
+    from openexecutive.api.routes.chat import _resolve_caller_person_id
+    from openexecutive.briefing import first_look
+
+    caller = _resolve_caller_person_id(request)
+    if caller is None:
+        return {"dismissed": False}
+    return {"dismissed": await asyncio.to_thread(first_look.dismiss, caller)}
+
+
+@router.post("/today/first-look/forget", tags=["today"])
+async def forget_first_look(request: Request) -> dict[str, bool]:
+    """Forget this on the caller's own First look card: the lines it learned
+    are dropped, and the card leaves Home."""
+    from openexecutive.api.routes.chat import _resolve_caller_person_id
+    from openexecutive.briefing import first_look
+
+    caller = _resolve_caller_person_id(request)
+    if caller is None:
+        return {"forgotten": False}
+    return {"forgotten": await asyncio.to_thread(first_look.forget, caller)}
 
 
 @router.post("/today/seen", tags=["today"])
@@ -3881,6 +4156,16 @@ def _calendar_next(now: datetime) -> list[CalendarNextItem]:
     return items[:_CALENDAR_NEXT_MAX]
 
 
+def _first_look_card(caller: int | None) -> FirstLookCardModel | None:
+    """The caller's own First look card, or None. Never raises."""
+    from dataclasses import asdict
+
+    from openexecutive.briefing.first_look import card_for
+
+    card = card_for(caller)
+    return FirstLookCardModel.model_validate(asdict(card)) if card else None
+
+
 def _first_week_card() -> FirstWeekCardModel | None:
     from dataclasses import asdict
 
@@ -3942,10 +4227,24 @@ def get_today_activity(
         reader = None
     built = _build_activity(limit, viewer=reader)
     mine = [*_sent_as_caller(request), *_contacts_kept_for_caller(request)]
-    if not mine:
-        return built
-    merged = sorted([*built.items, *mine], key=lambda i: i.at, reverse=True)
-    return ActivityResponse(items=merged[:limit])
+    if mine:
+        merged = sorted([*built.items, *mine], key=lambda i: i.at, reverse=True)
+        built = ActivityResponse(items=merged[:limit])
+    _to_reader(built.items, reader)
+    return built
+
+
+def _to_reader(items: list[ActivityItem], reader: int | None) -> None:
+    """Rows that name the reader say "you" to them (``people.you``)."""
+    from openexecutive.people import you
+
+    names = you.names_for(reader)
+    if not names:
+        return
+    for item in items:
+        item.summary = you.title_to_reader(item.summary, names)
+        if item.detail:
+            item.detail = you.to_reader(item.detail, names)
 
 
 @router.get("/today/done", response_model=list[DoneRow], tags=["today"])
@@ -3990,7 +4289,8 @@ def _contacts_kept_for_caller(request: Request) -> list[ActivityItem]:
 
 
 def _sent_as_caller(request: Request) -> list[ActivityItem]:
-    """What Handle it for me sent as the caller this week. Best effort."""
+    """What went out as the caller this week: what Handle it for me sent, and
+    the emails chat wrote that they sent from their own mailbox. Best effort."""
     from openexecutive.api.routes.chat import _resolve_caller_person_id
     from openexecutive.delegation import handle_it
 
@@ -4002,7 +4302,7 @@ def _sent_as_caller(request: Request) -> list[ActivityItem]:
     except Exception:
         logger.warning("activity: couldn't read what was sent as the caller", exc_info=True)
         return []
-    return [
+    items = [
         ActivityItem(
             kind="sent_as_you",
             summary=h.summary if h.source == "invite" and h.summary else (
@@ -4016,6 +4316,26 @@ def _sent_as_caller(request: Request) -> list[ActivityItem]:
         )
         for h in found
     ]
+    # An email they asked for in a chat and sent from their own mailbox.
+    # Who it went to and what it said are in their mailbox and that chat,
+    # never copied here: the row says what the chat itself said of it.
+    try:
+        from openexecutive.delegation import drafts
+
+        for sent in drafts.sent_from_chat(person_id, datetime.now(UTC) - timedelta(days=7)):
+            items.append(ActivityItem(
+                kind="sent_as_you",
+                summary="Sent the email you asked for in chat",
+                detail=_chat_said_of_draft(sent.session_id, sent.written_at, sent.sent_at) or None,
+                actor="you",
+                target=None,
+                department=None,
+                at=sent.sent_at,
+                session_id=sent.session_id,
+            ))
+    except Exception:
+        logger.warning("activity: couldn't read the emails chat sent as the caller", exc_info=True)
+    return items
 
 
 @router.get(
@@ -4267,4 +4587,9 @@ def get_morning_brief(request: Request, response: Response) -> TodayResponse:
     _attach_narrative(
         payload, caller_person_id=payload.caller_person_id, background_tasks=None
     )
+    # As GET /today: a card that names the reader says "you", last.
+    from openexecutive.briefing.card_view import for_reader
+    from openexecutive.people.you import names_for
+
+    for_reader(payload.proposals, names_for(caller))
     return payload

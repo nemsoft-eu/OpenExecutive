@@ -130,6 +130,49 @@ def test_upsert_updates_existing_person() -> None:
     assert person.role == "VP Marketing"
 
 
+def test_upsert_sets_company_and_relationship_apart_from_the_role() -> None:
+    created = _call(handle_upsert_person, {
+        "full_name": "Dana Books", "role": "CPA", "company": "Books  LLC", "relationship": "Accountant",
+    })
+    pid = created["person_id"]
+    person = people_store.get_person(pid)
+    assert person is not None
+    assert (person.role, person.company, person.relationship) == ("CPA", "Books LLC", "Accountant")
+    # An update that leaves them out keeps them.
+    _call(handle_upsert_person, {"person_id": pid, "full_name": "Dana Books", "role": "Partner"})
+    person = people_store.get_person(pid)
+    assert person is not None
+    assert (person.role, person.company, person.relationship) == ("Partner", "Books LLC", "Accountant")
+
+
+def test_upsert_update_keeps_what_it_leaves_out() -> None:
+    """Adding a phone number sends only the name and the phone: the email the
+    person signs in with, their role and chat ids stay as they were."""
+    created = _call(handle_upsert_person, {
+        "full_name": "Cindy Lee", "role": "VP Marketing", "email": "cindy@example.com",
+        "slack_user_id": "U123", "department_slugs": ["marketing"], "preferred_channel": "slack",
+        "response_sla_hours": 4,
+    })
+    pid = created["person_id"]
+
+    updated = _call(handle_upsert_person, {
+        "person_id": pid, "full_name": "Cindy Lee", "details": [{"kind": "phone", "value": "+1 415 555 0134"}],
+    })
+    assert updated["status"] == "ok"
+    person = people_store.get_person(pid)
+    assert person is not None
+    assert (person.email, person.role, person.slack_user_id, person.department_slugs) == (
+        "cindy@example.com", "VP Marketing", "U123", ["marketing"],
+    )
+    assert (person.preferred_channel, person.response_sla_hours) == ("slack", 4)
+    assert [d.kind for d in person.details] == ["phone"]
+
+    # Named, a field still changes.
+    _call(handle_upsert_person, {"person_id": pid, "full_name": "Cindy Lee", "role": "CMO"})
+    person = people_store.get_person(pid)
+    assert person is not None and person.role == "CMO" and person.email == "cindy@example.com"
+
+
 def test_upsert_rejects_invalid_authority_scope() -> None:
     result = _call(
         handle_upsert_person,
@@ -225,6 +268,33 @@ def test_archive_co_principal_allowed() -> None:
 def test_archive_missing_person_returns_not_found() -> None:
     result = _call(handle_archive_person, {"person_id": 9999})
     assert result["status"] == "not_found"
+
+
+def test_archive_merges_a_wrong_entry_into_the_right_one() -> None:
+    wrong = people_store.upsert_person(full_name="q117", email="q117@home.example", kind="contact")
+    right = people_store.upsert_person(full_name="Quinton", kind="contact")
+    result = _call(handle_archive_person, {"person_id": wrong, "merge_into_person_id": right})
+    assert result["status"] == "merged"
+    assert people_store.get_person(wrong).archived  # type: ignore[union-attr]
+    assert people_store.get_person(right).email == "q117@home.example"  # type: ignore[union-attr]
+
+
+def test_archive_merge_into_itself_is_an_error() -> None:
+    pid = people_store.upsert_person(full_name="Quinton", kind="contact")
+    result = _call(handle_archive_person, {"person_id": pid, "merge_into_person_id": pid})
+    assert "error" in result
+    assert not people_store.get_person(pid).archived  # type: ignore[union-attr]
+
+
+def test_upsert_will_not_name_a_new_person_after_their_address() -> None:
+    result = _call(handle_upsert_person, {"full_name": "q117", "email": "q117@home.example", "kind": "contact"})
+    assert "error" in result
+    assert "q117@home.example" not in {p.email for p in people_store.list_people(include_contacts=True)}
+    ok = _call(handle_upsert_person, {"full_name": "Quinton Johnson", "email": "q117@home.example", "kind": "contact"})
+    assert ok["status"] == "ok"
+    # A first name that is also the address's start is still a name.
+    john = _call(handle_upsert_person, {"full_name": "John", "email": "john@x.example", "kind": "contact"})
+    assert john["status"] == "ok"
 
 
 # --------------------------------------------------------------------------- #

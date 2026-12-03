@@ -82,6 +82,7 @@ def _due(channel_ref: str, creator: int | None, *, session_id: str | None = "s-1
         channel="telegram",
         channel_ref=channel_ref,
         intent_text="remind me about board prep and include the CEO's decisions",
+        title="Remind me about board prep",
         originating_session_id=session_id,
         created_by_person_id=creator,
     )
@@ -107,6 +108,8 @@ def test_a_teammates_row_runs_as_them_and_reaches_only_them(
     session = chat["session"]
     assert session.unattended is True
     assert session.run_for_person_id == sam
+    # A teammate set it: it reads the apps their own turn could.
+    assert session.set_by_person_id == sam
     # Nothing it may send or schedule to: the runner delivers.
     assert "Reply with the message text alone" in chat["user_message"]
     # Only the conversation that queued it, never the company-wide list.
@@ -236,3 +239,5 @@ def test_an_approved_copy_of_a_teammates_row_stays_theirs(
     assert out == "finished"
     copy = [a for a in list_scheduled_actions() if a.id != held]
     assert [a.created_by_person_id for a in copy] == [sam]
+    # The copy keeps the short title Home shows.
+    assert [a.title for a in copy] == ["Remind me about board prep"]

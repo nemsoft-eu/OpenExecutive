@@ -106,7 +106,9 @@ DEFINITION_SCHEMA: dict[str, Any] = {
             "description": (
                 "Optional recurrence: 'daily@HH:MM' / 'weekly@DOW@HH:MM' / "
                 "'quarterly@DD-HH:MM', in the company's time zone as the person said "
-                "it ('9am Mondays' is 'weekly@mon@09:00', never UTC). Requires cadence_person_id and no "
+                "it ('9am Mondays' is 'weekly@mon@09:00', never UTC), or 'every@Nm' / "
+                "'every@Nh' for any interval ('hourly' is 'every@1h', 'every 15 minutes' "
+                "is 'every@15m'). Requires cadence_person_id and no "
                 "required input fields."
             ),
         },
@@ -162,7 +164,7 @@ SAVE_WORKFLOW_TOOL: dict[str, Any] = {
         "workflow that reads or sends email as its creator or uses their "
         "browser that its creator didn't ask for, changes nothing yet: it "
         "leaves a card spelling out the change for them to approve, and it is "
-        "saved, staying on, when they tap Approve."
+        "saved, staying on, when they say yes on the card."
     ),
     "input_schema": {
         "type": "object",
@@ -309,6 +311,10 @@ async def handle_draft_workflow(tool_input: dict[str, Any]) -> str:
 
     defn, error = await _build_def(tool_input.get("definition"))
     existing = get_definition(defn.name) if error is None else None
+    if error is None and workflow_change.someone_else_as_creator(existing, defn):
+        from openexecutive.delegation.workflow_email import NOT_THE_CREATOR
+
+        error = NOT_THE_CREATOR
     on_card = error is None and workflow_change.needs_card(existing, defn, asked=_asked_by_its_owner(existing, defn.name))
     if on_card:
         error = workflow_change.may_read(defn.name)
@@ -328,7 +334,7 @@ async def handle_draft_workflow(tool_input: dict[str, Any]) -> str:
         note += (
             " It changes a saved workflow, so saving (overwrite=true) doesn't change it "
             "right away: it leaves a card showing the change for them, and it is saved "
-            "when they tap Approve."
+            "when they say yes on the card."
         )
     elif _needs_review(defn):
         note += (
@@ -394,6 +400,10 @@ async def handle_save_workflow(tool_input: dict[str, Any]) -> str:
                 "overwrite=true to replace it."
             )
         })
+    if workflow_change.someone_else_as_creator(existing, defn):
+        from openexecutive.delegation.workflow_email import NOT_THE_CREATOR
+
+        return json.dumps({"error": NOT_THE_CREATOR})
     if workflow_change.needs_card(existing, defn, asked=_asked_by_its_owner(existing, defn.name)):
         # A person approved its tools, or it sends or reads email as its
         # creator, whom chat can't verify: the change waits on a card that

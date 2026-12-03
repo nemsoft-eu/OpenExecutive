@@ -1,13 +1,16 @@
 [project]
 name = "openexecutive"
-version = "0.7.8"
+version = "0.8.1"
 description = "AI-powered virtual executive team"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 authors = [{name = "Open Executive Contributors"}]
 dependencies = [
-    "anthropic>=0.52.0",
+    "anthropic>=0.102.0",
+    # Claude on a company's own Amazon Bedrock (providers.cloud): request
+    # signing and Bedrock's event-stream decoding come from botocore.
+    "boto3>=1.35.0",
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
     "chromadb>=0.5.0",
@@ -110,6 +113,9 @@ exclude = ["tests/"]
 # rapidocr-onnxruntime depends on opencv-python (GUI build, needs libGL);
 # opencv-python-headless above provides the same `cv2` module without it.
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
+# uv still reads opencv-python's metadata from its sdist, and that build
+# breaks under scikit-build 1.0 (no skbuild.cmaker.CMaker).
+build-constraint-dependencies = ["scikit-build<1"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }

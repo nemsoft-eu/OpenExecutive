@@ -20,16 +20,16 @@ const restored = chrome.storage.session
   })
   .catch(() => undefined);
 
-async function connectedOrigins() {
-  const { origins } = await chrome.storage.local.get("origins");
-  return Array.isArray(origins) ? origins : [];
-}
+// The popup's sites and any set by the browser's administrator (``OE.connectedOrigins``).
+const connectedOrigins = () => OE.connectedOrigins();
 
 // The tab the person is looking at: the active tab of the browser window
 // they used last (a popup window is not a browser window). A saved
 // workflow's step (`window: "own"`) works in the extension's own window
 // instead, so it never takes over their screen.
-async function targetTab(own = false, side = false) {
+async function targetTab(own = false, side = false, chat = "") {
+  const picked = await pickedTab(own ? "own" : side ? "side" : "", chat);
+  if (picked) return picked;
   if (own) return await ownTab();
   if (side) {
     const tab = await sideTab();
@@ -38,6 +38,92 @@ async function targetTab(own = false, side = false) {
   const win = await personWindow();
   return win?.tabs?.find((t) => t.active) || null;
 }
+
+// ---- Tabs in any window ----
+//
+// The tabs the Executive opened (this browser session) are marked when it
+// lists the tabs, so it finds its own pages again after the person moved to
+// another window. A tab picked with switch_tab in another window than the
+// one its steps work in (its own, or the one beside the chat) is where the
+// next steps of that same chat go, until it opens a page or the tab closes:
+// never a workflow's or another chat's steps.
+
+const OPENED_MAX = 200;
+
+async function noteOpened(tabId) {
+  if (typeof tabId !== "number") return;
+  const { openedTabs } = await chrome.storage.session.get("openedTabs");
+  const ids = (Array.isArray(openedTabs) ? openedTabs : []).filter((id) => id !== tabId);
+  ids.push(tabId);
+  await chrome.storage.session.set({ openedTabs: ids.slice(-OPENED_MAX) });
+}
+
+async function openedTabIds() {
+  const { openedTabs } = await chrome.storage.session.get("openedTabs");
+  return new Set(Array.isArray(openedTabs) ? openedTabs : []);
+}
+
+// One pick per chat (the last few chats), so one chat's pick or page never
+// ends another's.
+const PICKS_MAX = 20;
+
+async function picks() {
+  const { pickedTabs } = await chrome.storage.session.get("pickedTabs");
+  return pickedTabs && typeof pickedTabs === "object" ? pickedTabs : {};
+}
+
+async function pickedTab(mode, chat) {
+  if (!chat) return null;
+  const all = await picks();
+  const picked = all[chat];
+  if (!picked || typeof picked.id !== "number" || picked.window !== mode) return null;
+  const tab = await chrome.tabs.get(picked.id).catch(() => null);
+  if (!tab) await pick(null, mode, chat);
+  return tab;
+}
+
+async function pick(tab, mode, chat) {
+  if (!chat) return;
+  const all = await picks();
+  delete all[chat];
+  if (tab) all[chat] = { id: tab.id, window: mode };
+  const kept = Object.fromEntries(Object.entries(all).slice(-PICKS_MAX));
+  await chrome.storage.session.set({ pickedTabs: kept });
+}
+
+// The tabs open in every browser window: the person's, the one beside the
+// chat and its own (never the Open Executive tab pinned there or Google
+// Messages kept for texts). Each says which window it is in, whether the
+// Executive opened it, and which one its next step works on.
+async function everyTab(working, origins) {
+  const ownId = await ownWindowId();
+  const sideId = await sideWindowId();
+  const opened = await openedTabIds();
+  const wins = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
+  // The window it works in first, then the one they used last.
+  const rank = (w) => (working && w.id === working.windowId ? 0 : w.focused ? 1 : 2);
+  wins.sort((a, b) => rank(a) - rank(b));
+  const tabs = [];
+  for (const win of wins) {
+    const where = win.id === ownId ? "its own" : win.id === sideId ? "beside the chat" : "yours";
+    for (const t of win.tabs || []) {
+      if (win.id === ownId && (t.pinned || onMessages(t.url) || OE.onConnected(t.url, origins))) continue;
+      tabs.push({
+        id: t.id,
+        title: OE.squeeze(t.title, 100),
+        url: OE.squeeze(t.url, 200),
+        active: t.active,
+        window: where,
+        working: !!working && t.id === working.id,
+        opened_by_executive: opened.has(t.id),
+        open_executive: OE.onConnected(t.url, origins),
+      });
+    }
+  }
+  return tabs.slice(0, TABS_MAX);
+}
+
+const TABS_MAX = 80;
 
 // The browser window the person is working in: the one they used last, but
 // never the extension's own (kept minimized for workflows).
@@ -63,6 +149,8 @@ async function newWindowTab(url) {
 // minimized, beside the person's own. While Chrome is open it also keeps an
 // Open Executive tab pinned there (unless they turned that off or closed the
 // window), so a workflow can reach the browser without them opening one.
+// Google Messages, kept for texts, sits there in the "Open Executive" group
+// and, like the pinned tab, is never a page a step works on.
 
 async function ownWindowId() {
   const { ownWindowId: id } = await chrome.storage.session.get("ownWindowId");
@@ -83,8 +171,13 @@ async function ownTab() {
   const id = await ownWindowId();
   if (id === null) return null;
   const origins = await connectedOrigins();
-  const work = (await chrome.tabs.query({ windowId: id })).filter((t) => !t.pinned && !OE.onConnected(t.url, origins));
-  return work.find((t) => t.active) || work[work.length - 1] || null;
+  // Google Messages (kept there for texts, in the group) is never a page to work on.
+  const work = (await chrome.tabs.query({ windowId: id })).filter((t) => !t.pinned && !onMessages(t.url) && !OE.onConnected(t.url, origins));
+  // While a text's press shows Messages there (so no work tab is active),
+  // the page that was showing is still the one a step works on. A tab the
+  // workflow itself made active since wins.
+  const before = pressShowing && pressShowing.windowId === id ? work.find((t) => t.id === pressShowing.tabId) : null;
+  return work.find((t) => t.active) || before || work[work.length - 1] || null;
 }
 
 // ---- Its window beside the chat ----
@@ -216,7 +309,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 chrome.runtime.onStartup.addListener(() => void keepConnected().catch(() => undefined));
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && (changes.origins || changes.stayConnected)) void keepConnected().catch(() => undefined);
+  if ((area === "local" && (changes.origins || changes.stayConnected)) || (area === "managed" && changes.origins)) void keepConnected().catch(() => undefined);
 });
 // Closed by the person: not opened again until Chrome restarts, or they turn
 // "Stay connected" back on.
@@ -225,6 +318,467 @@ chrome.windows.onRemoved.addListener((id) => {
     if (own === id) void chrome.storage.session.set({ ownWindowId: null, ownClosed: true });
   });
 });
+
+// ---- Texts (Google Messages) ----
+//
+// While the person has Texts on in Open Executive (an Open Executive tab's
+// relay says so, ``textsOn``), a Google Messages tab stays open: theirs if
+// they have one, else one it keeps in its own window, in the "Open Executive"
+// tab group so they can find it. texts.js on that
+// page says what it shows, which goes on to Open Executive through an Open
+// Executive tab, signed in as them; a text Open Executive asks to send is
+// typed there.
+
+const MESSAGES = "https://messages.google.com/web/conversations";
+const onMessages = (url) => {
+  try {
+    const u = new URL(String(url || ""));
+    return u.protocol === "https:" && u.hostname === "messages.google.com";
+  } catch {
+    return false;
+  }
+};
+
+async function messagesTab() {
+  const tabs = await chrome.tabs.query({ url: "https://messages.google.com/*" });
+  const { textsTabId } = await chrome.storage.session.get("textsTabId");
+  return tabs.find((t) => t.id === textsTabId) || tabs[0] || null;
+}
+
+async function keepTexts() {
+  const { textsOn } = await chrome.storage.local.get("textsOn");
+  const { textsTabId } = await chrome.storage.session.get("textsTabId");
+  if (textsOn !== true) {
+    // Off: forget what Google Messages showed, so on again is a first look.
+    await chrome.storage.local.remove(["textsSeen", "textsSeen2"]);
+    // Close the tab it opened, never one of theirs.
+    if (typeof textsTabId === "number") {
+      await chrome.tabs.remove(textsTabId).catch(() => undefined);
+      await chrome.storage.session.set({ textsTabId: null });
+    }
+    return null;
+  }
+  const have = await messagesTab();
+  const id = await ownWindowId();
+  if (have) {
+    // Its own tab (the one it opened, or the one in its own window, which an
+    // update forgets) goes in the "Open Executive" group, so the person can
+    // find it and tell what it is. Never one of theirs.
+    if ((have.id === textsTabId || (id !== null && have.windowId === id)) && have.groupId === -1) {
+      if (have.pinned) await chrome.tabs.update(have.id, { pinned: false }).catch(() => undefined);
+      await intoGroup(have).catch(() => undefined);
+      await chrome.storage.session.set({ textsTabId: have.id });
+    }
+    return have;
+  }
+  let tab;
+  if (id !== null) {
+    tab = await chrome.tabs.create({ windowId: id, url: MESSAGES, active: false });
+  } else {
+    // A window of its own only as keepConnected would open one: never once
+    // the person closed it or turned staying connected off, and never into
+    // a Chrome with no windows open.
+    const { stayConnected } = await chrome.storage.local.get("stayConnected");
+    const { ownClosed } = await chrome.storage.session.get("ownClosed");
+    if (stayConnected === false || ownClosed === true || !(await chrome.tabs.query({})).length) return null;
+    const win = await makeOwnWindow(MESSAGES);
+    tab = win.tabs && win.tabs[0];
+  }
+  if (tab) await intoGroup(tab).catch(() => undefined);
+  if (tab) await chrome.storage.session.set({ textsTabId: tab.id });
+  return tab || null;
+}
+
+const TEXTS_ALARM = "oe-keep-texts";
+chrome.alarms.create(TEXTS_ALARM, { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === TEXTS_ALARM) void keepTexts().catch(() => undefined);
+});
+chrome.runtime.onStartup.addListener(() => void keepTexts().catch(() => undefined));
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.textsOn) void keepTexts().catch(() => undefined);
+});
+
+// What Google Messages shows, passed on through a connected Open Executive tab.
+// Whether Texts is on, per connected site (``textsOnBy``), and overall
+// (``textsOn``: on while any of them is on). Two sites, one on and one off,
+// never turn it on and off in turn. One change at a time.
+let textsStateQueue = Promise.resolve();
+function setTextsOn(origin, on, origins) {
+  const run = textsStateQueue.then(async () => {
+    const { textsOnBy, textsOn } = await chrome.storage.local.get(["textsOnBy", "textsOn"]);
+    const by = textsOnBy && typeof textsOnBy === "object" ? { ...textsOnBy } : {};
+    by[origin] = on;
+    for (const known of Object.keys(by)) {
+      if (!origins.includes(known)) delete by[known];
+    }
+    const any = Object.values(by).some((v) => v === true);
+    await chrome.storage.local.set(any === textsOn ? { textsOnBy: by } : { textsOnBy: by, textsOn: any });
+  });
+  textsStateQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function passOnTexts(body) {
+  // Only to sites where Texts is on, and to each of them: one tab per site.
+  const origins = await connectedOrigins();
+  const { textsOnBy } = await chrome.storage.local.get("textsOnBy");
+  const on = new Set(origins.filter((o) => textsOnBy && textsOnBy[o] === true));
+  const tabs = (await chrome.tabs.query({})).filter((t) => OE.onConnected(t.url, origins) && on.has(OE.originOf(t.url)));
+  const took = new Set();
+  for (const tab of tabs) {
+    const origin = OE.originOf(tab.url);
+    if (took.has(origin)) continue;
+    try {
+      const out = await chrome.tabs.sendMessage(tab.id, { type: "texts_post", body });
+      if (out && out.ok) took.add(origin);
+    } catch {
+      // That tab's script isn't there yet: try the site's next tab.
+    }
+  }
+  // Every site with Texts on took them, or they go again next time.
+  // `nobody`: no site tab was open to take them at all.
+  return { ok: on.size > 0 && took.size === on.size, nobody: tabs.length === 0 };
+}
+
+// Send one text in Google Messages: open its conversation (or a new one) in
+// the Google Messages tab and have texts.js type and send it there.
+// One text at a time: every send drives the same Google Messages tab, so a
+// second one waits until the first has gone (or failed).
+let textQueue = Promise.resolve();
+function sendText(send) {
+  const run = textQueue.then(() => sendOneText(send));
+  textQueue = run.catch(() => undefined);
+  return run;
+}
+
+// The Google Messages tab that is live: it runs in one tab at a time and
+// shows "Use here" in the others. Its own tab first, then any other.
+// `allElsewhere`: every tab answered and showed Use here (as after Chrome
+// restarts), the only time a tab may take it over. A tab that didn't
+// answer (open from before an update, loading, frozen) may be the live one.
+// `skipId`: leave that tab out. Right after a tab is opened on a
+// conversation its page may not have drawn Use here yet, so its first
+// answer can't be trusted; the recheck before a take-over skips it and
+// only asks whether some other tab went live.
+async function liveMessagesTab(skipId) {
+  const tabs = (await chrome.tabs.query({ url: "https://messages.google.com/*" })).filter((t) => t.id !== skipId);
+  const { textsTabId } = await chrome.storage.session.get("textsTabId");
+  tabs.sort((a, b) => (b.id === textsTabId) - (a.id === textsTabId));
+  let allElsewhere = tabs.length > 0;
+  for (const t of tabs) {
+    const ping = await chrome.tabs.sendMessage(t.id, { type: "texts_ping" }).catch(() => null);
+    if (ping && ping.ok && !ping.elsewhere) return { tab: t, allElsewhere: false };
+    if (!ping || !ping.ok || ping.elsewhere !== true) allElsewhere = false;
+  }
+  return { tab: null, allElsewhere };
+}
+
+async function sendOneText(send) {
+  const text = typeof send.text === "string" ? send.text : "";
+  const key = typeof send.conversation === "string" ? send.conversation : "";
+  const number = typeof send.number === "string" ? send.number : "";
+  if (!text.trim() || (!key && !number)) return { ok: false, error: "Nothing to send, or no one to send it to." };
+  const kept = await keepTexts();
+  if (!kept) return { ok: false, error: "Google Messages isn't open in Chrome. Nothing went." };
+  // Send where Google Messages is live, so a draft in another tab is never
+  // taken from under the person. Only with no tab live may this one take over.
+  const live = await liveMessagesTab();
+  const tab = live.tab || kept;
+  const url = key ? `${MESSAGES}/${encodeURIComponent(key)}` : `${MESSAGES}/new`;
+  // Google Messages runs in one tab at a time, so this may be the person's
+  // own. Never take it from under a half-typed text of theirs.
+  const { textsTabId } = await chrome.storage.session.get("textsTabId");
+  if (tab.id !== textsTabId) {
+    const busy = await chrome.tabs.sendMessage(tab.id, { type: "texts_busy" }).catch(() => null);
+    if (busy && busy.busy) return { ok: false, error: "They were typing in Google Messages. Nothing went." };
+  }
+  await chrome.tabs.update(tab.id, { url });
+  await waitLoaded(tab.id);
+  // The page script starts after the page loads: ask until it answers.
+  let ready = false;
+  for (let i = 0; i < 20 && !ready; i++) {
+    try {
+      const ping = await chrome.tabs.sendMessage(tab.id, { type: "texts_ping" });
+      ready = Boolean(ping && ping.ok);
+    } catch {
+      // Not there yet.
+    }
+    if (!ready) await new Promise((ok) => setTimeout(ok, 500));
+  }
+  // Nothing was handed over, so nothing can have gone.
+  if (!ready) return { ok: false, error: "Google Messages didn't load. Nothing went." };
+  try {
+    pressing = { tabId: tab.id, conversation: key };
+    const out = await chrome.tabs.sendMessage(tab.id, { type: "texts_send_here", conversation: key, number, text, mayTakeOver: live.allElsewhere && !(await liveMessagesTab(tab.id)).tab });
+    return out && typeof out === "object" ? out : { ok: false, unsure: true, error: "Google Messages didn't answer" };
+  } catch {
+    // Handed over, then no answer: it may have gone.
+    return { ok: false, unsure: true, error: "Google Messages stopped answering while sending" };
+  } finally {
+    pressing = null;
+  }
+}
+
+// Google Messages sends only on a real press: a click a page script makes
+// (element.click(), dispatched mouse or key events) is ignored and the text
+// stays in the box. So the press goes through Chrome's own input, by
+// attaching to that one tab for the click and detaching straight after.
+// Only the tab a send was handed to, only while that send runs, and only on
+// the conversation it was handed (or a new one for a number).
+let pressing = null;
+// The tab a press moved from, while Messages shows in its place.
+let pressShowing = null;
+// Any other tab made active in that window (the person, or a workflow step)
+// ends it, so a step never goes back to a page left long ago.
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  if (pressShowing && pressShowing.windowId === windowId && tabId !== pressShowing.messagesId) pressShowing = null;
+});
+
+// Its own window, kept minimized, is shown for a press or an away
+// screenshot. Each holds it while it works; only the last to let go puts it
+// back down, and only if one of them brought it up.
+const shownFor = new Map();
+function holdShown(windowId, wasMinimized) {
+  const held = shownFor.get(windowId) || { count: 0, minimize: false };
+  held.count += 1;
+  if (wasMinimized) held.minimize = true;
+  shownFor.set(windowId, held);
+}
+function releaseShown(windowId) {
+  const held = shownFor.get(windowId);
+  if (!held) return false;
+  held.count -= 1;
+  if (held.count > 0) return false;
+  shownFor.delete(windowId);
+  return held.minimize;
+}
+
+// Attaching shows Chrome's "is debugging this browser" bar, which makes the
+// page shorter and moves the compose bar up. So the Send button is found
+// again once attached, after the page has settled, and the click goes where
+// it is then. Same order as SEND in texts.js: the first selector with a
+// button on screen, and only an enabled one.
+const SEND_SPOT = `(() => {
+  const box = document.querySelector('[data-e2e-message-input-box], mws-message-compose textarea, mws-message-compose [contenteditable="true"]');
+  const full = Boolean(box && String(box.value !== undefined && box.tagName === "TEXTAREA" ? box.value : box.textContent || "").trim());
+  for (const sel of ["[data-e2e-send-text-button]", "mws-message-send-button button", 'button[aria-label^="Send" i]']) {
+    const shown = [...document.querySelectorAll(sel)].filter((b) => b.getClientRects().length > 0);
+    if (!shown.length) continue;
+    const b = shown.find((x) => !x.disabled);
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const under = document.elementFromPoint(x, y);
+    return { x, y, h: innerHeight, hit: Boolean(under && (under === b || b.contains(under))), full, at: location.origin + location.pathname };
+  }
+  return null;
+})()`;
+
+async function readSpot(target) {
+  const got = await chrome.debugger.sendCommand(target, "Runtime.evaluate", { expression: SEND_SPOT, returnByValue: true }).catch(() => null);
+  return got && got.result ? got.result.value || null : null;
+}
+
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+// Where to press, once the page has stopped moving. Attaching makes Chrome
+// show its "debugging" bar, which shrinks the page a moment later and moves
+// the Send button up: pressing where it was misses it. So wait for the page
+// to get shorter (or ~2.5 s, when no bar comes), then for three equal
+// readings with the button really under that spot. The page it reads is
+// checked in the same reading as the spot it clicks: if the person opened
+// another conversation meanwhile, nothing is pressed.
+async function sendSpot(target, at, settle = true) {
+  const start = await readSpot(target);
+  if (!start || start.at !== at) return null;
+  if (settle) {
+    for (let i = 0; i < 25; i++) {
+      await pause(100);
+      const now = await readSpot(target);
+      if (now && now.at !== at) return null;
+      if (now && now.h < start.h) break;
+    }
+  }
+  let last = null;
+  let same = 0;
+  for (let i = 0; i < 20; i++) {
+    const spot = await readSpot(target);
+    if (spot && spot.at !== at) return null;
+    same = spot && spot.hit && last && spot.x === last.x && spot.y === last.y && spot.h === last.h ? same + 1 : 0;
+    if (same >= 2) return spot;
+    last = spot;
+    await pause(150);
+  }
+  return null;
+}
+
+async function pressAt(target, spot) {
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type,
+      x: spot.x,
+      y: spot.y,
+      button: type === "mouseMoved" ? "none" : "left",
+      buttons: type === "mousePressed" ? 1 : 0,
+      clickCount: type === "mouseMoved" ? 0 : 1,
+      pointerType: "mouse",
+    });
+  }
+}
+
+// Chrome only delivers a press to a page that is on screen. Google Messages
+// sits in a background tab of the extension's own window, which is kept
+// minimized: there the press goes nowhere, though the button is found. So
+// for the press the window is shown (never focused, so what the person types
+// stays in their own window) with the tab showing, then put back the way it
+// was. If the person went to it meanwhile (its window took the focus), it is
+// left where they are.
+async function showForPress(tab, target) {
+  const win = await chrome.windows.get(tab.windowId, { populate: true }).catch(() => null);
+  if (!win) return null;
+  const shown = (win.tabs || []).find((t) => t.active) || null;
+  const back = { windowId: win.id, minimized: win.state === "minimized", tabId: shown && shown.id !== tab.id ? shown.id : null, focused: win.focused, focusedId: null };
+  if (!back.focused) holdShown(win.id, back.minimized);
+  // Whatever step fails, what was changed is still put back.
+  try {
+    if (back.minimized) await chrome.windows.update(win.id, { state: "normal", focused: false });
+    if (back.tabId !== null) {
+      pressShowing = { windowId: win.id, tabId: back.tabId, messagesId: tab.id };
+      await chrome.tabs.update(tab.id, { active: true });
+      // In a window the person is typing in, their keys would now go to the
+      // box holding the text: take the focus off it straight away.
+      await chrome.debugger.sendCommand(target, "Runtime.evaluate", { expression: UNFOCUS }).catch(() => null);
+    }
+    await pause(400);
+  } catch {
+    // Put back by the caller.
+  }
+  return back;
+}
+
+const UNFOCUS = `(() => { const a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); })()`;
+
+// Only when the press didn't go from behind their windows: the window comes
+// in front for that one press, with its focused field blurred so nothing
+// typed elsewhere reaches the box, and the focus goes straight back after it.
+async function focusForPress(back, target) {
+  const [before] = (await chrome.windows.getAll({ windowTypes: ["normal"] })).filter((w) => w.focused);
+  // Only from another Chrome window, which the focus can go back to: never
+  // from another app, which it could not.
+  if (!before || before.id === back.windowId) return false;
+  back.focusedId = before.id;
+  back.tookFocus = true;
+  // Keys they were typing elsewhere must not reach the box holding the text:
+  // blurred before the window takes the focus, and again after in case the
+  // page put it back.
+  await chrome.debugger.sendCommand(target, "Runtime.evaluate", { expression: UNFOCUS }).catch(() => null);
+  await chrome.windows.update(back.windowId, { focused: true });
+  await chrome.debugger.sendCommand(target, "Runtime.evaluate", { expression: UNFOCUS }).catch(() => null);
+  await pause(200);
+  return true;
+}
+
+async function putBack(tab, back) {
+  if (!back || back.done) return;
+  back.done = true;
+  if (back.focused) {
+    pressShowing = null;
+    // Their own window, in front: only their tab comes back, and only if
+    // Messages is still the one showing (they didn't move on themselves).
+    const now = await chrome.tabs.get(tab.id).catch(() => null);
+    if (back.tabId !== null && now && now.active) await chrome.tabs.update(back.tabId, { active: true }).catch(() => undefined);
+    return;
+  }
+  const minimize = releaseShown(back.windowId);
+  const win = await chrome.windows.get(back.windowId).catch(() => null);
+  // The person went to it meanwhile: leave it where they are. While
+  // Messages still shows there, a workflow step keeps to the page that was
+  // showing (pressShowing stays until another tab is made active).
+  if (!win || (win.focused && !back.tookFocus)) return;
+  pressShowing = null;
+  // A tab made active since (a workflow's step) stays: only Messages, still showing, gives way.
+  const shown = await chrome.tabs.get(tab.id).catch(() => null);
+  if (back.tabId !== null && shown && shown.active) await chrome.tabs.update(back.tabId, { active: true }).catch(() => undefined);
+  // Down again only if no away screenshot still needs it up.
+  if (minimize) await chrome.windows.update(back.windowId, { state: "minimized" }).catch(() => undefined);
+  if (back.focusedId !== null) await chrome.windows.update(back.focusedId, { focused: true }).catch(() => undefined);
+}
+
+// The words still in the box for ~3 s, reading after reading: the press
+// never landed (a send clears the box), not a send that is slow to clear it.
+async function staysFull(target, at) {
+  for (let i = 0; i < 10; i++) {
+    await pause(300);
+    const now = await readSpot(target);
+    if (!now || now.at !== at || !now.full) return false;
+  }
+  return true;
+}
+
+async function pressInTab(tab, x, y) {
+  if (!tab || !pressing || tab.id !== pressing.tabId) return { ok: false };
+  const conversation = pressing.conversation;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 10000 || y > 10000) return { ok: false };
+  const now = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!now || !onMessages(now.url)) return { ok: false };
+  const at = String(now.url).split(/[?#]/)[0];
+  if (conversation && !at.endsWith(`/${encodeURIComponent(conversation)}`)) return { ok: false };
+  // A new number has no conversation to match: it must still be on the one
+  // the send opened, the page it was on when it asked for the press.
+  if (!conversation && !/\/web\/conversations\/(?!new$)[^/]+$/.test(at)) return { ok: false };
+  const target = { tabId: tab.id };
+  try {
+    await chrome.debugger.attach(target, "1.3");
+  } catch {
+    return { ok: false };
+  }
+  const back = await showForPress(now, target).catch(() => null);
+  // Once the press has started it may have gone, even if a step after fails.
+  let started = false;
+  try {
+    const spot = await sendSpot(target, at);
+    if (!spot) return { ok: false };
+    started = true;
+    await pressAt(target, spot);
+    // Missed anyway (the page moved under the press): the words are still
+    // in the box and the button is somewhere else now. Press once more
+    // there. Never when the box emptied, which is what a send does, so a
+    // text that went is never sent twice.
+    await pause(1500);
+    let after = await readSpot(target);
+    if (after && after.at === at && after.full && (after.x !== spot.x || after.y !== spot.y) && (await staysFull(target, at))) {
+      const again = await sendSpot(target, at, false);
+      if (again && again.full) await pressAt(target, again);
+      await pause(1500);
+      after = await readSpot(target);
+    }
+    // Still in the box: a window behind the person's own may not take a
+    // press. Once, it comes in front for the press alone, and the focus goes
+    // straight back, so nothing they type lands in the box.
+    // The spot is found before the focus is taken, and the focus is held
+    // only for the press, with the box unfocused.
+    // A send that is only slow to clear the box must never get a second
+    // press: the words must stay put for ~3 s first.
+    if (back && !back.focused && after && after.at === at && after.full && (await staysFull(target, at))) {
+      const last = await sendSpot(target, at, false);
+      if (last && last.full) {
+        if (await focusForPress(back, target)) {
+          const check = await readSpot(target);
+          if (check && check.at === at && check.full && check.x === last.x && check.y === last.y) await pressAt(target, check);
+          await putBack(now, back);
+        }
+      }
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, maybe: started };
+  } finally {
+    await chrome.debugger.detach(target).catch(() => undefined);
+    await putBack(now, back).catch(() => undefined);
+  }
+}
 
 function waitLoaded(tabId, ms = 20000) {
   return new Promise((done) => {
@@ -321,16 +875,22 @@ async function stillShown(tab) {
 // just for the capture, then minimized again.
 async function ownScreenshot(tab, view) {
   const win = await chrome.windows.get(tab.windowId).catch(() => null);
-  if (!win || win.state !== "minimized") return await screenshot(tab, view);
-  await chrome.windows.update(win.id, { state: "normal", focused: false });
+  // Up already for a press: held too, so the press can't put it down mid-capture.
+  if (!win || (win.state !== "minimized" && !shownFor.has(win.id))) return await screenshot(tab, view);
+  const lifted = win.state === "minimized";
+  holdShown(win.id, lifted);
+  if (lifted) await chrome.windows.update(win.id, { state: "normal", focused: false });
   try {
-    await new Promise((done) => setTimeout(done, 400));
+    if (lifted) await new Promise((done) => setTimeout(done, 400));
     return await screenshot(tab, view);
   } finally {
-    // Put it back only if the person didn't open it meanwhile.
-    const now = await chrome.windows.get(win.id).catch(() => null);
-    if (now && now.state === "normal" && !now.focused) {
-      await chrome.windows.update(win.id, { state: "minimized" }).catch(() => undefined);
+    // Put it back only if nothing else still needs it up and the person
+    // didn't open it meanwhile.
+    if (releaseShown(win.id)) {
+      const now = await chrome.windows.get(win.id).catch(() => null);
+      if (now && now.state === "normal" && !now.focused) {
+        await chrome.windows.update(win.id, { state: "minimized" }).catch(() => undefined);
+      }
     }
   }
 }
@@ -403,7 +963,7 @@ const NOT_HERE =
   "That's Open Executive itself: there I can open pages (browser_show_page), look and point things out, but they press its buttons and type there. Point to what to press.";
 
 // Steps that only read or show, so they may run on Open Executive itself.
-const SHOWS = new Set(["look", "scroll", "point"]);
+const SHOWS = new Set(["look", "scroll", "point", "fields"]);
 
 // Open an Open Executive page in the Open Executive tab the person is
 // working in, in the page (so it never reloads). Whichever of their
@@ -454,12 +1014,12 @@ async function saveHandovers(all) {
   await chrome.storage.session.set({ handovers: all });
 }
 
-async function handOver(args, relayTab, own, side, origins) {
+async function handOver(args, relayTab, own, side, origins, chat = "") {
   const id = String(args.id || "").slice(0, 64);
   const need = OE.squeeze(String(args.need || ""), 140);
   if (!/^[0-9a-f]{8,64}$/.test(id) || !need) return { ok: false, error: "Say what they need to do." };
   if (!relayTab) return { ok: false, error: "The Open Executive tab isn't open." };
-  const tab = await targetTab(own, side);
+  const tab = await targetTab(own, side, chat);
   if (!tab) return { ok: false, error: "No page is open to hand over. Open it first." };
   if (OE.onConnected(tab.url, origins)) {
     return { ok: false, error: "That's Open Executive itself: tell them in chat what to do there." };
@@ -565,14 +1125,20 @@ async function run(step, relayTab, late = { on: false }) {
   const origins = await connectedOrigins();
   const own = args.window === "own";
   const side = !own && args.window === "side";
+  // The chat a step comes from (never set on a workflow's): a tab picked in
+  // another window is only for that chat's steps.
+  const chat = typeof args.chat === "string" ? args.chat.slice(0, 100) : "";
   const NO_PAGE = "Nothing is open in its own window yet. Open a page first (browser_open_tab).";
-  if (action === "hand_over") return await handOver(args, relayTab, own, side, origins);
+  if (action === "hand_over") return await handOver(args, relayTab, own, side, origins, chat);
   if (action === "hand_over_end") return await endHandover(String(args.id || ""));
   if (action === "tabs") {
-    const tab = await targetTab(own, side);
+    const tab = await targetTab(own, side, chat);
+    // From a chat: every window, so a page it opened (or one they point to)
+    // is found after they moved to another window.
+    if (args.every_window === true) return { ok: true, tabs: await everyTab(tab, origins) };
     if (!tab) return { ok: false, error: own ? NO_PAGE : "No browser window is open." };
     let tabs = await chrome.tabs.query({ windowId: tab.windowId });
-    if (own) tabs = tabs.filter((t) => !t.pinned && !OE.onConnected(t.url, origins));
+    if (own) tabs = tabs.filter((t) => !t.pinned && !onMessages(t.url) && !OE.onConnected(t.url, origins));
     return {
       ok: true,
       tabs: tabs.map((t) => ({
@@ -587,14 +1153,32 @@ async function run(step, relayTab, late = { on: false }) {
   if (action === "switch_tab") {
     const tab = await chrome.tabs.get(Number(args.tab_id)).catch(() => null);
     if (!tab) return { ok: false, error: "No tab with that id. List the tabs again." };
+    const ownId = await ownWindowId();
+    if (tab.windowId === ownId && (tab.pinned || onMessages(tab.url))) {
+      return { ok: false, error: "No tab with that id. List the tabs again." };
+    }
     if (own) {
-      // Only its own window's tabs, and the person's view stays where it is.
-      if (tab.windowId !== (await ownWindowId()) || tab.pinned) {
-        return { ok: false, error: "No tab with that id. List the tabs again." };
+      // The person's view stays where it is.
+      if (tab.windowId !== ownId) {
+        // Only a chat's step reaches their windows (a workflow keeps to its own).
+        if (args.every_window !== true || !chat) return { ok: false, error: "No tab with that id. List the tabs again." };
+        await pick(tab, "own", chat);
+        // In front in its window (never focused), so a look can show it.
+        await chrome.tabs.update(tab.id, { active: true });
+        return { ok: true, done: true, url: tab.url, title: tab.title };
       }
+      await pick(null, "", chat);
       await chrome.tabs.update(tab.id, { active: true });
       return { ok: true, done: true, url: tab.url, title: tab.title };
     }
+    if (side && tab.windowId !== (await sideWindowId())) {
+      // A tab in another window: the next steps go there, and the chat
+      // keeps the focus.
+      await pick(tab, "side", chat);
+      await chrome.tabs.update(tab.id, { active: true });
+      return { ok: true, done: true, url: tab.url, title: tab.title };
+    }
+    await pick(null, "", chat);
     await chrome.tabs.update(tab.id, { active: true });
     // In the window beside the chat, the chat keeps the focus.
     if (!(side && tab.windowId === (await sideWindowId()))) await chrome.windows.update(tab.windowId, { focused: true });
@@ -604,6 +1188,7 @@ async function run(step, relayTab, late = { on: false }) {
     if (own) return { ok: false, error: "Open Executive's own pages can't be opened in its own window." };
     return await showPage(relayTab, args.path, args.new_window === true);
   }
+  if (action === "open_tab" || action === "navigate") await pick(null, "", chat);
   if (own && (action === "open_tab" || action === "navigate")) {
     if (!OE.openableUrl(args.url) || OE.onConnected(args.url, origins)) {
       return { ok: false, error: "That address can't be opened from here." };
@@ -626,6 +1211,7 @@ async function run(step, relayTab, late = { on: false }) {
       await chrome.tabs.update(current.id, { url: args.url.trim() });
       tabId = current.id;
     }
+    await noteOpened(tabId);
     await waitLoaded(tabId);
     const tab = await chrome.tabs.get(tabId);
     return { ok: true, done: true, url: tab.url, title: tab.title };
@@ -658,6 +1244,7 @@ async function run(step, relayTab, late = { on: false }) {
         await chrome.tabs.update(there.id, { url: args.url.trim() });
         return there.id;
       });
+      await noteOpened(tabId);
       await waitLoaded(tabId);
       const tab = await chrome.tabs.get(tabId);
       return { ok: true, done: true, url: tab.url, title: tab.title };
@@ -677,11 +1264,12 @@ async function run(step, relayTab, late = { on: false }) {
       await chrome.tabs.update(current.id, { url: args.url.trim() });
       tabId = current.id;
     }
+    await noteOpened(tabId);
     await waitLoaded(tabId);
     const tab = await chrome.tabs.get(tabId);
     return { ok: true, done: true, url: tab.url, title: tab.title };
   }
-  const tab = await targetTab(own, side);
+  const tab = await targetTab(own, side, chat);
   if (!tab) return { ok: false, error: own ? NO_PAGE : "No browser window is open." };
   if (OE.onConnected(tab.url, origins)) {
     // Only its own site, the one asking: never another connected company's.
@@ -716,7 +1304,7 @@ async function run(step, relayTab, late = { on: false }) {
       return stop;
     }
   }
-  if (action !== "look" && action !== "point") {
+  if (action !== "look" && action !== "point" && action !== "fields") {
     // Anything that can move or change the page makes the last screenshot
     // stale: a click on it needs a new look first.
     await shotsRestored;
@@ -729,7 +1317,10 @@ async function run(step, relayTab, late = { on: false }) {
   if (!out || typeof out !== "object") return { ok: false, error: "The page didn't answer. Look again." };
   if (action === "look" && out.ok) {
     // What is on screen, beside the text: never stops the look.
-    const shot = await (own && args.shot === true ? ownScreenshot(tab, out.view) : screenshot(tab, out.view)).catch(
+    // A tab picked in another window may be in a minimized one (its own,
+    // or theirs): lifted just for the capture, as for an ask from away.
+    const lift = (own && args.shot === true) || (side && tab.windowId !== (await sideWindowId()));
+    const shot = await (lift ? ownScreenshot(tab, out.view) : screenshot(tab, out.view)).catch(
       () => null,
     );
     if (shot) out.screenshot = shot;
@@ -776,6 +1367,56 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         return { ok: false, error: `The browser couldn't do that (${String(e && e.message ? e.message : e).slice(0, 120)}).` };
       }
     })().then(reply);
+    return true;
+  }
+  if (msg.type === "texts_state") {
+    // Each connected Open Executive site says whether Texts is on there.
+    (async () => {
+      const origins = await connectedOrigins();
+      const url = sender.url || (sender.tab && sender.tab.url);
+      if (!sender.tab || !OE.onConnected(url, origins)) return { ok: false };
+      await setTextsOn(OE.originOf(url), msg.on === true, origins);
+      return { ok: true };
+    })().then(reply, () => reply({ ok: false }));
+    return true;
+  }
+  if (msg.type === "texts_press") {
+    // Only the Google Messages tab a send is running in asks for its press.
+    if (!sender.tab || !onMessages(sender.url || sender.tab.url)) return false;
+    pressInTab(sender.tab, Number(msg.x), Number(msg.y))
+      .then(reply, () => reply({ ok: false }));
+    return true;
+  }
+  if (msg.type === "texts_seen") {
+    // Only the Google Messages page says what Google Messages shows.
+    if (!sender.tab || !onMessages(sender.url || sender.tab.url)) return false;
+    const away = msg.elsewhere === true;
+    const body = {
+      paired: !away && msg.paired === true,
+      items: !away && Array.isArray(msg.items) ? msg.items.slice(0, 100) : [],
+    };
+    // Nothing leaves the browser while Texts is off. A tab showing Use here
+    // speaks only when no tab here is live, so it never undoes a live one.
+    chrome.storage.local
+      .get("textsOn")
+      .then(async (got) => {
+        if (got.textsOn !== true) return { ok: false, off: true };
+        if (away && (await liveMessagesTab()).tab) return { ok: true };
+        return passOnTexts(body);
+      })
+      .then(reply, () => reply({ ok: false }));
+    return true;
+  }
+  if (msg.type === "text_send") {
+    // Only a connected Open Executive tab hands out texts to send.
+    (async () => {
+      const origins = await connectedOrigins();
+      if (!sender.tab || !OE.onConnected(sender.url || sender.tab.url, origins)) {
+        return { ok: false, error: "Not from a connected Open Executive site." };
+      }
+      if (Date.now() < stoppedUntil) return { ok: false, error: "The person pressed Stop in their browser." };
+      return await sendText(msg.send || {});
+    })().then(reply, (e) => reply({ ok: false, error: String(e && e.message ? e.message : e).slice(0, 200) }));
     return true;
   }
   if (msg.type === "handover") {

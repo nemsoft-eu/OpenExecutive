@@ -284,8 +284,9 @@ OUR_OWN = {
     "held step": json.dumps({
         "status": "waiting_for_approval",
         "message": (
-            "Not done yet: it's on an Approve card for them (in this chat, on Today and in their chat app), "
-            "because it emails someone new. Tapping Approve does exactly this. Tell them in one line it's "
+            "Not done yet: it's on a card for their OK (in this chat, on Today and in their chat app), "
+            "because it emails someone new. A yes on the card does exactly this: its button says the step "
+            "(Send, Call) or Do it, never Approve. Tell them in one line it's "
             "waiting for their tap. Do not retry or work around it."
         ),
     }),
@@ -297,7 +298,7 @@ OUR_OWN = {
     )}),
     "teammate's mail": "This email involves another teammate and is their own mail with the Executive, so it "
     "is private to them. Say so plainly and suggest asking them directly; don't guess what it says.",
-    "calendar off": json.dumps({"status": "calendar_off", "error": "Read your calendar is off. They can turn it on in Delegate → As you."}),
+    "calendar off": json.dumps({"status": "calendar_off", "error": "Read your calendar is off. They can turn it on in Handled → Your email."}),
     "own footer": "Thanks, attached.\n--\nOE is an AI assistant working for Example Labs. To reach a person, "
     "reply and ask, or write to owner@example.com.",
     "synced heading": (
@@ -313,7 +314,7 @@ OUR_OWN = {
     )}),
 }
 _OWN_PHRASES = (
-    "Not written by the principal", "Tapping Approve", "Tell them in one line", "Look it up in the source",
+    "Not written by the principal", "A yes on the card", "Tell them in one line", "Look it up in the source",
     "Leads from earlier chats", "Say so plainly", "They can turn it on", "is an AI assistant working for",
     "To reach a person", "open the file live", "put that on an approval card",
 )
