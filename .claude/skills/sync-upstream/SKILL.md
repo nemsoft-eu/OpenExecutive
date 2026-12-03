@@ -189,6 +189,9 @@ Each is one grep; all must be present, and the named tests must pass.
 | `SEARXNG_URL` client-side `web_search` | `config.py`, `orchestrator/searxng_search.py` | `test_searxng_search.py`, `test_client_tool_loop.py` |
 | `to_specialist_block` profile digest | `memory/company_profile.py` | `test_executive_conversation_context_wiring.py` |
 | `routing_anomaly` attached to its turn | `orchestrator/router.py` | `test_audit_route.py` |
+| `_shared_secret_gate` sets `request.state.shared_secret_ok = True` after the hmac check (read by `post_progress_update` via `mcp_server.SHARED_SECRET_OK`) | `api/main.py` | `test_mcp_server.py::test_with_a_shared_secret_the_gate_must_have_passed_the_request` |
+| `_since_written` calls `mailbox_ready(..., on_its_own=False)`, so an approved send from the Executive does not need the inbox watcher | `delegation/send_from.py` | `test_delegation_send_from.py::test_a_tap_from_the_executive_sends_with_the_inbox_watcher_off` |
+| `render_for_reflection` passes `principal_reader` only when `len(active_principals()) <= 1`, so a co-founder's private tasks never reach a shared reflection | `attunement/open_loops.py` | `test_tasks.py::test_the_reflection_keeps_no_private_task_with_two_principals` |
 
 ## Step 7 — gate
 
