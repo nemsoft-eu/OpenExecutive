@@ -92,7 +92,9 @@ export const APP_ROUTES = [
   "shared",
   "signin",
   "skills",
+  "take-on",
   "tasks",
+  "texts",
   "today",
   "watchlist",
 ] as const;

@@ -402,7 +402,7 @@ async def test_legacy_marker_on_unsaved_item_does_not_rebaseline_forever(
     """An item with no id cannot have its marker cleared, so it must be
     compared normally — otherwise it would re-baseline on every poll and
     never report a change."""
-    holder = SimpleNamespace(body=b"<html><body>v1</body></html>", calls=0)
+    holder = SimpleNamespace(body=b"<html><body>Old plan</body></html>", calls=0)
     _install_httpx(monkeypatch, holder)
     item = WatchlistItem(
         id=None, slug="page-noid", signal_type="page_watch",
@@ -410,7 +410,7 @@ async def test_legacy_marker_on_unsaved_item_does_not_rebaseline_forever(
     )
     src = PageWatchSource()
     assert await src.poll(item, db_path=db) == []             # first baseline
-    holder.body = b"<html><body>v2</body></html>"
+    holder.body = b"<html><body>New plan</body></html>"
     assert len(await src.poll(item, db_path=db)) == 1         # change reported
 
 
@@ -526,3 +526,43 @@ def test_headline_text_loses_planted_links_and_addresses() -> None:
     [link] = extract_headline_links(body, "https://news.example/")
     assert "evil.example" not in link["text"]
     assert link["url"] == "https://news.example/a"
+
+
+@pytest.mark.asyncio
+async def test_a_count_that_grows_a_little_each_check_is_told_once_it_grew_a_lot(
+    db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each small step is a tick, but the steps add up: the page is compared
+    with the text last reported, not the one seen a check ago."""
+    page = _Page(b"<body>We have 40 open roles</body>")
+    _install(monkeypatch, page)
+    src = PageWatchSource()
+    item = _make_item(target="https://acme.example/careers")
+    await src.poll(item, db_path=db)  # baseline
+
+    page.body = b"<body>We have 48 open roles</body>"
+    assert await src.poll(item, db_path=db) == []  # 40 -> 48: a tick
+    assert await src.poll(item, db_path=db) == []  # same page: no change
+    page.body = b"<body>We have 58 open roles</body>"
+    signals = await src.poll(item, db_path=db)  # 40 -> 58: news
+    assert len(signals) == 1
+    assert "40" in signals[0].raw_payload["summary"] and "58" in signals[0].raw_payload["summary"]
+    # Now the baseline is the reported page.
+    page.body = b"<body>We have 60 open roles</body>"
+    assert await src.poll(item, db_path=db) == []
+
+
+@pytest.mark.asyncio
+async def test_a_count_back_where_it_was_is_no_change(
+    db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = _Page(b"<body>3 people viewing</body>")
+    _install(monkeypatch, page)
+    src = PageWatchSource()
+    item = _make_item(target="https://acme.example/listing")
+    await src.poll(item, db_path=db)  # baseline
+    page.body = b"<body>4 people viewing</body>"
+    assert await src.poll(item, db_path=db) == []
+    page.body = b"<body>3 people viewing</body>"
+    assert await src.poll(item, db_path=db) == []
+    assert await src.poll(item, db_path=db) == []

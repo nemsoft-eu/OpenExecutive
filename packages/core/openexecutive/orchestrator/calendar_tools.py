@@ -522,6 +522,7 @@ async def _schedule_post_meeting_followup(
         intent_text=intent,
         kind="ad_hoc",
         scope_key=scope_key,
+        title=f"Ask {target_name} for a recap of {title}",
     )
     logger.info(
         "calendar_tools: scheduled post-meeting recap follow-up via %s at %s "
@@ -580,7 +581,7 @@ def _propose_via_decision_alert(
             source=DECISION_ALERT_SOURCE,
             external_id=external_id,
             severity=severity,
-            headline=f"Approve meeting: {title}"[:160],
+            headline=f"Meeting to book: {title}"[:160],
             body=body,
             suggested_action=f'Book "{title}" for {start}.',
             topic_tags=[
@@ -605,7 +606,7 @@ def _propose_via_decision_alert(
 # it should point there, not send them to the briefing.
 _CARD_HERE = (
     "The approval card is shown right here in the chat, under your reply, and "
-    "also on the briefing. The booking happens when they tap Approve on it; "
+    "also on the briefing. The booking happens when they tap Book it on it; "
     "nothing in the chat books it."
 )
 

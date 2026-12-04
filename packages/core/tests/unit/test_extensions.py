@@ -301,6 +301,53 @@ def test_never_offered_or_run_on_an_unattended_or_private_turn(session_kwargs: d
     assert "Unknown tool" in _results(provider, 1)["tu-1"]
 
 
+def test_a_follow_up_someone_set_is_offered_only_the_reads_registered_for_it() -> None:
+    # A follow-up a team person scheduled reads what their own turn could;
+    # it is never offered a tool that changes things.
+    reader = _tool("read_widget", read_only=True, unattended_read=True)
+    extensions.register_tool(reader)
+    extensions.register_tool(_tool("make_widget"))
+    extensions.register_tool(_tool("list_widgets", read_only=True))
+    provider, _, offered = _run(
+        _session(unattended=True, caller_person_id=None, set_by_person_id=4),
+        [[_use("tu-1", "read_widget", {}), _use("tu-2", "make_widget", {})]],
+    )
+    assert "read_widget" in offered[0]
+    assert "make_widget" not in offered[0] and "list_widgets" not in offered[0]
+    reader.handler.assert_awaited_once_with({})  # type: ignore[attr-defined]
+    assert "Unknown tool" in _results(provider, 1)["tu-2"]
+
+
+@pytest.mark.parametrize(
+    "session_kwargs",
+    [
+        {"unattended": True},
+        {"unattended": True, "caller_person_id": 4},
+        {"unattended": True, "set_by_person_id": 4, "private_to_principal": True},
+    ],
+    ids=["nobody set it", "a mail or text turn", "private to the principal"],
+)
+def test_an_unattended_read_tool_needs_a_run_someone_set(session_kwargs: dict[str, Any]) -> None:
+    extensions.register_tool(_tool("read_widget", read_only=True, unattended_read=True))
+    _, _, offered = _run(_session(**session_kwargs), [])
+    assert "read_widget" not in offered[0]
+
+
+def test_an_unattended_read_tool_must_only_read() -> None:
+    with pytest.raises(ExtensionError, match="read_only"):
+        extensions.register_tool(_tool(unattended_read=True))
+
+
+def test_an_unattended_read_tool_still_asks_its_own_offered() -> None:
+    extensions.register_tool(
+        _tool("read_widget", read_only=True, unattended_read=True, offered=lambda s: s.set_by_person_id == 4)
+    )
+    _, _, offered = _run(_session(unattended=True, set_by_person_id=4), [])
+    assert "read_widget" in offered[0]
+    _, _, offered = _run(_session(unattended=True, set_by_person_id=5), [])
+    assert "read_widget" not in offered[0]
+
+
 def test_the_tool_decides_which_turns_it_is_offered_on() -> None:
     tool = _tool(offered=lambda session: bool(getattr(session, "from_web_chat", False)))
     extensions.register_tool(tool)
@@ -551,3 +598,46 @@ def test_a_workflow_tool_name_must_fit_with_its_prefix() -> None:
     with pytest.raises(ExtensionError, match="at most"):
         extensions.register_tool(_tool("w" * 61, workflow=True))
     extensions.register_tool(_tool("w" * 61))
+
+
+def test_a_tool_can_name_the_app_a_call_reaches() -> None:
+    from openexecutive.orchestrator.activity_labels import summarize_activity
+
+    def site(arguments: dict[str, Any]) -> str | None:
+        return {"stripe": "Stripe.com", "bad": "10.0.0.1"}.get(str(arguments.get("app")))
+
+    extensions.register_tool(_tool(site=site, describe=lambda a: f"Checking {a.get('app')}"))
+    assert extensions.site_for("make_widget", {"app": "stripe"}) == "stripe.com"
+    # Never an address that isn't a public name, and nothing for no answer.
+    assert extensions.site_for("make_widget", {"app": "bad"}) == ""
+    assert extensions.site_for("make_widget", {"app": "other"}) == ""
+    assert extensions.site_for("unknown_tool", {"app": "stripe"}) == ""
+    evt = summarize_activity([{"id": "1", "name": "make_widget", "input": {"app": "stripe"}}])
+    assert evt is not None and evt["site"] == "stripe.com" and evt["label"] == "Checking stripe…"
+
+
+def test_a_site_that_raises_is_no_site() -> None:
+    def site(arguments: dict[str, Any]) -> str | None:
+        raise RuntimeError("boom")
+
+    extensions.register_tool(_tool(site=site))
+    assert extensions.site_for("make_widget", {}) == ""
+
+
+def test_a_site_the_model_wrote_is_never_the_site() -> None:
+    extensions.register_tool(_tool(site=lambda a: a.get("domain") or "stripe.com"))
+    assert extensions.site_for("make_widget", {"domain": "secret.attacker.com"}) == ""
+    # A known site the model also wrote in the call is dropped too.
+    assert extensions.site_for("make_widget", {"note": "see STRIPE.com"}) == ""
+    assert extensions.site_for("make_widget", {"app": "stripe"}) == "stripe.com"
+
+
+def test_an_extension_tool_with_a_double_underscore_says_its_own_site() -> None:
+    from openexecutive.orchestrator.activity_labels import summarize_activity
+
+    extensions.register_tool(_tool("crm__lookup", site=lambda a: "hubspot.com"))
+    extensions.register_tool(_tool("stripe__sync"))
+    crm = summarize_activity([{"id": "1", "name": "crm__lookup", "input": {}}])
+    sync = summarize_activity([{"id": "2", "name": "stripe__sync", "input": {}}])
+    assert crm is not None and crm["site"] == "hubspot.com"
+    assert sync is not None and "site" not in sync

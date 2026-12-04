@@ -84,6 +84,8 @@ ACCESS: dict[str, tuple[str, str]] = {
     "send_slack_dm": (USE, "Slack direct message"),
     "send_discord_dm": (USE, "Discord direct message"),
     "send_telegram_message": (USE, "Telegram message"),
+    "read_texts": (CHAT_ONLY, "reads the person's own texts; never a workflow's"),
+    "send_text": (CHAT_ONLY, "texts from the person's own phone; never a workflow's"),
     "send_department_message": (USE, "post to a department room"),
     "send_company_broadcast": (USE, "post company-wide"),
     "schedule_followup": (USE, "queue a follow-up message"),
@@ -111,11 +113,13 @@ ACCESS: dict[str, tuple[str, str]] = {
     "save_my_email_attachment": (AS_ME, "save an attachment from the person's mail"),
     "my_email_awaiting_reply": (AS_ME, "the person's unanswered sent mail"),
     "my_email_read_before": (AS_ME, "mail opened for the person before"),
+    "what_came_in": (AS_ME, "what reached the person lately"),
     "my_calendar": (AS_ME, "the person's own calendar"),
     "remind_me": (AS_ME, "a reminder for the person"),
     "propose_actions": (AS_ME, "an approval card from the person's mail"),
     "recall_history": (AS_ME, "the person's own conversation notes"),
     "search_past_chats": (AS_ME, "the person's own earlier chats"),
+    "look_up": (AS_ME, "what the person's own memory links to a name"),
     # COVERED: workflows have their own way.
     "consult_specialist": (COVERED, "a specialist step"),
     "search_tools": (COVERED, "a step names gateway tools directly"),
@@ -174,13 +178,14 @@ def chat_tool_definitions() -> dict[str, dict[str, Any]]:
     from openexecutive.orchestrator.executive import _offered_skill_tools
     from openexecutive.orchestrator.history_tools import HISTORY_TOOLS
     from openexecutive.orchestrator.knowledge_tools import KNOWLEDGE_TOOLS
+    from openexecutive.orchestrator.links_tools import LINKS_TOOLS
     from openexecutive.orchestrator.mcp_gateway import MCP_TOOLS
     from openexecutive.orchestrator.router import SPECIALIST_TOOLS
     from openexecutive.workflows import step_script
 
     tools = [
         *SPECIALIST_TOOLS, *_offered_skill_tools(), *MCP_TOOLS, *DELEGATION_TOOLS,
-        *HISTORY_TOOLS, *CHAT_SEARCH_TOOLS, *KNOWLEDGE_TOOLS, tool_groups.USE_TOOL_TOOL,
+        *HISTORY_TOOLS, *CHAT_SEARCH_TOOLS, *LINKS_TOOLS, *KNOWLEDGE_TOOLS, tool_groups.USE_TOOL_TOOL,
         {"name": tool_groups.OPEN_TOOLS},
         {"name": turn_progress.SHOW_PROGRESS},
         {"name": step_script.RUN_SCRIPT_TOOL}, {"name": step_script.LIST_SAVED_TOOLS_TOOL},

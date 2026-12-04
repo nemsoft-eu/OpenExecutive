@@ -21,6 +21,26 @@ from openexecutive.memory import workspace_settings
 # A served payload keeps a field's value up to this long; longer (a file's
 # bytes) is left out of what the page downloads. Approve reads the stored row.
 SERVED_MAX = 20_000
+# The detail that quotes the other side on a reply's card: their words, so a
+# page that prints details as lines sets them apart (``channel_cards``).
+THEY_WROTE = "They wrote"
+# The texts that came in that conversation after a reply was held (the
+# other side's and the person's own): the reply never saw them.
+SINCE_THEN = "Since then"
+# A card's yes button says the step's own verb where it has a plain one, else
+# "Do it"; its no is always "Skip" (``yes_word``).
+YES = "Do it"
+NO = "Skip"
+# How a step's line opens (``take_the_lead.summarize``: "Email Leo Park",
+# "Call Dana Ruiz") and the word its button says.
+_YES_BY_ORDER: tuple[tuple[str, str], ...] = (
+    ("Send", "Send"), ("Email", "Send"), ("Text", "Send"), ("Message", "Send"), ("Reply", "Send"),
+    ("Forward", "Send"), ("Post", "Send"), ("Call", "Call"), ("Open", "Open it"), ("Book", "Book it"),
+)
+
+# A tool named for a send ("send_email") is one, whatever app it is in; one
+# named "post_journal_entry" or "open_position" may be anything.
+_PLAIN_SENDS = frozenset({"Send", "Email", "Reply"})
 
 # Who a Google Workspace call runs as: always the Executive's own account,
 # which the gateway checks (``_check_acting_account``). For any other app it
@@ -36,6 +56,9 @@ _HIDDEN = frozenset({
     # How sure the model was, and whether the owner is invited: not what it does.
     "confidence", "include_principal",
 })
+# A browser step's own plumbing: where on the page it clicks, and its line
+# for what it is doing, which is the card's title.
+_BROWSER_PLUMBING = frozenset({"x", "y", "doing"})
 # An event's times, shown as one "When" in the company's time zone.
 _STARTS = ("start", "start_time")
 _ENDS = ("end", "end_time")
@@ -401,6 +424,18 @@ def plain(tool: str, tool_input: Any) -> list[dict[str, Any]]:
                 out.append({"field": "When", "value": shown_when})
                 seen.add("When")
             continue
+        if own and tool.startswith("browser_") and norm in _BROWSER_PLUMBING:
+            continue
+        if own and norm == "run_at":
+            # A follow-up's time as a person reads it, in the company's zone.
+            from openexecutive.orchestrator.take_the_lead import _when_words
+
+            at = _when_words(value)
+            if at:
+                if "When" not in seen:
+                    out.append({"field": "When", "value": at})
+                    seen.add("When")
+                continue
         if norm in _PEOPLE_IDS and value not in (None, "", [], {}):
             names = _names(value)
             if names is not None:
@@ -486,6 +521,10 @@ def _own_ref(tool: str, norm: str, value: Any) -> tuple[str, str] | tuple[()] | 
         if value in (None, ""):
             return ()
         person = take_the_lead._target_person(tool, {target[0]: value})
+        if person is None and target[1] == "text":
+            # A text conversation's id means nothing to anyone: the card
+            # names it from ``to_words`` (``served``).
+            return ("To", "A conversation on their phone")
         return ("To", (person.full_name or person.email or str(value)) if person is not None else str(value))
     if norm.endswith("person_ids"):
         ids = value if isinstance(value, list) else [value]
@@ -627,19 +666,87 @@ def _why(payload: dict[str, Any], steps: list[dict[str, Any]]) -> list[dict[str,
     return [{"field": "The amount it saw", "value": f"“{quote}”"}] if quote else []
 
 
-def served(payload: dict[str, Any]) -> dict[str, Any]:
+def _own_name(tool: str) -> tuple[str, ...]:
+    """A tool's own name as words ("post journal entry"): the line a step
+    gets when nothing names it plainly (``take_the_lead.summarize``)."""
+    names = (str(tool or ""), str(tool or "").split("__", 1)[-1])
+    return tuple(dict.fromkeys(" ".join(re.split(r"[_\-\s]+", n)).strip().lower() for n in names if n))
+
+
+def yes_word(line: str, *, steps: int = 1, tool: str = "") -> str:
+    """What the yes button says on the card of a step whose line is ``line``:
+    the step's own verb ("Send" for "Email Leo Park", "Call", "Open it",
+    "Book it"), else "Do it". A card of several steps says how many ("Send all 3").
+    A line that is only ``tool``'s own name (a connected app's
+    "Post journal entry", "Open position") says "Do it": its first word is
+    the app's, not a verb this knows, unless the name itself says send."""
+    text = " ".join((line or "").split())
+    first = text.split(None, 1)[0].rstrip(":") if text else ""
+    word = next((yes for order, yes in _YES_BY_ORDER if first == order), YES)
+    low = text.lower()
+    if first not in _PLAIN_SENDS and any(
+        low == name or low.startswith((name + " ", name + ":")) for name in _own_name(tool)
+    ):
+        word = YES
+    if steps > 1:
+        return f"{'Do' if word == 'Open it' else word.removesuffix(' it')} all {steps}"
+    return word
+
+
+def yes_for(count: int) -> str:
+    """The yes button of a card that does ``count`` things at once (a card of
+    actions): "Do it", "Do all 3"."""
+    return YES if count <= 1 else f"Do all {count}"
+
+
+def served(payload: dict[str, Any], *, reader_id: int | None = None, waiting: bool = True) -> dict[str, Any]:
     """A held step's payload as a page reads it: its details in plain words
     (cards held before this read raw), its title naming the file it works
     on, and no field long enough to be a file's bytes. Approve never reads
-    this copy."""
+    this copy. What the other side wrote on a text reply is the phone
+    owner's private messages: the card keeps only which texts (``replying_to``),
+    and their words are read here, as kept now, only for that person
+    (``reader_id`` equal to ``acting_for``); no one when the reader isn't
+    known, and nothing once the texts are no longer kept. The same goes for
+    what came in after it was held (``seen_upto``): shown as Since then, so
+    a tap never sends a reply the conversation has moved past unseen, and
+    only while it still ``waiting``: once answered, what came after is
+    history, not news it was decided on."""
     tool_input = payload.get("input")
     if not isinstance(tool_input, dict):
         return payload
     out = dict(payload)
+    they_wrote = since = ""
+    if reader_id is not None and reader_id == payload.get("acting_for"):
+        with contextlib.suppress(Exception):
+            from openexecutive.orchestrator.text_tools import since_seen
+            from openexecutive.orchestrator.text_tools import they_wrote as words_of
+
+            if payload.get("replying_to"):
+                they_wrote = words_of(reader_id, payload.get("replying_to"))
+            if waiting and payload.get("seen_upto") is not None:
+                since = since_seen(reader_id, tool_input.get("conversation_id"), payload.get("seen_upto"))
     steps = held_steps(payload)
     out["details"] = plain_steps(str(payload.get("tool") or ""), steps) + _why(payload, steps)
+    to_words = payload.get("to_words")
+    if isinstance(to_words, str) and to_words.strip():
+        # Who it reaches, named on the turn that held it (a text).
+        out["details"] = [
+            {**d, "value": to_words.strip()} if isinstance(d, dict) and d.get("field") == "To" else d
+            for d in out["details"]
+        ]
+    if since.strip():
+        # What came after it was held, right above the reply.
+        out["details"] = [{"field": SINCE_THEN, "value": since.strip(), "quote": True}, *out["details"]]
+    if they_wrote.strip():
+        # A reply shows what it answers first, then the reply.
+        out["details"] = [{"field": THEY_WROTE, "value": they_wrote.strip(), "quote": True}, *out["details"]]
     with contextlib.suppress(Exception):
         out.update(_named(payload, tool_input))
+    # What its yes button says, from the step's own line.
+    out["yes"] = yes_word(
+        str(payload.get("headline") or payload.get("summary") or ""), steps=len(steps), tool=str(payload.get("tool") or ""),
+    )
 
     def short(step: dict[str, Any]) -> dict[str, Any]:
         return {k: ("" if isinstance(v, str) and len(v) > SERVED_MAX else v) for k, v in step.items()}
@@ -652,6 +759,37 @@ def served(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _first_name(full: str) -> str:
     return (full or "").strip().split(" ")[0] if (full or "").strip() else ""
+
+
+def _readers_title(
+    payload: dict[str, Any], *, asker_id: object, approver_id: int | None, viewer_id: int | None,
+) -> str:
+    """A held step's title for the person who asked for it or whose OK it
+    waits for: who it goes to ("Email Dana Price"), where the card filed for
+    everyone says only what it does ("Send an email"). They read the whole
+    step under it anyway. "" for any other reader, and for a card that
+    keeps its own title."""
+    if viewer_id is None or viewer_id not in (asker_id, approver_id):
+        return ""
+    tool, tool_input = payload.get("tool"), payload.get("input")
+    if not isinstance(tool, str) or not tool or not isinstance(tool_input, dict):
+        return ""
+    from openexecutive.orchestrator import take_the_lead
+
+    mcp = bool(payload.get("mcp"))
+    if mcp and take_the_lead._file_tool(tool):
+        # A file's step is already named for its file (``served``).
+        return ""
+    # Only the title the card made from the call itself is reworded, never
+    # one something else gave it, and a card with no title keeps its line.
+    kept = payload.get("headline")
+    filed = take_the_lead.title(tool, tool_input, mcp=mcp, private=False)
+    if not isinstance(kept, str) or not kept.strip().lower().startswith(filed.lower()):
+        return ""
+    title = take_the_lead.title(tool, tool_input, mcp=mcp, private=True)
+    title = title[:1].upper() + title[1:]
+    more = len(held_steps(payload)) - 1
+    return f"{title} and {more} more like it" if more > 0 else title
 
 
 def top(payload: dict[str, Any], *, approver_id: int | None, viewer_id: int | None) -> dict[str, str]:
@@ -667,6 +805,10 @@ def top(payload: dict[str, Any], *, approver_id: int | None, viewer_id: int | No
     - ``title``: the card's title, naming the file it works on (``served``).
     - ``because``: why it waits in a few words ("it's about money"), for a
       one-line row (Home's Waiting on list); may be empty.
+    - ``stack`` and ``says``: the stack it sits in on Home's For you and the
+      words it would send, for that stack's one-line row (``stack_of``);
+      ``quick`` ("yes" or "") says the row shows all of it, so its Do it
+      may sit on the row (``quick_on_row``).
     """
     from openexecutive.people.store import get_person
 
@@ -694,7 +836,14 @@ def top(payload: dict[str, Any], *, approver_id: int | None, viewer_id: int | No
     # before, rather than name someone who may be the reader.
     waiting_on = name(approver_id) if None not in (approver_id, viewer_id) and approver_id != viewer_id else ""
     reason = " ".join(str(payload.get("reason") or "").split()).removesuffix(".")
-    because = "it's a new kind of step" if payload.get("kind") == "training" else reason
+    # A few words for a row's pill: the reason as held ("it's about money",
+    # "your rule about Dana says to wait"), shortened only where it is long.
+    from openexecutive.orchestrator.take_the_lead import CAREFUL_UNATTENDED
+
+    because = (
+        "it's a new kind of step" if payload.get("kind") == "training"
+        else "Approvals is on Careful" if reason == CAREFUL_UNATTENDED else reason
+    )
     if payload.get("kind") == "training":
         waits = "It's a new kind of step for me, so it waits for an OK once."
     elif reason:
@@ -705,8 +854,157 @@ def top(payload: dict[str, Any], *, approver_id: int | None, viewer_id: int | No
         waits += f" It's on {waiting_on}'s list."
     title = ""
     with contextlib.suppress(Exception):
-        title = str(served(payload).get("headline") or "")
-    return {"waiting_on": waiting_on, "started": started, "waits": waits, "title": title, "because": because}
+        title = _readers_title(
+            payload, asker_id=asker_id, approver_id=approver_id, viewer_id=viewer_id,
+        ) or str(served(payload).get("headline") or "")
+    stack, says = stack_of(payload)
+    # The yes button's words, the same on a row as on the open card.
+    yes = yes_word(
+        str(payload.get("headline") or payload.get("summary") or ""), steps=len(held_steps(payload)) or 1,
+        tool=str(payload.get("tool") or ""),
+    )
+    return {
+        "waiting_on": waiting_on, "started": started, "waits": waits, "title": title, "because": because,
+        "stack": stack, "says": says, "quick": "yes" if quick_on_row(payload, stack, says, title) else "",
+        "yes": yes,
+    }
+
+
+# Held steps Home's For you stacks together, by the tool they run (the name
+# after a connected app's "__"): a text from the person's phone, an email.
+_STACKS: dict[str, str] = {
+    "send_text": "text",
+    "send_gmail_message": "email",
+    "send_mail": "email",
+}
+# Where the words a stacked step sends are kept: a text's `text`, Gmail's
+# `body`, Outlook's `body.message.body.content` (Graph's sendMail).
+_SAYS_KEYS = ("text", "body", "message", "content")
+
+
+def _words_and_html(value: Any, depth: int = 0) -> tuple[str, bool]:
+    """The words a step sends, and whether they're HTML: Gmail says so with
+    the step's `body_format`, Outlook with `contentType` beside `content`."""
+    if isinstance(value, str):
+        return value, False
+    if isinstance(value, dict) and depth < 4:
+        for key in _SAYS_KEYS:
+            found, html = _words_and_html(value.get(key), depth + 1)
+            if found.strip():
+                fmt = value.get("body_format") or value.get("contentType")
+                return found, html or str(fmt or "").lower() == "html"
+    return "", False
+
+
+def _words_in(value: Any, depth: int = 0) -> str:
+    return _words_and_html(value, depth)[0]
+
+
+SAYS_MAX = 160
+
+
+def quick_on_row(payload: dict[str, Any], stack: str, says: str, title: str) -> bool:
+    """Whether a stacked step's row may carry its card's Do it: only a text
+    whose row shows all of it (who it's to in the title, every word in
+    ``says``), whose card would offer nothing after Do it (a "next time"
+    rule) and on which nothing was said (Approve would send that). An email's subject and copies aren't on the row, so it opens its
+    card. Never raises."""
+    try:
+        # Once something was said on the card (``said_input``), Approve sends
+        # that, which the row doesn't show.
+        if stack != "text" or not title or not says or payload.get("offers") or payload.get("said_input"):
+            return False
+        # Who it's to, as named when it was held, must be in the row's title
+        # ("Text Dana"), not a bare "Send a text".
+        to_words = payload.get("to_words")
+        if not isinstance(to_words, str) or not to_words.strip() or to_words.strip() not in title:
+            return False
+        steps = held_steps(payload)
+        return len(steps) == 1 and " ".join(_words_in(steps[0]).split()) == says
+    except Exception:
+        return False
+
+
+def stack_of(payload: dict[str, Any]) -> tuple[str, str]:
+    """Which stack a held step sits in on Home's For you ("text", "email",
+    or "" for none), and the words it would send in one line, cut to
+    ``SAYS_MAX``, for that stack's row. A card that holds several steps is
+    in no stack. Never raises."""
+    try:
+        # Outlook's tools are hyphenated ("microsoft_365__send-mail").
+        tool = str(payload.get("tool") or "").rsplit("__", 1)[-1].replace("-", "_")
+        stack = _STACKS.get(tool, "")
+        steps = held_steps(payload)
+        if not stack or len(steps) != 1:
+            return "", ""
+        # What was said on the card is what Approve sends.
+        said = payload.get("said_input")
+        step = {**steps[0], **said} if isinstance(said, dict) else steps[0]
+        words, html = _words_and_html(step)
+        if html:
+            from openexecutive.integrations.workspace._html import html_to_text
+
+            words = html_to_text(words)
+        line = " ".join(words.split())
+        if len(line) > SAYS_MAX:
+            line = line[: SAYS_MAX - 1].rstrip() + "…"
+        return stack, line
+    except Exception:
+        return "", ""
+
+
+# A field ``step_words`` keeps: one short value.
+_STEP_VALUE_MAX = 90
+# The fields that say what a step is (by their plain label): who, where,
+# when, which thing. Anything else (a call's brief, a message, notes) is the
+# step's working, left out however short.
+_STEP_FIELDS = frozenset({
+    "Who", "To", "Cc", "Bcc", "Guests", "With", "Subject", "Title", "Name", "File name", "File",
+    "Doc", "Sheet", "Slides", "Folder", "When", "At", "Start", "End", "Where", "Owner",
+    "Assigned to", "For",
+})
+_STEP_WORDS_MAX = 240
+
+
+def step_words(payload: dict[str, Any], zone: tzinfo | None = None) -> str:
+    """What a held step does, in one line of its short fields
+    ("Who: Logan Brooks; To: (605) 555-0147; At: Thu Dec 3, 10:30 AM"), so
+    a summary of the card can say what the decision is. A date and time
+    reads in the company's time zone; only the fields that say what it is
+    (``_STEP_FIELDS``) are kept, and none long or many-line. "" when nothing short is there."""
+    tool, tool_input = payload.get("tool"), payload.get("input")
+    if not isinstance(tool, str) or not isinstance(tool_input, dict):
+        return ""
+    zone = zone or workspace_settings.get_user_timezone()
+    parts: list[str] = []
+    for row in plain(tool, tool_input):
+        value = row.get("value")
+        if not isinstance(value, str) or row.get("field") not in _STEP_FIELDS:
+            continue
+        shown = when(value, zone=zone) or " ".join(value.split())
+        if not shown or "\n" in value.strip() or len(shown) > _STEP_VALUE_MAX:
+            continue
+        parts.append(f"{row.get('field')}: {shown}")
+    line = "; ".join(parts)
+    return line if len(line) <= _STEP_WORDS_MAX else line[: _STEP_WORDS_MAX - 1].rstrip() + "…"
+
+
+def step_payload(decision_id: int, *, viewer_id: int | None, principal: bool) -> dict[str, Any] | None:
+    """A held step's stored payload by its decision, for a reader who may
+    open that decision as ``GET /decisions/{id}`` would let them
+    (``api.routes.decisions.shown_to``). None for anyone else, or when it
+    can't be read."""
+    from openexecutive.api.routes.decisions import shown_to
+    from openexecutive.memory.decision_ledger import get_decision_instance
+
+    try:
+        instance = get_decision_instance(decision_id)
+        if instance is None or not shown_to(instance, viewer_id, principal=principal):
+            return None
+        payload = json.loads(instance.proposed_payload_json or "")
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def held_top(decision_id: int, viewer_id: int | None) -> dict[str, str] | None:

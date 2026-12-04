@@ -220,7 +220,7 @@ def test_a_note_falling_due_unsuppresses_an_unchanged_brief(
 
 def test_both_brief_prompts_say_how_to_use_the_notes() -> None:
     for prompt in (briefing_narrative.STANDALONE_BRIEF_SYSTEM, briefing_narrative.STANDALONE_BRIEF_SOLO_SYSTEM):
-        assert "FROM YOUR NOTES" in prompt and "**From your notes**" in prompt
+        assert "FROM YOUR NOTES" in prompt and "**Do today**" in prompt
 
 
 # --------------------------------------------------------------------------- #
@@ -366,7 +366,7 @@ def test_the_digest_follows_a_leave_out_quietly_and_leads_with_the_day(
     monkeypatch.setattr(grounding, "ground_brief", _ground)
     monkeypatch.setattr(
         brief_requests, "render_parts",
-        lambda **_kw: ("", brief_requests.LEAVE_OUT_HEADER + "\n- the lender's silence"),
+        lambda *_a, **_kw: ("", brief_requests.LEAVE_OUT_HEADER + "\n- the lender's silence"),
     )
     asyncio.run(_digest(False))
     assert "the lender's silence" not in provider.calls[-1]["messages"][0]["content"]

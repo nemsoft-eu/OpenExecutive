@@ -48,6 +48,18 @@ def test_save_and_load_messages(db: Path) -> None:
     assert isinstance(msgs[1]["id"], int)
 
 
+def test_answers_with_times_leaves_out_one_that_was_stopped(db: Path) -> None:
+    from openexecutive.memory.session_store import answers_with_times
+
+    create_session("s1", "Hello", "2024-01-01T00:00:00", caller_person_id=OWNER, db_path=db)
+    save_message("s1", "user", "Write Dana", db_path=db)
+    save_message("s1", "assistant", "Here is the note to Dana Pr", stopped=True, db_path=db)
+    save_message("s1", "assistant", "Here is the note to Dana Price.", db_path=db)
+    answers = answers_with_times("s1", db_path=db)
+    assert [text for _at, text in answers] == ["Here is the note to Dana Price."]
+    assert answers[0][0]
+
+
 def test_message_count_in_list(db: Path) -> None:
     create_session("s2", "Test", "2024-01-01T00:00:00", caller_person_id=OWNER, db_path=db)
     save_message("s2", "user", "Q1", db_path=db)
@@ -297,3 +309,24 @@ def test_list_sessions_preview_reads_only_the_start_of_a_long_message(db: Path) 
     preview = list_sessions(OWNER, db_path=db)[0]["preview"]
     assert preview.startswith("Summary first.")
     assert len(preview) <= 121
+
+
+def test_replies_after_reads_only_the_executives_later_messages(db: Path) -> None:
+    from datetime import UTC, datetime
+
+    from openexecutive.memory.session_store import replies_after
+
+    create_session("s-late", "Call Quentin", "2024-01-01T00:00:00", caller_person_id=OWNER, db_path=db)
+    save_message("s-late", "user", "Call Quentin", db_path=db)
+    save_message("s-late", "assistant", "Calling Quentin now.", db_path=db)
+    since = datetime.now(UTC).isoformat()
+    save_message("s-late", "user", "Thanks", db_path=db)
+    save_message("s-late", "assistant", "I called Quentin: they arrive on the 23rd.",
+                 action_chips='[{"summary": "Called Quentin", "link": "/calls"}]', db_path=db)
+    # A reply stopped part-way isn't read, nor its chips.
+    save_message("s-late", "assistant", "Texting Quentin",
+                 action_chips='[{"summary": "Texted Quentin"}]', stopped=True, db_path=db)
+    (got,) = replies_after("s-late", since, db)
+    assert got["content"] == "I called Quentin: they arrive on the 23rd."
+    assert got["actions"] == [{"summary": "Called Quentin", "link": "/calls"}] and got["at"] > since
+    assert replies_after("s-other", since, db) == []

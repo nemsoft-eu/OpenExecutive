@@ -270,6 +270,58 @@ def test_a_lesson_is_counted_against_the_turns_it_reached_and_retires(roster: Si
     assert lessons.build_lessons_block(roster.principal.id, "update the board deck") == ""
 
 
+def test_went_right_counts_each_fine_reply_once_however_many_lessons_reached_it(
+    roster: SimpleNamespace,
+) -> None:
+    first = _add(roster.principal.id, "The board deck means the Q4 board workflow.")
+    second = _add(roster.principal.id, "Send the board deck as a PDF.", quote="send the board deck as a pdf")
+    for n in range(3):
+        with audit_context.set_turn(session_id="s-1", turn_id=f"turn-{n}"):
+            block = lessons.build_lessons_block(roster.principal.id, "send the board deck as a pdf")
+        assert "Q4 board workflow" in block and "PDF" in block
+    lessons.note_outcome("turn-0", "fine")
+    lessons.note_outcome("turn-1", "fine")
+    lessons.note_outcome("turn-2", "miss")
+    # Two lessons reached each reply: two fine replies, not four. The grade
+    # is kept on the use, so pruning the review's turns doesn't lower it.
+    assert lessons.went_right([first["id"], second["id"]]) == 2
+    assert lessons.went_right([second["id"]]) == 2
+    assert lessons.went_right([]) == 0
+
+
+def test_went_right_backfills_the_grades_the_review_still_holds(db: Path, roster: SimpleNamespace) -> None:
+    import sqlite3
+
+    from openexecutive.memory import chat_review
+
+    lesson = _add(roster.principal.id, "The board deck means the Q4 board workflow.")
+    conn = sqlite3.connect(db)
+    try:
+        # A database from before the grade was kept on the use.
+        conn.execute(f"DROP TABLE {lessons.USES_TABLE}")
+        conn.execute(
+            f"CREATE TABLE {lessons.USES_TABLE} (lesson_id INTEGER NOT NULL, turn_id TEXT NOT NULL, "
+            "person_id INTEGER, ts TEXT NOT NULL, PRIMARY KEY (lesson_id, turn_id))"
+        )
+        for n in range(2):
+            conn.execute(f"INSERT INTO {lessons.USES_TABLE} VALUES (?, ?, ?, '2026-11-30')",
+                         (lesson["id"], f"turn-{n}", roster.principal.id))
+        conn.commit()
+    finally:
+        conn.close()
+    review = chat_review._connect(db)
+    try:
+        review.execute(
+            f"INSERT INTO {chat_review.TURNS_TABLE} (session_id, person_id, surface, message, reply, calls, "
+            "created_at, turn_id, verdict) VALUES ('s-1', ?, 'web', 'm', 'r', '[]', '2026-11-30', 'turn-0', 'fine')",
+            (roster.principal.id,),
+        )
+        review.commit()
+    finally:
+        review.close()
+    assert lessons.went_right([lesson["id"]]) == 1
+
+
 def test_only_its_own_persons_turns_count_for_a_lesson(roster: SimpleNamespace) -> None:
     """A teammate's turns never see the principal's lesson, so they can't
     retire it by going badly."""
@@ -304,6 +356,7 @@ class _Provider:
     def __init__(self, script: list[list[tuple[str, dict[str, Any]]]], grades: list[dict[str, Any]]) -> None:
         self.script, self.grades = list(script), grades
         self.calls: list[dict[str, Any]] = []
+        self.final = "nothing"
 
     async def messages_create(self, **kw: Any) -> Any:
         if (kw.get("tool_choice") or {}).get("name") == cr.GRADE_TOOL["name"]:
@@ -312,7 +365,7 @@ class _Provider:
         self.calls.append(kw)
         uses = self.script.pop(0) if self.script else []
         content = [SimpleNamespace(type="tool_use", id=f"tu{i}", name=n, input=a) for i, (n, a) in enumerate(uses)]
-        return SimpleNamespace(content=content or [SimpleNamespace(type="text", text="nothing")])
+        return SimpleNamespace(content=content or [SimpleNamespace(type="text", text=self.final)])
 
 
 def _web(person_id: int) -> Session:
@@ -354,7 +407,7 @@ def test_the_review_keeps_a_lesson_from_a_miss_in_their_own_words(db: Path, rost
     fake = _review(db, roster, [[
         ("learn_lesson", {"turn": 1, "lesson": "The board deck means the Q4 board workflow.",
                           "source_quote": "the board deck is the Q4 board workflow"}),
-        ("learn_lesson", {"turn": 2, "lesson": "Always want the runway number in the deck.",
+        ("learn_lesson", {"turn": 1, "lesson": "Always want the runway number in the deck.",
                           "source_quote": "always want the runway number in it"}),
         ("learn_lesson", {"turn": 1, "lesson": "Send the deck to the board.",
                           "source_quote": "update the board deck with the runway number"}),
@@ -366,16 +419,18 @@ def test_the_review_keeps_a_lesson_from_a_miss_in_their_own_words(db: Path, rost
     assert "[1] YOU: (MISS)" in fake.calls[0]["messages"][0]["content"]
     kept, not_a_miss, about_sending, unrelated = _results(fake)
     assert kept == {"status": "kept", "lesson": "The board deck means the Q4 board workflow."}
-    assert not_a_miss["status"] == "refused" and "MISS" in not_a_miss["detail"]
+    # Their own words from any turn of the chat back a lesson from a miss.
+    assert not_a_miss == {"status": "kept", "lesson": "Always want the runway number in the deck."}
     # A lesson may be about sending: it authorizes nothing.
     assert about_sending == {"status": "kept", "lesson": "Send the deck to the board."}
     assert unrelated["status"] == "refused" and "isn't about" in unrelated["detail"]
     rows = lessons.list_lessons(person_id=None)
-    assert sorted(r["text"] for r in rows) == ["Send the deck to the board.",
+    assert sorted(r["text"] for r in rows) == ["Always want the runway number in the deck.",
+                                               "Send the deck to the board.",
                                                "The board deck means the Q4 board workflow."]
     # The review's audit row says what was refused and why, never their words.
     review = next(d for d in audits if d.get("op") == "chat_review")
-    assert [r["tool"] for r in review["refused"]] == ["learn_lesson", "learn_lesson"]
+    assert [r["tool"] for r in review["refused"]] == ["learn_lesson"]
     assert "Lunch" not in json.dumps(review)
     assert all(r["person_id"] == roster.principal.id and r["session_id"] == "s-1" for r in rows)
     assert all(r["turn_row_id"] is not None for r in rows)
@@ -402,3 +457,75 @@ def test_grading_a_later_turn_counts_for_the_lessons_it_saw(db: Path, roster: Si
     asyncio.run(cr.run_scheduled("s-1", NOW + timedelta(hours=1), db_path=db))
     kept = lessons.get_lesson(lesson["id"])
     assert kept is not None and kept["shown"] == 1 and kept["fine_after"] == 1 and kept["miss_after"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# Why no lesson was kept
+# --------------------------------------------------------------------------- #
+
+
+def _notes(db: Path) -> list[str | None]:
+    return [m["lesson_note"] for m in reversed(cr.list_misses(person_id=None, db_path=db))]
+
+
+def _review_saying(db: Path, roster: SimpleNamespace, final: str, script: list[list[tuple[str, dict[str, Any]]]],
+                   grades: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from datetime import timedelta
+
+    fake = _Provider(script, grades)
+    fake.final = final
+    monkeypatch.setattr(providers, "get_provider", lambda _model: fake)
+    cr.record_turn(ASK, "I'll get that ready for you.", session=_web(roster.principal.id),
+                   person_id=roster.principal.id, calls=[], now=NOW)
+    cr.record_turn(AGAIN, "Understood.", session=_web(roster.principal.id),
+                   person_id=roster.principal.id, calls=[], now=NOW + timedelta(minutes=1))
+    asyncio.run(cr.run_scheduled("s-1", NOW + timedelta(hours=1), db_path=db))
+
+
+def test_a_miss_with_no_lesson_records_why(db: Path, roster: SimpleNamespace,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    _review_saying(db, roster, "nothing\nno lesson [1]: a tool failed, nothing to learn\n"
+                   "no lesson [2]: not a miss", [], MISS, monkeypatch)
+    # Only the miss gets a note; a line for a turn that wasn't one is ignored.
+    assert _notes(db) == ["a tool failed, nothing to learn"]
+    with episodic._get_conn(db) as conn:
+        fine = conn.execute("SELECT lesson_note FROM chat_review_turns WHERE verdict = 'fine'").fetchone()
+    assert fine["lesson_note"] is None
+
+
+def test_a_miss_the_review_says_nothing_about_is_marked_so(db: Path, roster: SimpleNamespace,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    _review_saying(db, roster, "nothing", [], MISS, monkeypatch)
+    assert _notes(db) == [cr.NO_REASON]
+
+
+def test_a_kept_lesson_leaves_no_note(db: Path, roster: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    _review_saying(db, roster, "nothing", [[
+        ("learn_lesson", {"turn": 1, "lesson": "Lunch is at noon on Fridays.",
+                          "source_quote": "update the board deck with the runway number"}),
+        ("learn_lesson", {"turn": 1, "lesson": "The board deck means the Q4 board workflow.",
+                          "source_quote": "the board deck is the Q4 board workflow"}),
+    ]], MISS, monkeypatch)
+    assert _notes(db) == [None]
+
+
+def test_a_refused_lesson_records_the_refusal(db: Path, roster: SimpleNamespace,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    _review_saying(db, roster, "nothing", [[
+        ("learn_lesson", {"turn": 1, "lesson": "Lunch is at noon on Fridays.",
+                          "source_quote": "update the board deck with the runway number"}),
+    ]], MISS, monkeypatch)
+    [note] = _notes(db)
+    assert note is not None and note.startswith("not kept: ") and "isn't about" in note
+
+
+def test_a_review_that_doesnt_finish_says_so(db: Path, roster: SimpleNamespace,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """A miss the review never reached isn't marked as one it chose to skip."""
+    async def _boom(*_a: Any, **_k: Any) -> list[str]:
+        raise TimeoutError
+
+    monkeypatch.setattr(cr, "_run_loop", _boom)
+    _review_saying(db, roster, "nothing", [], MISS, monkeypatch)
+    assert _notes(db) == [cr.NOT_FINISHED]

@@ -255,6 +255,33 @@ def _count_dispatches(monkeypatch) -> list:
     return calls
 
 
+def test_pipeline_tells_people_about_a_card_under_its_title_line(monkeypatch, db: Path) -> None:
+    from openexecutive.alerts import card_talk, dispatcher, pipeline
+
+    _stub_triage(monkeypatch, dedup_key=None)
+    sent: list[str] = []
+
+    async def fake_dispatch(alert, channels, **kw):  # noqa: ARG001
+        sent.append(alert.headline)
+
+    async def model(turn: str) -> dict:  # noqa: ARG001
+        await asyncio.sleep(0.01)
+        return {"happened": "Kyle Reed emailed.", "title": "Kyle Reed wants to know if Thursday at 2 works"}
+
+    monkeypatch.setattr(dispatcher, "dispatch_all", fake_dispatch)
+    monkeypatch.setattr(card_talk, "_call_model", model)
+
+    async def run() -> None:
+        await pipeline.evaluate_and_dispatch(AlertEvent(source="email", external_id="k", body="x"), db_path=db)
+        # A call that takes too long: the card goes out as it was made.
+        monkeypatch.setattr(card_talk, "TITLE_WAIT_S", 0.0)
+        await pipeline.evaluate_and_dispatch(AlertEvent(source="email", external_id="l", body="x"), db_path=db)
+        await asyncio.gather(*card_talk._TASKS)
+
+    asyncio.run(run())
+    assert sent == ["Kyle Reed wants to know if Thursday at 2 works", "Stub"]
+
+
 def test_pipeline_routes_person_only_from_the_explicit_field(monkeypatch, db: Path) -> None:
     from openexecutive.alerts import pipeline
 
@@ -640,6 +667,35 @@ def _pass_on(
         current_session.reset(token)
 
 
+def test_a_card_another_joined_goes_out_under_its_title_line(monkeypatch, db: Path) -> None:
+    """A card a newer one joined shows the newer subject; its title line is
+    written again before anyone is told."""
+    from openexecutive.alerts import card_talk, dispatcher
+
+    sent: list[str] = []
+    turns: list[str] = []
+
+    async def fake_dispatch(alert, channels, **kw):  # noqa: ARG001
+        sent.append(alert.headline)
+
+    async def model(turn: str) -> dict:
+        turns.append(turn)
+        return {"happened": "Sam wrote.", "title": "Sam says sharing one file works now"}
+
+    monkeypatch.setattr(dispatcher, "dispatch_all", fake_dispatch)
+    monkeypatch.setattr(card_talk, "_call_model", model)
+    monkeypatch.setattr(card_talk, "CAME_IN_SOURCES", card_talk.CAME_IN_SOURCES | {"message"})
+    chat = _Chat("chat-sam", 2)
+    first = _pass_on(monkeypatch, db, chat, "t1", "m1", "Sharing one file doesn't work", "Sharing one file doesn't work.")
+    second = _pass_on(monkeypatch, db, chat, "t2", "m2", "Correction: it works now", "Correction: it works now.")
+    rows = {a.id: a for a in list_alerts(db_path=db)}
+    assert rows[second].superseded_by_alert_id == first
+    assert sent == ["Sam says sharing one file works now"] * 2
+    assert rows[first].headline == "Sam says sharing one file works now"
+    # The card it joined was written again, from what it says now.
+    assert len(turns) == 2 and "Correction" in turns[1]
+
+
 def test_messages_from_one_chat_to_one_person_are_one_card(monkeypatch, db: Path) -> None:
     """A teammate who sends a note, then a correction, then a fix from the
     same chat leaves their reader one card, newest last, and each still
@@ -884,3 +940,58 @@ def test_a_source_that_limits_itself_always_waits(monkeypatch) -> None:
     # wait, they still wait, as their source has already read past them.
     ran, _ = _all_at_once(monkeypatch, bounded=False)
     assert all(ran)
+
+
+def test_on_card_hears_the_card_an_event_landed_on_even_when_it_joined_one(monkeypatch, db: Path) -> None:
+    """A producer learns which card holds its event: the new card, and the
+    same card when a repeat coalesces into it."""
+    from openexecutive.alerts import pipeline
+
+    _count_dispatches(monkeypatch)
+    _stub_triage(monkeypatch, dedup_key="k")
+    landed: list[int] = []
+
+    async def run():
+        _, first = await pipeline.evaluate_and_dispatch(
+            AlertEvent(source="stock", external_id="day1", body="x"), db_path=db, on_card=landed.append,
+        )
+        _, second = await pipeline.evaluate_and_dispatch(
+            AlertEvent(source="stock", external_id="day2", body="x"), db_path=db, on_card=landed.append,
+        )
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert first is not None and second is None
+    assert landed == [first, first]
+
+
+def test_then_hears_a_failed_evaluation_as_no_card(monkeypatch) -> None:
+    from openexecutive.alerts import pipeline
+
+    async def boom(event, db_path=None, *, on_card=None):  # noqa: ARG001
+        raise RuntimeError("triage down")
+
+    monkeypatch.setattr(pipeline, "evaluate_and_dispatch", boom)
+    heard: list[tuple[str, int | None]] = []
+    asyncio.run(pipeline._evaluate_in_turn(
+        AlertEvent(source="rss", external_id="e", body="b"), None, None,
+        lambda decision, card: heard.append((decision.reason_if_suppressed or "", card)),
+    ))
+    assert heard == [("triage_error", None)]
+
+
+def test_on_card_hears_the_card_a_replayed_event_is_already_on(monkeypatch, db: Path) -> None:
+    from openexecutive.alerts import pipeline
+
+    _count_dispatches(monkeypatch)
+    _stub_triage(monkeypatch, dedup_key="k")
+    landed: list[int] = []
+
+    async def run():
+        event = AlertEvent(source="stock", external_id="same", body="x")
+        _, first = await pipeline.evaluate_and_dispatch(event, db_path=db)
+        await pipeline.evaluate_and_dispatch(event, db_path=db, on_card=landed.append)
+        return first
+
+    first = asyncio.run(run())
+    assert first is not None and landed == [first]

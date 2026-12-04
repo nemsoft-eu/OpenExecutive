@@ -105,6 +105,7 @@ import asyncio
 import contextlib
 import contextvars
 import hashlib
+import html
 import json
 import re
 import time
@@ -129,6 +130,9 @@ QUOTED = "quoted"
 # read (``check_mail_read``), but it decides the Act as me lockdown
 # (``delegation.lockdown.mail_lock_holds``), never ``TurnOutside.sources``.
 MAIL = "mail"
+# The person's own texts (``orchestrator.text_tools.read_texts``): other
+# people's words, like the mail they quote.
+TEXTS = "texts"
 
 # Shut on such a turn on top of the outside-content hold: a person's own turn
 # keeps these after reading outside content because the person is the one
@@ -199,15 +203,19 @@ _FETCH_TOOLS: dict[str, str] = {
     # server-side search never dispatches, and is marked from its result block.
     "web_search": WEB,
     "web_fetch": WEB,
+    "read_texts": TEXTS,
 }
 
 # How an attachment shows up in the message text (``delegation.settings``
 # ``_ATTACHMENT_MARK``): an inlined document's label or a note naming a file.
 _ATTACHMENT_MARK = re.compile(r"\[Attached: |\((?:Attached|Skipped|Could not)\b")
 
-# What the owner's own mail quotes or forwards, as the email poller labels it.
+# Someone else's words the turn quotes: what the owner's own mail quotes or
+# forwards, as the email poller labels it, the person's new texts
+# (``delegation.texts_watch``), and what a long Python job printed from the
+# files it read (``workflows.python_job_later``).
 _QUOTED_BLOCK = re.compile(
-    r'<untrusted_content source="email_quoted"[^>]*>(.*?)</untrusted_content>', re.DOTALL
+    r'<untrusted_content source="(?:email_quoted|text_message|python_job)"[^>]*>(.*?)</untrusted_content>', re.DOTALL
 )
 
 # A Google or Microsoft 365 tool whose own name (after the server prefix)
@@ -251,6 +259,10 @@ class TurnOutside:
     # remembered for the same speaker, never in a shared chat (``_held_key``).
     speaker: int | None = None
     shared: bool = False
+    # A turn nobody is there to answer (``Session.unattended``): nobody can say
+    # go in it, so it neither takes nor leaves the speaker's held steps or
+    # flags, which stay for their own next message.
+    unattended: bool = False
     # What was queued for a check this turn, by content hash (``_queue``).
     queued: set[str] = field(default_factory=set)
     # Tools refused this turn for what it read (``note_held``), kept for the
@@ -291,6 +303,11 @@ class TurnOutside:
     # What the check flagged: source, categories and which item it was, in
     # words ("", or a mail's subject and sender) (``content_scan``, ``_flag``).
     flags: list[tuple[str, tuple[str, ...], str]] = field(default_factory=list)
+    # Whether the turn read anything from outside at all, and whether any of
+    # it did not come back clean from the check (flagged, too big, past the
+    # budget, or a kind nothing can check): ``reads_came_back_clean``.
+    outside_read: bool = False
+    unvetted: bool = False
 
     @property
     def read(self) -> bool:
@@ -323,6 +340,7 @@ def begin_turn(
         speaker=getattr(session, "caller_person_id", None),
         shared=getattr(session, "shared_chat", False) is True,
         web=getattr(session, "from_web_chat", False) is True,
+        unattended=getattr(session, "unattended", False) is True,
         previous=_TURN.get(),
         user_message=user_message or "",
         own_words=own_words,
@@ -383,7 +401,7 @@ def end_turn(state: TurnOutside) -> None:
     state.ended = True
     if _TURN.get() is state:
         _TURN.set(state.previous)
-    if state.session_id:
+    if state.session_id and not state.unattended:
         # A turn's flags replace the last turn's, none included, and are
         # kept for whoever spoke (``pending_flags``).
         flags_key = _flags_key(state.session_id, state.speaker)
@@ -404,7 +422,10 @@ def _held_key(session: Any, state: TurnOutside) -> str | None:
     """Where a turn's holds are kept: its conversation and speaker. None in a
     shared chat (someone else's yes must not release them) or with no
     conversation."""
-    if state.shared or getattr(session, "shared_chat", False) is True or not state.session_id:
+    if (
+        state.shared or state.unattended or getattr(session, "shared_chat", False) is True
+        or not state.session_id
+    ):
         return None
     return f"{state.session_id}|{state.speaker if state.speaker is not None else ''}"
 
@@ -430,10 +451,25 @@ def pending_held(session: Any) -> tuple[str, ...]:
         return ()
 
 
+def pending_held_tools(session: Any) -> tuple[str, ...]:
+    """The tool names behind ``pending_held``, each once, for the chat's own
+    record of the turn (orchestrator/turn_timeline): never shown as they
+    are. Empty whenever ``pending_held`` is. Never raises."""
+    try:
+        if not pending_held(session):
+            return ()
+        speaker = getattr(session, "caller_person_id", None)
+        key = f"{session.session_id}|{speaker if speaker is not None else ''}"
+        stored = _HELD.get(key)
+        return tuple(str(t) for t in stored[0]) if stored is not None else ()
+    except Exception:
+        return ()
+
+
 # Held steps as a person reads them (``step_words``). Only these names are
 # shown: a gateway tool name is whatever the model asked for, and text read
 # from outside can steer it, so an unknown one gets its app's generic label.
-_STEP_WORDS: dict[str, str] = {
+STEP_WORDS: dict[str, str] = {
     "upsert_person": "Add or change a contact",
     "read_document": "Open a link",
     "run_executive_research": "Search the web",
@@ -448,6 +484,11 @@ _STEP_WORDS: dict[str, str] = {
     "send_company_broadcast": "Post to everyone",
     "google_workspace__send_gmail_message": "Send an email",
     "google_workspace__draft_gmail_message": "Draft an email",
+    "google_workspace__modify_gmail_message_labels": "Label an email",
+    "google_workspace__batch_modify_gmail_message_labels": "Label emails",
+    "microsoft_365__create-draft-email": "Draft an email",
+    "microsoft_365__move-mail-message": "Move an email",
+    "draft_artifact": "Save a draft",
     "google_workspace__modify_sheet_values": "Change a sheet",
     "google_workspace__create_spreadsheet": "Create a sheet",
     "google_workspace__create_doc": "Create a doc",
@@ -469,12 +510,12 @@ _APP_STEP_WORDS: dict[str, str] = {
 
 
 def step_words(label: str) -> str:
-    """A held step's name as a person reads it (``_STEP_WORDS``), else its
+    """A held step's name as a person reads it (``STEP_WORDS``), else its
     app's generic label, else "A connected-app step". Never the raw name:
     that could carry words planted in what the turn read."""
     label = str(label or "").strip()
-    if label in _STEP_WORDS:
-        return _STEP_WORDS[label]
+    if label in STEP_WORDS:
+        return STEP_WORDS[label]
     app, sep, _ = label.partition("__")
     if sep:
         return _APP_STEP_WORDS.get(app, "A connected-app step")
@@ -491,6 +532,32 @@ def _reads(tool_name: str, tool_input: Any) -> bool:
         return True
     try:
         return source_of(tool_name, tool_input) is not None
+    except Exception:
+        return True
+
+
+def may_read_outside(tool_name: str) -> bool:
+    """Whether a tool, known only by name (a chat round's activity), can
+    read outside content or the speaker's own mail: what has to come before
+    a step is held. A search or listing of the company's own Drive or
+    OneDrive does not. Never raises."""
+    try:
+        from openexecutive.orchestrator.extensions import reads_outside
+        from openexecutive.orchestrator.mail_read_tools import (
+            MAIL_READ_TOOLS,
+            SAVE_MY_EMAIL_ATTACHMENT,
+        )
+
+        name = str(tool_name or "")
+        if not name:
+            return False
+        if name != SAVE_MY_EMAIL_ATTACHMENT and name in {t["name"] for t in MAIL_READ_TOOLS}:
+            return True
+        if name in _FETCH_TOOLS:
+            return True
+        if "__" in name:
+            return gateway_call_reads(name) and name not in _COMPANY_LISTINGS
+        return bool(reads_outside(name))
     except Exception:
         return True
 
@@ -576,6 +643,7 @@ _SOURCE_WORDS: dict[str, str] = {
     APP: "Something I read in a connected app",
     MAIL: "An email I read",
     SENDER: "The email I'm answering",
+    TEXTS: "A text I read",
 }
 
 # Put before a read's result under Hands-off when the check couldn't read it:
@@ -699,24 +767,55 @@ def mark_pending(source: str, content: Any) -> None:
 async def _check(state: TurnOutside, content: Any) -> Any:
     from openexecutive.orchestrator import content_scan
 
+    state.outside_read = True
     cost = content_scan.checks_for(content)
     if state.scans + cost > content_scan.checks_a_turn():
         # Past the budget a read goes unchecked, and it holds like content
         # too big to check: otherwise the read after the budget is a way past.
+        state.unvetted = True
         return content_scan.TOO_BIG
     state.scans += cost
-    return await content_scan.scan(content)
+    return _noted(state, await _unvetted_on_error(state, content_scan.scan(content)))
 
 
 async def _check_list(state: TurnOutside, entries: list[Any]) -> Any:
     """``_check`` for a list of entries, in one call (``content_scan.scan_list``)."""
     from openexecutive.orchestrator import content_scan
 
+    state.outside_read = True
     cost = content_scan.checks_for("\n".join(content_scan._as_text(e) for e in entries))
     if state.scans + cost > content_scan.checks_a_turn():
+        state.unvetted = True
         return content_scan.TOO_BIG
     state.scans += cost
-    return await content_scan.scan_list(entries)
+    return _noted(state, await _unvetted_on_error(state, content_scan.scan_list(entries)))
+
+
+async def _unvetted_on_error(state: TurnOutside, check: Any) -> Any:
+    try:
+        return await check
+    except BaseException:
+        state.unvetted = True
+        raise
+
+
+def _noted(state: TurnOutside, verdict: Any) -> Any:
+    """``verdict``, with the turn noted as having read something the check
+    did not pass as clean."""
+    if getattr(verdict, "flagged", True) or getattr(verdict, "unchecked", True):
+        state.unvetted = True
+    return verdict
+
+
+def reads_came_back_clean() -> bool | None:
+    """None when the turn in progress read nothing from outside (or no turn
+    is bound). Otherwise whether every outside read was checked and came
+    back clean: none flagged, too big, past the budget, of a kind nothing can
+    check (a web search), or still waiting for its check."""
+    state = current()
+    if state is None or not (state.outside_read or state.pending or state.read):
+        return None
+    return not (state.unvetted or state.pending or state.flags)
 
 
 def _apply(state: TurnOutside, source: str, verdict: Any, *, warned: bool) -> None:
@@ -765,6 +864,8 @@ def mark(source: str) -> None:
     state = current()
     if state is None:
         return
+    state.outside_read = True
+    state.unvetted = True
     if source != SENDER and (state.mode != outside_mode.ASK or go_turn(state)):
         return
     state.sources.add(source)
@@ -1089,6 +1190,159 @@ def _executive_sent(pinned: Any, entries: list[Any]) -> set[int]:
 def _sender_address(value: Any) -> str:
     match = _ADDRESS.search(str(value or ""))
     return match.group(0) if match else _LEFT_OUT
+
+
+# An opening tag of the kind adapters wrap added text in: a bare name, or a
+# name and attributes. Never a link or address in angle brackets
+# (``<https://…|label>`` as Slack writes one, ``Name <a@b.example>``).
+_OPEN_TAG = re.compile(r"<[a-z_]+(?:\s[^>]*)?>")
+_LINK = re.compile(r"https?://[^\s<>\"'`{}|\\^\[\]]+", re.IGNORECASE)
+
+
+def link_key(url: str) -> str:
+    """A web address found in text: trimmed of the punctuation a sentence
+    puts after it, and nothing else (a closing bracket stays when the
+    address opens one, as in ``…/Mercury_(planet)``). An address a step
+    opens is compared as it is (``own_link``), so two spellings of one link
+    are two addresses."""
+    key = str(url).strip()
+    while key and key[-1] in ".,;:!?)'\"":
+        if key[-1] == ")" and key.count("(") >= key.count(")"):
+            break
+        key = key[:-1]
+    return key
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return [value]
+        return [value, *_strings(parsed)] if not isinstance(parsed, str) else [value, parsed]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def links_in(value: Any) -> set[str]:
+    """Every web address in ``value`` (text, or JSON), as ``link_key``
+    keeps them. Never raises."""
+    try:
+        found: set[str] = set()
+        for text in _strings(value):
+            for form in (text, html.unescape(text)):
+                found.update(link_key(m.group(0)) for m in _LINK.finditer(form))
+        return found
+    except Exception:
+        return set()
+
+
+def _typed() -> str | None:
+    """What the person typed in their own message this turn
+    (``delegation.settings.own_words``), or None: no turn, nobody speaking,
+    an attachment on the message. Text after a tag left open is dropped: a
+    block no one closed, so nothing after it is theirs."""
+    state = current()
+    if state is None:
+        return None
+    from openexecutive.delegation.settings import own_words
+    from openexecutive.orchestrator.schedule_tools import current_session
+
+    if getattr(current_session.get(), "unattended", False) is True:
+        return None
+    typed = own_words(state.own_words if state.own_words is not None else state.user_message)
+    if typed is None:
+        return None
+    return _OPEN_TAG.split(typed, maxsplit=1)[0]
+
+
+def own_link(url: Any) -> bool:
+    """Whether ``url`` is, character for character, a web address the person
+    typed in their own message this turn (``delegation.settings.own_words``:
+    never a block an adapter added around it, such as an earlier reply of
+    the Executive's, a quote or a scheduled prompt, and nothing at all when
+    the message carries an attachment or nobody is speaking). Opening it
+    sends out nothing the Executive, or anything it read, chose. A link from
+    something the turn read is not one, even a read the check passed as
+    clean: which of them to open is a choice a planted instruction could
+    make, and a choice carries words out. Never raises; False when unsure."""
+    try:
+        if not isinstance(url, str) or not url.strip():
+            return False
+        typed = _typed()
+        return typed is not None and url.strip() in links_in(typed)
+    except Exception:
+        return False
+
+
+# Text that could name somewhere on the web without a scheme: a host with a
+# dot and a letters-only ending (with a mailbox before it or a path after),
+# a numeric address (dotted, bracketed, or one long number before a path), or
+# this machine. A file name or a dotted name reads the
+# same, and is treated the same: asked about, never guessed at.
+_HOST = re.compile(
+    r"(?<![\w.+%@-])(?:[\w.+%-]+@)?(?:(?:[\w-]+\.)+[^\W\d_]{2,}|\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[0-9a-f:.]+\]"
+    r"|(?<![\w:.])(?:(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}"
+    r"|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)(?![\w:])"
+    r"|(?:\d{8,10}|0x[0-9a-f]{2,8}(?:\.[0-9a-fx]+){0,3}|\d{1,3}(?:\.\d{1,8}){1,2})(?=[/:?#]))"
+    r"(?:[/:?#][^\s\"'<>]*)?",
+    re.IGNORECASE,
+)
+
+
+# An address under any scheme (s3://bucket/key, gs://, ftp://) or a cloud
+# resource name (arn:...): somewhere to fetch that is not a web link.
+_SCHEMED = re.compile(r"(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://|\barn:)[^\s\"'<>]+", re.IGNORECASE)
+
+
+def schemed_in(text: str) -> set[str]:
+    """Every ``scheme://`` address in ``text``, as written."""
+    return set(_SCHEMED.findall(text))
+
+
+_HOST_SCAN = 8000
+
+
+def hosts_in(text: str) -> set[str]:
+    """Every scheme-less address in ``text`` (``_HOST``), as ``link_key``
+    keeps them. Only the first ``_HOST_SCAN`` characters are read: a caller
+    that must not miss one treats longer text as an address itself."""
+    text = text[:_HOST_SCAN]
+    return {link_key(m.group(0)) for m in _HOST.finditer(text)}
+
+
+def own_address(token: Any) -> bool:
+    """Whether ``token`` is, character for character, a web address or a
+    scheme-less one (a host, an email address) the person typed in their own
+    message this turn, as ``own_link`` says for a link. Never raises; False
+    when unsure."""
+    try:
+        if not isinstance(token, str) or not token.strip():
+            return False
+        typed = _typed()
+        if typed is None:
+            return False
+        return token.strip() in links_in(typed) or token.strip() in hosts_in(typed) or token.strip() in schemed_in(typed)
+    except Exception:
+        return False
+
+
+def own_name(token: Any) -> bool:
+    """Whether ``token`` is a whole word (or run of words) the person typed
+    in their own message this turn, character for character: a name they gave, as
+    ``own_address`` says for an address. Never raises; False when unsure."""
+    try:
+        if not isinstance(token, str) or not token.strip():
+            return False
+        typed = _typed()
+        if typed is None:
+            return False
+        return re.search(r"(?<![\w.-])" + re.escape(token.strip()) + r"(?![\w-])", typed) is not None
+    except Exception:
+        return False
 
 
 async def check_mail_read(pinned: Any, result: Any) -> tuple[Any, str]:
@@ -1449,6 +1703,11 @@ def source_of(tool_name: str, tool_input: Any) -> str | None:
         return GATEWAY
     if tool_name in _FETCH_TOOLS:
         return _FETCH_TOOLS[tool_name]
+    from openexecutive.workflows import python_job
+
+    if tool_name == python_job.TOOL_NAME and python_job.names_sites(tool_input):
+        # What it prints came from the sites it reached: a read of the web.
+        return WEB
     from openexecutive.orchestrator.extensions import reads_outside
 
     return APP if reads_outside(tool_name) else None
@@ -1521,12 +1780,21 @@ def outside_withholds(tool_name: str, tool_input: Any, *, pending: Any = ()) -> 
     ``upsert_person`` but for a contact the speaker named, and every gateway
     call but a read. Fails closed. ``pending``: the sources this round reads,
     not yet marked.
+    A step that only looks carries on (``levels.look_runs``).
     A turn answering mail from someone not in People may still raise an
     alert, which is how that mail reaches the principal. A turn that read
     only the company's own Drive may still rename and move Drive items
     (``_company_rename``)."""
     if tool_name == "call_tool" and _company_only(pending) and _company_rename(tool_input):
         return False
+    if not answers_off_team_mail():
+        # A step that only looks carries on after any read, whatever the
+        # source (``levels.look_runs``). Never for mail from someone not in
+        # People: the one asking there is the sender.
+        from openexecutive.orchestrator import levels
+
+        if levels.look_runs(tool_name, tool_input):
+            return False
     if answers_off_team_mail():
         if tool_name == "create_alert":
             return False
@@ -1542,7 +1810,14 @@ def outside_withholds(tool_name: str, tool_input: Any, *, pending: Any = ()) -> 
 
         return not speaker_named_contact(tool_input)
     if tool_name == "call_tool":
-        return not outside_allows_mcp_call(tool_input)
+        if outside_allows_mcp_call(tool_input):
+            return False
+        # A connected app's look-up carries on too (``levels.app_read_runs``).
+        # Never for mail from someone not in People: the one asking there is
+        # the sender, and the reply is theirs to read.
+        from openexecutive.orchestrator import levels
+
+        return answers_off_team_mail() or not levels.app_read_runs(tool_input)
     from openexecutive.delegation.lockdown import mail_touched_withholds
 
     return mail_touched_withholds(tool_name, tool_input)
@@ -1552,9 +1827,11 @@ def outside_withholds(tool_name: str, tool_input: Any, *, pending: Any = ()) -> 
 # reason, never "I can't". It promises nothing before their next message.
 ASK_AGAIN_TONE = (
     "Word it as a yes, never as \"I can't\" or \"I'm not able to\": say you're "
-    "happy to do it, that your safety rules need them to ask once more first, "
-    "with the reason in a few plain words, and that they can just say \"go\" in "
-    "their next message. Never say it is done or will happen before then. "
+    "happy to do it, that it needs one more word from them first, with the "
+    "reason in a few plain words, and that they can just say \"go\" in their "
+    "next message, right here. Never send them to a new chat, another app or "
+    "another way of asking, and never name a rule or a limit that isn't the "
+    "reason given here. Never say it is done or will happen before then. "
 )
 
 

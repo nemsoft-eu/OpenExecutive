@@ -1034,6 +1034,27 @@ def test_recent_activity_names_what_it_did_without_quoting(owner: Any) -> None:
     assert [r.summary for r in rows] == ["Message Dana"]
 
 
+def test_a_teammates_step_reaches_only_them(owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Emails a teammate asked for read on the owner's Home header and brief.
+    Their step is theirs alone; the owner's stays the team's."""
+    from openexecutive.api.routes import today
+
+    sam = _teammate()
+    monkeypatch.setattr(ttl, "asked_by_now", lambda: sam)
+    ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="chat", tool="message_person",
+               summary="Message Pat", status="done")
+    monkeypatch.setattr(ttl, "asked_by_now", lambda: owner.id)
+    ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="chat", tool="message_person",
+               summary="Message Dana", status="done")
+
+    def steps(viewer: int | None) -> list[str]:
+        return [i.summary for i in today._build_activity(50, viewer=viewer).items if i.kind == "took_the_lead"]
+
+    assert steps(owner.id) == ["Message Dana"]
+    assert steps(None) == ["Message Dana"]
+    assert sorted(steps(sam)) == ["Message Dana", "Message Pat"]
+
+
 def test_ask_first_lives_in_the_decision_ledger() -> None:
     ttl.set_(ttl.SCOPE_EXECUTIVE, ask_first={"money": False}, updated_by="t")
     assert ledger.get_class_mode("take_the_lead_action:money") == "auto_execute"
@@ -1052,6 +1073,48 @@ def test_sent_as_you_rows_are_the_callers_own(owner: Any, monkeypatch: pytest.Mo
     monkeypatch.setattr(chat, "_resolve_caller_person_id", lambda request: owner.id)
     [row] = today._sent_as_caller(object())  # type: ignore[arg-type]
     assert row.kind == "sent_as_you" and row.actor == "you" and "Dana Park" in row.summary
+    monkeypatch.setattr(chat, "_resolve_caller_person_id", lambda request: owner.id + 99)
+    assert today._sent_as_caller(object()) == []  # type: ignore[arg-type]
+
+
+def test_an_email_chat_sent_from_their_mailbox_is_in_their_own_rows(owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An email asked for in a chat and sent from the person's own mailbox
+    is theirs in Done for you: the row says what the chat said of it, opens
+    that chat, and notes it went from their mailbox."""
+    from datetime import timedelta
+
+    from openexecutive.api.routes import chat, today
+    from openexecutive.delegation import drafts
+    from openexecutive.memory import session_store
+
+    wrote = NOW - timedelta(minutes=4)
+    sent = drafts.SentFromChat(id=3, sent_at=NOW.isoformat(), session_id="chat-1", written_at=wrote.isoformat())
+    monkeypatch.setattr(handle_it, "handled", lambda pid, **_: [])
+    monkeypatch.setattr(drafts, "sent_from_chat", lambda pid, since, **_: [sent] if pid == owner.id else [])
+    monkeypatch.setattr(session_store, "answers_with_times", lambda session_id, *a, **k: [
+        ((NOW - timedelta(hours=1)).isoformat(), "An earlier answer. More."),
+        ((wrote + timedelta(seconds=9)).isoformat(), "Here is the note to Dana Park about Friday. Tap Send when it reads right."),
+        # Asked after the tap on Send, inside minutes of it: another ask.
+        ((NOW + timedelta(minutes=3)).isoformat(), "Your Thursday is clear."),
+    ])
+    monkeypatch.setattr(chat, "_resolve_caller_person_id", lambda request: owner.id)
+    [row] = today._sent_as_caller(object())  # type: ignore[arg-type]
+    assert row.kind == "sent_as_you" and row.session_id == "chat-1"
+    assert row.summary == "Sent the email you asked for in chat"
+    assert row.detail == "Here is the note to Dana Park about Friday."
+    assert today._sent_from(row) == "your mailbox"
+    # Only answers before the draft or after the send: no second line. Nor
+    # one from a later turn before the send (the draft's own was stopped).
+    monkeypatch.setattr(drafts, "sent_from_chat", lambda pid, since, **_: [drafts.SentFromChat(
+        id=3, sent_at=NOW.isoformat(), session_id="chat-1", written_at=(NOW - timedelta(minutes=30)).isoformat(),
+    )] if pid == owner.id else [])
+    monkeypatch.setattr(session_store, "answers_with_times", lambda session_id, *a, **k: [
+        ((NOW - timedelta(hours=1)).isoformat(), "An earlier answer. More."),
+        ((NOW - timedelta(minutes=10)).isoformat(), "Your Thursday is clear."),
+        ((NOW + timedelta(minutes=3)).isoformat(), "Your Thursday is clear."),
+    ])
+    [later] = today._sent_as_caller(object())  # type: ignore[arg-type]
+    assert later.detail is None
     monkeypatch.setattr(chat, "_resolve_caller_person_id", lambda request: owner.id + 99)
     assert today._sent_as_caller(object()) == []  # type: ignore[arg-type]
 
@@ -1772,11 +1835,15 @@ def test_every_needed_argument_is_one_its_tool_requires() -> None:
         calendar_tools,
         open_loop_tools,
         people_tools,
+        text_tools,
         workflow_run_tools,
     )
 
     defs = [
-        v for mod in (schedule_tools, broadcast_tools, calendar_tools, open_loop_tools, people_tools, workflow_run_tools)
+        v for mod in (
+            schedule_tools, broadcast_tools, calendar_tools, open_loop_tools, people_tools, text_tools,
+            workflow_run_tools,
+        )
         for v in vars(mod).values() if isinstance(v, dict) and v.get("name") in ttl.ACTING_TOOLS and "input_schema" in v
     ]
     required = {d["name"]: set(d["input_schema"].get("required", [])) for d in defs}
@@ -2126,6 +2193,67 @@ def test_what_came_of_a_step() -> None:
     assert ttl.how_line("create_calendar_event") == "On the calendar"
 
 
+def test_done_for_you_never_shows_words_meant_for_the_executive() -> None:
+    """A result's message can tell the Executive what to say next: Done for
+    you keeps only what happened, and a tool's own "done" line wins."""
+    calling = json.dumps({"message": "Calling Dana now. Say the call is under way, never how it went."})
+    assert ttl.outcome_of("place_call", {}, calling) == "Calling Dana now."
+    told = json.dumps({"message": "Nothing was raised. Ask them in your reply instead."})
+    assert ttl.outcome_of("create_alert", {}, told) == "Nothing was raised."
+    assert ttl.outcome_of("create_alert", {}, json.dumps({"message": "Say it is on its way."})) == ""
+    # Words that only describe what happened stay.
+    tracked = json.dumps({"message": "Dana's reply is now tracked. Saved the note \"never discount\"."})
+    assert ttl.outcome_of("create_open_loop_x", {}, tracked) == "Dana's reply is now tracked. Saved the note \"never discount\"."
+    both = json.dumps({"done": "Called Dana", "message": "Calling Dana now. Say the call is under way."})
+    assert ttl.outcome_of("place_call", {}, both) == "Called Dana"
+
+
+def test_a_step_that_ends_later_says_so_on_its_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    tied: list[tuple[str, int]] = []
+    monkeypatch.setitem(ttl.TIE_LATER, "place_call", lambda text, log_id: tied.append((text, log_id)))
+    log_id = ttl.record(scope=ttl.SCOPE_EXECUTIVE, source="chat", tool="place_call",
+                        summary="Call Dana", status="done", outcome="Calling Dana")
+    assert log_id is not None
+    ttl._tie_later("place_call", '{"call": "abc"}', log_id)
+    ttl._tie_later("other_tool", "{}", log_id)
+    assert tied == [('{"call": "abc"}', log_id)]
+    ttl.set_outcome(log_id, "Talked 2 min. Dana moved the review to Tuesday.")
+    with ttl._connect() as conn:
+        row = conn.execute(f"SELECT outcome FROM {ttl.LOG_TABLE} WHERE id = ?", (log_id,)).fetchone()
+    assert row["outcome"] == "Talked 2 min. Dana moved the review to Tuesday."
+
+
+def _tied_on_its_way(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    tied: list[str] = []
+    monkeypatch.setitem(ttl.TIE_LATER, "place_call", lambda text, log_id: tied.append(text))
+    return tied
+
+
+@pytest.mark.parametrize(("result", "ties"), [('{"call": "abc"}', True), ('{"error": "No number"}', False)])
+def test_a_step_that_went_ties_its_row_one_that_failed_does_not(
+    owner: Any, monkeypatch: pytest.MonkeyPatch, result: str, ties: bool,
+) -> None:
+    tied = _tied_on_its_way(monkeypatch)
+    monkeypatch.setattr(ttl, "_hit", lambda *a, **k: (None, None))
+
+    async def inner(_: dict[str, Any]) -> str:
+        return result
+
+    asyncio.run(ttl._gated("place_call", inner, {"to": "+12125550142"}, source="chat", mcp=False))
+    assert tied == ([result] if ties else [])
+
+
+@pytest.mark.parametrize(("result", "ties"), [('{"call": "abc"}', True), ('{"error": "No number"}', False)])
+def test_an_approved_step_ties_its_row_only_when_it_worked(
+    owner: Any, monkeypatch: pytest.MonkeyPatch, result: str, ties: bool,
+) -> None:
+    tied = _tied_on_its_way(monkeypatch)
+    held = {"to": "+12125550142"}
+    decision_id = ttl.hold("place_call", held, ttl.Hit("money", "it's about money"), source="chat", mcp=False)
+    ttl.resolved(decision_id, "approved", payload={"tool": "place_call", "input": held, "mcp": False}, result=result)
+    assert tied == ([result] if ties else [])
+
+
 @pytest.fixture
 def watched() -> Iterator[None]:
     ttl._WATCHED.at = None
@@ -2261,13 +2389,14 @@ def get_scheduled(action_id: int) -> Any:
     return get_scheduled_action(action_id)
 
 
-def test_a_standing_job_from_chat_waits_for_a_tap() -> None:
-    """A job is replayed into every look, so adding one from chat is a card."""
+def test_a_standing_job_from_chat_goes_by_the_level() -> None:
+    """Adding a job from chat is no topic: the one gate decides it like any
+    step someone asked for (Your rules, the level, In training)."""
     from openexecutive.orchestrator import app_control, app_control_catalog  # noqa: F401
 
     action = app_control.CATALOG.actions["add_standing_job"]
-    assert action.confirm and action.card is not None
-    assert not app_control.CATALOG.actions["stop_standing_job"].confirm
+    assert action.topic is None and action.card
+    assert app_control.CATALOG.actions["stop_standing_job"].topic is None
 
 
 def test_a_failed_check_is_looked_at_again(monkeypatch: pytest.MonkeyPatch, watched: None) -> None:
@@ -2656,41 +2785,59 @@ def test_a_person_or_company_rule_never_lets_a_share_go(owner: Any, balanced: No
     assert "lee@far.example" not in mcp_gateway._roster_allow_set()
 
 
+def _as_you_hold(*texts: str, recipients: tuple[str, ...] = ()) -> str | None:
+    """What the one gate says about a message sent as the owner on its own
+    (``take_the_lead.as_you``), with In training off."""
+    return ttl.as_you(1, texts=texts, recipients=list(recipients))
+
+
 def test_a_topic_goes_rule_releases_its_words_in_what_it_sends_on_its_own(owner: Any, balanced: None) -> None:
-    assert handle_it.content_hold("Please sign the contract") == "sensitive"
+    assert _as_you_hold("Please sign the contract") == "sensitive"
     _go("topic", "money")
     # A money rule doesn't cover a contract.
-    assert handle_it.content_hold("Please sign the NDA") == "sensitive"
+    assert _as_you_hold("Please sign the NDA") == "sensitive"
     _go("topic", "contracts")
-    assert handle_it.content_hold("Please sign the contract") is None
+    assert _as_you_hold("Please sign the contract") is None
+
+
+def test_in_training_an_allowed_person_is_no_longer_someone_new(owner: Any, balanced: None) -> None:
+    from openexecutive.delegation import training
+
+    ttl.set_(ttl.SCOPE_EXECUTIVE, training=True, updated_by="t")
+    bob = "bob@far.example"
+    assert ttl.as_you(1, recipients=[bob], noticed=["new_person"]) == ttl.TRAINING
+    training.allow_person(1, bob, "Bob", decision_id=None)
+    # Allowed: a recent roster entry no longer waits, a new contact still does.
+    assert ttl.as_you(1, recipients=[bob], noticed=["new_person"]) is None
+    assert ttl.as_you(1, recipients=[bob], noticed=["new_contact"]) == "new_contact"
 
 
 def test_topic_rules_on_what_it_sends_as_you(owner: Any, balanced: None) -> None:
     _go("topic", "contracts")
-    assert handle_it.content_hold("The contract is attached.") is None
+    assert _as_you_hold("The contract is attached.") is None
     # Handing over a password is sharing, which a contracts rule doesn't cover.
-    assert handle_it.content_hold("The contract is attached, password inside.") == "sensitive"
+    assert _as_you_hold("The contract is attached, password inside.") == "sensitive"
     assert ttl.topics_in("Your API key is sk-1") == {ttl.SHARE}
     assert ttl.topics_in("Use the login page") == set()
-    assert handle_it.content_hold("Here is the invoice for $450.") == "sensitive"
+    assert _as_you_hold("Here is the invoice for $450.") == "sensitive"
     _go("topic", "money")
-    assert handle_it.content_hold("Here is the invoice for $450.") is None
+    assert _as_you_hold("Here is the invoice for $450.") is None
     ttl.add_rule(ttl.SCOPE_COMPANY, "topic", "money", created_by="t")
-    assert handle_it.content_hold("Here is the invoice for $450.") == "rule"
+    assert _as_you_hold("Here is the invoice for $450.") == "rule"
 
 
 def test_a_topic_read_that_fails_releases_nothing(
     owner: Any, balanced: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _go("topic", "big_send")
-    assert handle_it.content_hold("About the lawsuit") == "sensitive"
+    assert _as_you_hold("About the lawsuit") == "sensitive"
 
     def boom(*_a: Any, **_k: Any) -> Any:
         raise RuntimeError("boom")
 
     monkeypatch.setattr(ttl, "_topics", boom)
     assert ttl.topics_in("About the lawsuit") == set(ttl.KINDS)
-    assert handle_it.content_hold("About the lawsuit") == "sensitive"
+    assert _as_you_hold("About the lawsuit") == "sensitive"
 
 
 def test_a_someone_new_waits_rule_holds_a_reply_as_you_on_hands_off(
@@ -2699,10 +2846,10 @@ def test_a_someone_new_waits_rule_holds_a_reply_as_you_on_hands_off(
     from openexecutive.orchestrator import outside_mode
 
     monkeypatch.setattr(outside_mode, "get_mode", lambda **_: outside_mode.TRUST)
-    assert handle_it.content_hold("Thanks!", recipients=("stranger@acme.io",)) is None
+    assert _as_you_hold("Thanks!", recipients=("stranger@acme.io",)) is None
     ttl.add_rule(ttl.SCOPE_COMPANY, "topic", "someone_new", created_by="t")
-    assert handle_it.content_hold("Thanks!", recipients=("stranger@acme.io",)) == "rule"
-    assert handle_it.content_hold("Thanks!", recipients=(owner.email,)) is None
+    assert _as_you_hold("Thanks!", recipients=("stranger@acme.io",)) == "rule"
+    assert _as_you_hold("Thanks!", recipients=(owner.email,)) is None
     many = tuple(f"p{i}@co.example" for i in range(ttl.BIG_SEND_RECIPIENTS + 1))
     assert ttl.BIG_SEND in ttl.topics_in("Thanks!", many)
 
@@ -2937,3 +3084,75 @@ def test_a_step_someone_asked_for_is_not_asked_again(owner: Any, monkeypatch: py
     assert ttl.still_waits(_held_payload(sam, "hi", source="scheduled"))
     assert ttl.still_waits(_held_payload(sam, "hi", asked_by_person_id=owner.id))
     assert ttl.still_waits({"tool": "message_person"})  # not a held step
+
+
+def test_a_held_step_is_named_in_plain_words_never_by_its_tool() -> None:
+    """A card (and the notification for it) says what the step does, not the
+    tool's raw name ("Modify gmail message labels")."""
+    from openexecutive.orchestrator import take_the_lead as ttl
+
+    assert ttl.summarize("google_workspace__modify_gmail_message_labels", {"message_id": "m1"}, mcp=True) == (
+        "Label an email"
+    )
+    assert ttl.summarize("schedule_followup", {}, quote=False) == "Set a follow-up"
+    assert ttl.summarize("draft_artifact", {"title": "Q3 launch plan"}) == "Draft Q3 launch plan"
+    # The plain line (shared lists) keeps the title out.
+    assert ttl.summarize("draft_artifact", {"title": "Q3 launch plan"}, quote=False) == "Save a draft"
+    assert ttl.summarize("draft_artifact", {}, quote=False) == "Save a draft"
+    assert ttl.summarize(
+        "google_workspace__draft_gmail_message", {"to": "leo@northpeak.example"}, mcp=True, quote=False,
+    ) == "Draft an email"
+    # A tool with no plain name yet still reads as words.
+    assert ttl.summarize("microsoft_365__flag-mail-message", {}, mcp=True) == "Flag mail message"
+
+
+def test_a_draft_to_one_person_names_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With quote on, a draft to one person names them from People, else by
+    address, for Gmail's "to" and Outlook's "toRecipients" alike."""
+    from openexecutive.orchestrator import take_the_lead as ttl
+
+    monkeypatch.setattr(ttl, "_names_of", lambda emails: ["Leo Park"] if emails == ["leo@northpeak.example"] else [])
+    gmail = "google_workspace__draft_gmail_message"
+    outlook = "microsoft_365__create-draft-email"
+    assert ttl.summarize(gmail, {"to": "Leo@Northpeak.example"}, mcp=True) == "Draft an email to Leo Park"
+    assert ttl.summarize(gmail, {"to": ["ann@else.example"]}, mcp=True) == "Draft an email to ann@else.example"
+    assert ttl.summarize(gmail, {"to": ["a@x.example", "b@x.example"]}, mcp=True) == "Draft an email"
+    # Outlook's create-draft-email nests the message under "body".
+    assert ttl.summarize(outlook, {"body": {
+        "subject": "Q3", "toRecipients": [{"emailAddress": {"address": "leo@northpeak.example"}}],
+    }}, mcp=True) == "Draft an email to Leo Park"
+    assert ttl.summarize(outlook, {"body": {"subject": "Q3"}}, mcp=True) == "Draft an email"
+    # However a proxy spells the name.
+    assert ttl.summarize("microsoft_365__create_draft_email", {"body": {
+        "toRecipients": [{"emailAddress": {"address": "leo@northpeak.example"}}],
+    }}, mcp=True) == "Draft an email to Leo Park"
+
+
+def test_a_held_follow_up_says_what_and_when(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A "Set a follow-up" card (and its push) read bare until opened."""
+    from openexecutive.orchestrator import take_the_lead as ttl
+
+    step = {"run_at": "2026-12-02T08:30", "channel": "email", "intent": "Remind Rufus about the visit.",
+            "title": "John's Atrium Health visit at 11am"}
+    assert ttl.summarize("schedule_followup", step) == "Follow up Dec 2, 8:30 AM: John's Atrium Health visit at 11am"
+    assert ttl.title("schedule_followup", step, private=True) == (
+        "Follow up Dec 2, 8:30 AM: John's Atrium Health visit at 11am"
+    )
+    assert ttl.summarize("schedule_followup", {"intent": "Chase the invoice"}) == "Follow up: Chase the invoice"
+    weekly = {**step, "repeat": "weekly@wed@08:30"}
+    assert ttl.summarize("schedule_followup", weekly).startswith("Follow up weekly from Dec 2, 8:30 AM:")
+    assert ttl.summarize("schedule_followup", {"intent": "Check in", "repeat": "every@1h"}) == (
+        "Follow up repeating: Check in"
+    )
+    # A time with an offset reads in the company's zone, as it will run.
+    from zoneinfo import ZoneInfo
+
+    from openexecutive.memory import workspace_settings
+
+    monkeypatch.setattr(workspace_settings, "get_user_timezone", lambda *a, **k: ZoneInfo("America/New_York"))
+    assert ttl.summarize("schedule_followup", {**step, "run_at": "2026-12-02T13:30:00Z"}).startswith(
+        "Follow up Dec 2, 8:30 AM:"
+    )
+    # The plain line on shared lists keeps the words out.
+    assert ttl.summarize("schedule_followup", step, quote=False) == "Set a follow-up"
+

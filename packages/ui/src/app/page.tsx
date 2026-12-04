@@ -18,18 +18,24 @@ import { GettingStartedCard, useGettingStarted } from "@/components/onboard/Gett
 import { useFirstRunRedirect } from "@/components/onboard/useFirstRunRedirect";
 import PausedBanner from "@/components/executive/PausedBanner";
 import OverflowMenu from "@/components/ui/OverflowMenu";
-import { ChatMessage, DebugEvent, getSessionMessages, updateSession } from "@/lib/api";
+import {
+  ChatMessage,
+  DebugEvent,
+  getSessionMessages,
+  listFocusAreas,
+  updateSession,
+  type ChatTopic,
+} from "@/lib/api";
 import { downloadChat } from "@/lib/downloadChat";
 import { ASK_SUGGESTION, recall, remember, STORAGE_KEYS } from "@/lib/firstRun";
 import { headerLabel, sessionTitle } from "@/lib/sessionChannel";
 import Link from "next/link";
+import ReconnectingNotice from "@/components/shell/ReconnectingNotice";
+import { useBackendHealth } from "@/components/shell/useBackendHealth";
+import type { BackendHealth } from "@/lib/backendHealth";
 import { useRouter } from "next/navigation";
 
-interface HealthData {
-  company_profile_loaded: boolean;
-  company_name?: string;
-  status: string;
-}
+type HealthData = BackendHealth;
 
 // Upper bound on a `?draft=` seed — a deep link pre-fills a prompt, not a document.
 const MAX_DRAFT_PARAM_CHARS = 2000;
@@ -41,7 +47,10 @@ export default function HomePage() {
   // business or anyone else's work), for the no-profile banner.
   const { mode: workspaceMode, role } = useWorkspace();
 
-  const [health, setHealth] = useState<HealthData | null>(null);
+  // Only a real answer from /health: while the backend can't be reached
+  // (a restart, a deploy) this stays undefined and is asked again, so it is
+  // never read as "not set up".
+  const { health, reconnecting } = useBackendHealth<HealthData>();
   const [debugOpen, setDebugOpen] = useState(false);
   const [debugEvents, setDebugEvents] = useState<DebugEvent[]>([]);
   const activeTurnIdRef = useRef<string | null>(null);
@@ -67,13 +76,15 @@ export default function HomePage() {
   // Briefing handoffs auto-send pendingPrompt; a `?draft=` deep link only
   // pre-fills it, since the text comes from a URL the user didn't type.
   const [autoSubmitPending, setAutoSubmitPending] = useState(true);
-
-  useEffect(() => {
-    fetch("/api/backend/health")
-      .then((r) => r.json())
-      .then(setHealth)
-      .catch(() => setHealth({ status: "error", company_profile_loaded: false }));
-  }, []);
+  // Files dropped or pasted on Home's ask box, added to the new chat's
+  // message to send from there.
+  const [pendingFiles, setPendingFiles] = useState<File[] | undefined>(undefined);
+  const [pendingFileNotes, setPendingFileNotes] = useState<string[]>([]);
+  // A new chat started from a focus area's page (`?new=1&area=<id>`): its
+  // first turn files it there, so that turn already reads the area.
+  const [pendingArea, setPendingArea] = useState<number | undefined>(undefined);
+  // The caller's focus areas, to name the one the open chat is in.
+  const [focusAreas, setFocusAreas] = useState<ChatTopic[]>([]);
 
   // Bumped by every navigation handler below. A session load that resolves
   // after the user has already moved on (new chat, briefing, a hand-off, or
@@ -83,6 +94,7 @@ export default function HomePage() {
 
   const handleSelectSession = useCallback(async (sessionId: string, find?: string, watch?: boolean) => {
     const gen = ++selectGenRef.current;
+    setPendingArea(undefined);
     try {
       const msgs = await getSessionMessages(sessionId);
       if (gen !== selectGenRef.current) return;
@@ -95,6 +107,7 @@ export default function HomePage() {
       setMode("chat");
       setPendingPrompt(undefined);
       setPendingMemoryText(undefined);
+    setPendingFiles(undefined);
     } catch {
       // ignore — session may not exist yet
     }
@@ -102,6 +115,7 @@ export default function HomePage() {
 
   const handleNewChat = useCallback(() => {
     selectGenRef.current++;
+    setPendingArea(undefined);
     setActiveWatch(false);
     setActiveSessionId(undefined);
     setActiveMessages([]);
@@ -112,6 +126,7 @@ export default function HomePage() {
     setMode("chat");
     setPendingPrompt(undefined);
     setPendingMemoryText(undefined);
+    setPendingFiles(undefined);
   }, []);
 
   // The getting-started checklist's Ask: a new chat with its suggested
@@ -128,6 +143,7 @@ export default function HomePage() {
   // before sending, or just hit send.
   const handleContinueFromBriefing = useCallback((prompt: string, memoryText?: string) => {
     selectGenRef.current++;
+    setPendingArea(undefined);
     setActiveWatch(false);
     setActiveSessionId(undefined);
     setActiveMessages([]);
@@ -135,13 +151,25 @@ export default function HomePage() {
     setMode("chat");
     setPendingPrompt(prompt);
     setPendingMemoryText(memoryText);
+    setPendingFiles(undefined);
     setAutoSubmitPending(true);
   }, []);
+
+  // A screenshot dropped or pasted on Home's ask box: a new chat with it
+  // added and the words typed so far, not sent until the person sends it.
+  const handleAttachFromHome = useCallback((files: File[], text: string, notes: string[]) => {
+    handleNewChat();
+    setPendingPrompt(text || undefined);
+    setAutoSubmitPending(false);
+    setPendingFiles(files);
+    setPendingFileNotes(notes);
+  }, [handleNewChat]);
 
   // Reset to the briefing view from anywhere. Used by the sidebar
   // brandmark/header — clicking it returns home from a chat session.
   const handleBackToBriefing = useCallback(() => {
     selectGenRef.current++;
+    setPendingArea(undefined);
     setActiveWatch(false);
     setActiveSessionId(undefined);
     setActiveMessages([]);
@@ -149,8 +177,26 @@ export default function HomePage() {
     setMode("briefing");
     setPendingPrompt(undefined);
     setPendingMemoryText(undefined);
+    setPendingFiles(undefined);
     setMobileNavOpen(false);
   }, []);
+
+  useEffect(() => {
+    let live = true;
+    listFocusAreas()
+      .then((list) => {
+        if (live) setFocusAreas(list);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [activeSessionId, pendingArea]);
+  // An open chat's own topic decides; the area it was started in counts only
+  // until the chat list has caught up with the new chat.
+  const openSession = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined;
+  const openTopicId = openSession ? openSession.topic_id ?? undefined : pendingArea;
+  const openArea = focusAreas.find((a) => a.id === openTopicId);
 
   const handleTurnComplete = useCallback((sessionId: string) => {
     // Only adopt a real id. A turn that ends without ever learning one (an
@@ -197,6 +243,8 @@ export default function HomePage() {
     }
     if (params.get("new") === "1") {
       handleNewChat();
+      const area = Number(params.get("area"));
+      if (Number.isInteger(area) && area > 0) setPendingArea(area);
       if (draftParam) {
         setPendingPrompt(draftParam.slice(0, MAX_DRAFT_PARAM_CHARS));
         setAutoSubmitPending(false);
@@ -242,7 +290,7 @@ export default function HomePage() {
   }, []);
 
   const isOnboarded = health?.company_profile_loaded === true;
-  const companyName = health?.company_name;
+  const companyName = health?.company_name ?? undefined;
   const profileCopy = PROFILE_COPY[profileWording(workspaceMode, role.role_kind)];
 
   // First run: the owner lands on setup until a profile exists (unless they
@@ -257,7 +305,11 @@ export default function HomePage() {
   // instead.
   const { status: execStatus, unknown: execStatusUnknown } = useExecutiveStatus();
   const deliveryNotice = useBriefDeliveryNotice();
-  const homeBanner = execStatus?.paused && !execStatusUnknown ? (
+  const homeBanner = reconnecting ? (
+    <div className="overflow-hidden rounded-2xl border border-line [&>div]:border-b-0">
+      <ReconnectingNotice />
+    </div>
+  ) : execStatus?.paused && !execStatusUnknown ? (
     <div className="overflow-hidden rounded-2xl border border-amber-500/30 [&>div]:border-b-0">
       <PausedBanner />
     </div>
@@ -388,6 +440,7 @@ export default function HomePage() {
 
         {/* In chat the notices stay as strips above the conversation; on
             the briefing they share one banner slot (see homeBanner). */}
+        {mode === "chat" && reconnecting && <ReconnectingNotice />}
         {mode === "chat" && <PausedBanner />}
         {mode === "chat" && !isOnboarded && health && (
           <div className="border-b border-line bg-accent/5 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3">
@@ -402,6 +455,7 @@ export default function HomePage() {
           {mode === "briefing" ? (
             <Briefing
               onContinue={handleContinueFromBriefing}
+              onAttach={handleAttachFromHome}
               onOpenChat={(id, watch) => void handleSelectSession(id, undefined, watch)}
               showHeader
               firstName={firstName ?? undefined}
@@ -427,9 +481,17 @@ export default function HomePage() {
               // clears autoSubmitPending, so it only pre-fills.
               autoSubmitInitialInput={Boolean(pendingPrompt) && autoSubmitPending}
               initialMemoryText={pendingMemoryText}
+              initialFiles={pendingFiles}
+              initialFileNotes={pendingFiles ? pendingFileNotes : undefined}
               onTurnComplete={handleTurnComplete}
+              onOpenChat={(id) => {
+                refreshSessions();
+                void handleSelectSession(id);
+              }}
               onTurnStart={() => setIsTurnInFlight(true)}
               shareRequest={shareRequest}
+              focusArea={openArea ? { id: openArea.id, name: openArea.name } : undefined}
+              startInFocusArea={activeSessionId ? undefined : pendingArea}
             />
           )}
         </div>

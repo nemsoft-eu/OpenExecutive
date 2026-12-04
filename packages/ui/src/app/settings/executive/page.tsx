@@ -34,7 +34,7 @@ export default function ExecutiveSettingsPage() {
     >
       <SettingsCard
         title="Pause everything"
-        description="Stops everything it does on its own, As me included, plus briefs, nudges and research. It still answers when someone messages it, and anything you tap Send or Approve on still goes."
+        description="Stops everything it does on its own, As me included, plus briefs, nudges and research. It still answers when someone messages it, and anything you tap Send or Do it on still goes."
       >
         <ExecutiveRunSwitch />
       </SettingsCard>
@@ -57,7 +57,7 @@ export default function ExecutiveSettingsPage() {
       <p className="text-[15px] text-fg-muted">
         Approvals, what it does as you and as itself, In training and your rules are under{" "}
         <Link href="/delegate" className="font-medium text-accent underline-offset-2 hover:underline">
-          Delegate
+          Handled
         </Link>
         .
       </p>

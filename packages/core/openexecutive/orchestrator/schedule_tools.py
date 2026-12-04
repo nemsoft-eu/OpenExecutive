@@ -518,12 +518,21 @@ SCHEDULE_FOLLOWUP_TOOL: dict[str, Any] = {
                     "(topic, decision, key facts): that run will not see this conversation."
                 ),
             },
+            "title": {
+                "type": "string",
+                "description": (
+                    "What the person sees for it on Home: a short plain line in their words, "
+                    "under 60 characters, like 'See if Alex replied about the launch email' "
+                    "or 'Remind Dana about the Q3 budget'. No numbering, ids or abbreviations."
+                ),
+            },
             "repeat": {
                 "type": "string",
                 "description": (
                     "Only for one that repeats: 'daily@HH:MM' or 'weekly@DOW@HH:MM' "
                     "(mon..sun), in the company's time zone ('every Monday 9am' is "
-                    "'weekly@mon@09:00')."
+                    "'weekly@mon@09:00'), or 'every@Nm' / 'every@Nh' for any interval "
+                    "('hourly' is 'every@1h', 'every 15 minutes' is 'every@15m')."
                 ),
             },
             "department": {
@@ -547,7 +556,7 @@ SCHEDULE_FOLLOWUP_TOOL: dict[str, Any] = {
                 ),
             },
         },
-        "required": ["run_at", "channel", "channel_ref", "intent"],
+        "required": ["run_at", "channel", "channel_ref", "intent", "title"],
     },
 }
 
@@ -634,7 +643,7 @@ ACK_ALERT_TOOL: dict[str, Any] = {
     "name": "ack_alert",
     "description": (
         "Mark a briefing proposal/alert as acknowledged or dismissed so it clears from "
-        "the user's 'Needs you' list. The briefing page's Approve / Dismiss buttons "
+        "the user's 'Needs you' list. The briefing page's own buttons (Do it, Skip, Got it) "
         "already ack via HTTP before the chat handoff, so you must NOT call this tool "
         "when the user's first message mentions that the alert is already acked. Call "
         "ONLY when the user EXPLICITLY approves (\"ok\", \"approve\", \"go ahead\", "
@@ -876,6 +885,8 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
         intent = str(tool_input["intent"]).strip()
     except (KeyError, TypeError) as exc:
         return json.dumps({"error": f"missing field: {exc}"})
+    # The schema asks for a title; one left out never stops the follow-up.
+    title = " ".join(str(tool_input.get("title") or "").split()) or None
 
     department = str(tool_input["department"]).strip() if tool_input.get("department") else ""
     assigned_to_person_id: int | None = None
@@ -908,7 +919,7 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
 
         if not is_valid_cadence_spec(repeat):
             return json.dumps({
-                "error": f"repeat {repeat!r} can't be read: use 'daily@HH:MM' or 'weekly@DOW@HH:MM'.",
+                "error": f"repeat {repeat!r} can't be read: use 'daily@HH:MM', 'weekly@DOW@HH:MM' or 'every@Nm' / 'every@Nh' (hourly is 'every@1h').",
             })
     parsed_utc = parsed.astimezone(UTC)
 
@@ -964,6 +975,7 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
             required_scope=required_scope,
             created_by_person_id=_turn_speaker_id(session),
             repeat=repeat,
+            title=title,
         )
     except Exception as exc:
         logger.exception("schedule_followup: insert failed")
@@ -1419,9 +1431,13 @@ async def handle_lookup_person(tool_input: dict[str, Any]) -> str:
     # Contacts, and everyone's phone numbers and addresses, only on the
     # principal's own verified turn — the same rule as list_people. Anyone
     # else gets the team exactly as if no contact existed.
-    from openexecutive.orchestrator.people_tools import contacts_reachable_now
+    from openexecutive.orchestrator.people_tools import (
+        contacts_reachable_now,
+        relationship_shown_now,
+    )
 
     private_ok = contacts_reachable_now()
+    show_relationship = relationship_shown_now()
     if private_ok:
         audit_query = ""
     try:
@@ -1435,11 +1451,16 @@ async def handle_lookup_person(tool_input: dict[str, Any]) -> str:
     for p in people:
         name = (p.full_name or "").lower()
         role = (p.role or "").lower()
-        if query in name or (role and query in role):
+        company = (p.company or "").lower()
+        # Who they are to the principal ("son") only where it is shown.
+        relationship = (p.relationship or "").lower() if show_relationship else ""
+        if query in name or any(query in text for text in (role, company, relationship) if text):
             matches.append({
                 "person_id": p.id,
                 "full_name": p.full_name,
                 "role": p.role,
+                **({"company": p.company} if p.company else {}),
+                **({"relationship": p.relationship} if p.relationship and show_relationship else {}),
                 "is_principal": p.is_principal,
                 "email": p.email,
                 "slack_user_id": p.slack_user_id,
@@ -1460,7 +1481,9 @@ async def handle_lookup_person(tool_input: dict[str, Any]) -> str:
     team_matches = sum(
         1 for p in people
         if p.kind == "team" and (
-            query in (p.full_name or "").lower() or (p.role and query in p.role.lower())
+            query in (p.full_name or "").lower()
+            or (p.role and query in p.role.lower())
+            or (p.company and query in p.company.lower())
         )
     )
     if team_matches:
@@ -2278,6 +2301,9 @@ READ_ONLY_WITHHELD_TOOLS: frozenset[str] = PRIVATE_TURN_WITHHELD_TOOLS | UNATTEN
     "leave_out_of_brief",
     "message_person",
     "propose_form_values",
+    # The person's own texts: private to them, and texts as them.
+    "read_texts",
+    "send_text",
     "remove_watchlist_entry",
     "send_discord_dm",
     "send_slack_dm",
@@ -2357,14 +2383,15 @@ def read_only_withheld_error(tool_name: str) -> str:
     })
 
 
-# A shared web chat (`Session.shared_chat`) where someone other than its owner
-# has written since the owner last did (`Session.others_spoke_last`): the
-# turn reads lines the owner never wrote, so nothing on it sends mail or
-# invites, messages or posts to people, or changes who is on the roster,
-# whoever speaks. That includes the owner's own turn right after someone
-# else's line: a request carried over from that line ("sounds good") must not
-# send. The owner's next message with nobody else's in between lifts it, so
-# asking again works. Owner-only tools are already withheld in every shared
+# A chat space that lets in people not on People (a Google Chat space) where
+# the last line wasn't the speaker's (`Session.others_spoke_last`), or a web
+# chat whose people couldn't be read: the turn may read lines from someone
+# with no level of their own, so what on it sends mail or invites, messages
+# or posts to people, or changes who is on the roster is noticed as
+# `levels.SHARED`, whoever speaks, a reply carried over from that line
+# ("sounds good") included. A shared web chat is only the team's, so a
+# teammate's line there is a teammate's ask and never sets it.
+# Owner-only tools are already withheld in every shared
 # chat (`content_trust.principal_only_withheld`). Of the gateway tools, the
 # mail and calendar writes whose recipients the gateway checks are refused too
 # (`shared_chat_withholds`): a recipient on the roster is still a send nobody
@@ -2382,6 +2409,10 @@ SHARED_CHAT_WITHHELD_TOOLS: frozenset[str] = frozenset({
     "create_calendar_event",
     "create_instant_meeting",
     "message_person",
+    # One person's texts are theirs alone: not read or sent where others
+    # read the chat.
+    "read_texts",
+    "send_text",
     "resolve_roster_request",
     "run_workflow",
     "save_workflow",
@@ -2397,12 +2428,13 @@ SHARED_CHAT_WITHHELD_TOOLS: frozenset[str] = frozenset({
 })
 
 SHARED_CHAT_REFUSAL = (
-    "Someone else has written in this shared chat since its owner last did, "
-    "so nothing here is sent to people or changes contacts. Tell the person "
-    "you're glad to help and that your safety rules need the owner, by name, "
-    "to ask for it in a new message, because others have written here since. "
-    "Word it as a yes, never as \"I can't\", and never say it is done or will "
-    "happen before the owner asks."
+    "Someone who may not be on the team has written in this chat since, "
+    "so nothing here is sent to people or changes contacts until the person "
+    "asking says so in a new message. Tell them you're glad to help and that "
+    "it needs one more word from them first, because someone else wrote in "
+    "this chat: they can just say \"go\" in their next message here. Word it "
+    "as a yes, never as \"I can't\". Never send them to a new chat or another "
+    "app, and never say it is done or will happen before they ask."
 )
 
 
@@ -2738,6 +2770,7 @@ async def handle_suggest_workflow(tool_input: dict[str, Any]) -> str:
             intent_text=intent,
             originating_session_id=session_id,
             created_by_person_id=_turn_speaker_id(session),
+            title=f"Suggest the {workflow.title} workflow",
         )
     except Exception as exc:
         logger.exception("suggest_workflow: insert failed")

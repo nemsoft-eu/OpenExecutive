@@ -180,6 +180,30 @@ def test_the_activity_screen_serves_each_reader_their_own(team: tuple[Path, int,
     assert "Waiting on you: sign in to the pharmacy" not in seen("stranger@example.com")
 
 
+def test_activity_says_you_to_the_person_a_row_names(team: tuple[Path, int, int]) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    db, _owner, _mate = team
+    alert_store.insert_alert(
+        source="system", external_id="you1", severity="medium",
+        headline="Called Sam Lee about the lease", body="b", db_path=db,
+    )
+    app = FastAPI()
+    app.include_router(today_route.router)
+    client = TestClient(app)
+
+    def seen(email: str) -> set[str]:
+        body = client.get("/today/activity", headers={"x-caller-email": email}).json()
+        return {i["summary"] for i in body["items"]}
+
+    # Stored with the name; the person it names reads "you", anyone else
+    # the name.
+    assert "Called you about the lease" in seen("sam@example.com")
+    assert "Called Sam Lee about the lease" in seen("jordan@example.com")
+    assert alert_store.list_alerts(db_path=db)[0].headline == "Called Sam Lee about the lease"
+
+
 @pytest.mark.asyncio
 async def test_list_my_activity_reads_the_askers_feed(team: tuple[Path, int, int]) -> None:
     import json
@@ -247,3 +271,21 @@ def test_a_chat_whose_owner_cant_be_read_stays_the_principals(
     monkeypatch.setattr(session_store, "get_session_owner", broken)
     assert "Check the prescription shipped" not in _feed(mate)
     assert "Check the prescription shipped" in _feed(owner)
+
+
+def test_a_text_is_its_askers_alone_and_sent_as_them(team: tuple[Path, int, int]) -> None:
+    from openexecutive.orchestrator import take_the_lead
+
+    db, owner, mate = team
+    with take_the_lead._connect(db) as conn:
+        for who, summary in ((owner, "Text Curt Floener"), (mate, "Text Dana Ruiz")):
+            conn.execute(
+                f"INSERT INTO {take_the_lead.LOG_TABLE} (at, scope, source, tool, summary, status, why, asked_by) "
+                "VALUES (?, ?, 'chat', 'send_text', ?, 'done', '', ?)",
+                (_now(), take_the_lead.SCOPE_EXECUTIVE, summary, who),
+            )
+    for viewer, mine, theirs in ((owner, "Text Curt Floener", "Text Dana Ruiz"), (mate, "Text Dana Ruiz", "Text Curt Floener")):
+        items = [i for i in today_route._build_activity(50, viewer=viewer).items if i.kind == "took_the_lead"]
+        assert [i.summary for i in items] == [mine]
+        assert today_route._sent_from(items[0]) == "your phone"
+        assert theirs not in {i.summary for i in items}

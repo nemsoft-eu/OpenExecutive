@@ -23,7 +23,9 @@ from openexecutive.prompts.executive_persona import DELEGATION_ADDENDUM
 )
 def test_each_hold_asks_for_a_yes_not_i_cant(text: str) -> None:
     assert "never as \"I can't\"" in text
-    assert "safety rules" in text
+    assert "safety rules" not in text
+    assert "never send them to a new chat" in text.lower()
+    assert 'just say "go"' in text
     assert "never say it is done" in text.lower()
 
 
@@ -33,7 +35,7 @@ def test_each_hold_asks_for_a_yes_not_i_cant(text: str) -> None:
         (lockdown.REFUSAL, "read their mail"),
         (outside_content.REFUSAL, "read something from outside"),
         (outside_content.ADDED_REFUSAL, "new contact"),
-        (schedule_tools.SHARED_CHAT_REFUSAL, "others have written here"),
+        (schedule_tools.SHARED_CHAT_REFUSAL, "may not be on the team"),
     ],
 )
 def test_each_hold_gives_its_reason(text: str, reason: str) -> None:
@@ -51,5 +53,5 @@ def test_the_tool_errors_carry_the_wording() -> None:
 def test_the_persona_lets_approvals_decide_after_reading_mail() -> None:
     """After reading their mail a step goes or waits on a card as Approvals
     decides: the persona never asks them to say go or ask again."""
-    assert "Approvals decides whether a step goes at once or waits on an Approve card" in DELEGATION_ADDENDUM
+    assert "Approvals decides whether a step goes at once or waits on a card for an OK" in DELEGATION_ADDENDUM
     assert 'never ask them to say "go" or ask again' in DELEGATION_ADDENDUM

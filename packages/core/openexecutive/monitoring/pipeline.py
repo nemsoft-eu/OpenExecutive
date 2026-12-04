@@ -47,6 +47,7 @@ from openexecutive.monitoring.models import (
     MODE_DRY_RUN,
     ORIGIN_RESEARCH_PROPOSED,
     OUTCOME_ALERTED,
+    OUTCOME_BRIEF_LINE,
     OUTCOME_FAILED,
     OUTCOME_HELD_BRIEF,
     OUTCOME_HELD_DIGEST,
@@ -56,10 +57,14 @@ from openexecutive.monitoring.models import (
     OUTCOME_SUPPRESSED_DRY_RUN,
     OUTCOME_SUPPRESSED_LOW_RELEVANCE,
     OUTCOME_SUPPRESSED_STALE,
+    OUTCOME_SUPPRESSED_TRIAGE,
     PAGE_WATCH_DIGEST_HOURS,
+    RELEVANCE_BRIEF,
+    RELEVANCE_CARD,
     SOURCE_KIND_PAGE_WATCH,
     SOURCE_KIND_QUERY,
     SOURCE_KIND_RSS,
+    TRIGGER_EVERY_CHANGE,
     TRIGGER_ONLY_BIG,
     Signal,
     WatchlistItem,
@@ -169,7 +174,8 @@ def _is_stale(signal: Signal, now: datetime, max_age_days: int) -> bool:
     """True when the upstream publish time is older than the age gate.
 
     Only signals that carry ``published_at`` can be judged; sources without
-    an upstream timestamp (stock, page_watch, query) always pass.
+    an upstream timestamp (stock, page_watch, a web search result with no
+    publish date) always pass.
     ``max_age_days <= 0`` disables the gate.
     """
     published = _published(signal)
@@ -236,6 +242,39 @@ def _only_big(item: WatchlistItem) -> bool:
     real ``true``), so the watch never holds back what its sentence says it
     tells you."""
     return (item.trigger_json or {}).get(TRIGGER_ONLY_BIG) is True
+
+
+def _every_change(item: WatchlistItem) -> bool:
+    """The watch asks for every change as a card (only a real ``true``)."""
+    return (item.trigger_json or {}).get(TRIGGER_EVERY_CHANGE) is True
+
+
+# Sources whose changes say nothing about how much they matter (a web hit, a
+# page diff, a feed post): the relevance read decides where each one shows.
+_PLACED_BY_RELEVANCE = frozenset({SOURCE_KIND_QUERY, SOURCE_KIND_PAGE_WATCH, SOURCE_KIND_RSS})
+
+
+def _relevance(enrichment: dict | None) -> float | None:
+    if not enrichment:
+        return None
+    try:
+        return float(enrichment.get("relevance_score"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def placement(item: WatchlistItem, signal: Signal, enrichment: dict | None) -> str:
+    """Where a change that met its watch's trigger is shown: ``card``,
+    ``brief`` (one line in the next brief) or ``page`` (the watch's own page
+    only). Only changes from sources that can't judge themselves are placed
+    by the relevance read, and only when there is one; a watch that asks for
+    every change, and an email watch, always get a card."""
+    if mailbox.is_mailbox(item) or _every_change(item) or signal.source_kind not in _PLACED_BY_RELEVANCE:
+        return "card"
+    score = _relevance(enrichment)
+    if score is None or score >= RELEVANCE_CARD:
+        return "card"
+    return "brief" if score >= RELEVANCE_BRIEF else "page"
 
 
 def _graded_by_relevance(item: WatchlistItem, signal: Signal) -> bool:
@@ -369,8 +408,11 @@ def _signal_to_alert_event(
         # An email watch's cards are its owner's alone: their mail never
         # reaches anyone else, whoever or whichever department the watch was
         # set to tell.
-        routed_to_person_id=mailbox.owner_id(item) if mailbox.is_mailbox(item) else item.route_to_person_id,
-        department="" if mailbox.is_mailbox(item) else item.route_to_department,
+        # A watch someone set up for themselves in their own chat is theirs
+        # the same way: its cards go to them and show to no one else.
+        routed_to_person_id=mailbox.set_by(item) or item.route_to_person_id,
+        department="" if mailbox.set_by(item) is not None or mailbox.is_mailbox(item) else item.route_to_department,
+        own_watch_of=None if mailbox.is_mailbox(item) else mailbox.set_by(item),
         **mail,
         **card,
     )
@@ -383,14 +425,17 @@ async def promote_signal_to_alert(
     signal_id: int,
     db_path: Path | None = None,
     enrichment: dict | None = None,
+    covers: list[int] | None = None,
 ) -> bool:
     """Promote a stored signal into the alerts pipeline. True when scheduled.
 
     Schedules the triage evaluation as fire-and-forget so a slow LLM
     call cannot stall the scan loop. The signal row is marked
-    ``alerted`` immediately on schedule — the eventual
-    ``promoted_alert_id`` backfill (after triage runs) is left for a
-    later phase to avoid coupling the scan to evaluation latency.
+    ``alerted`` on schedule; once triage has run, ``_after_triage`` puts
+    the card it landed on (``promoted_alert_id``) on the row, or, when no
+    card holds it, marks it ``suppressed_triage`` with the reason, so the
+    row, the watch's last-check note and the audit say what really
+    happened. ``covers`` are the other rows a digest sends as this one.
 
     Caller is responsible for the dry-run / below-floor / dup gates;
     this entry point assumes the signal already cleared them.
@@ -398,8 +443,19 @@ async def promote_signal_to_alert(
     alert body.
     """
     event = _signal_to_alert_event(signal, item, enrichment)
+    sent = [signal_id, *(covers or [])]
+    # Marked before triage is scheduled: triage can finish first (on a
+    # thread, with no running loop), and what it records must not be
+    # written over by this.
+    for row_id in sent:
+        store.mark_signal_processed(row_id, OUTCOME_ALERTED, promoted_alert_id=None, db_path=db_path)
     try:
-        schedule_evaluation(event)
+        schedule_evaluation(
+            event,
+            then=lambda decision, alert_id: _after_triage(
+                item, signal, sent, decision.reason_if_suppressed, alert_id, db_path=db_path,
+            ),
+        )
     except Exception:
         # Triage scheduling itself crashed — the signal was NOT alerted.
         # Record OUTCOME_FAILED so the audit trail doesn't lie about
@@ -412,11 +468,11 @@ async def promote_signal_to_alert(
         store.mark_signal_processed(
             signal_id, OUTCOME_FAILED, promoted_alert_id=None, db_path=db_path
         )
+        # The rest of a digest stays held and goes out with the next one.
+        for row_id in covers or []:
+            store.mark_signal_processed(row_id, OUTCOME_HELD_DIGEST, db_path=db_path)
         return False
 
-    store.mark_signal_processed(
-        signal_id, OUTCOME_ALERTED, promoted_alert_id=None, db_path=db_path
-    )
     if item.id is not None:
         store.mark_fired(item.id, datetime.now(UTC), db_path=db_path)
     audit_log(
@@ -437,6 +493,87 @@ async def promote_signal_to_alert(
         **mailbox.audit_privacy(item),
     )
     return True
+
+
+# Why triage raised no card, said to the person on the watch's page.
+_TRIAGE_WORDS: dict[str, str] = {
+    "duplicate": "It repeats something you already have, so no new card.",
+    # Not a judgment: triage was busy or failed, so say that.
+    "rate_limited": "It couldn't be checked this time, so it is only noted here.",
+    "triage_error": "It couldn't be checked this time, so it is only noted here.",
+    "parse_error": "It couldn't be checked this time, so it is only noted here.",
+}
+_TRIAGE_DEFAULT_WORDS = "It didn't look worth a card, so it is only noted here."
+
+
+def _after_triage(
+    item: WatchlistItem,
+    signal: Signal,
+    signal_ids: list[int],
+    reason: str,
+    alert_id: int | None,
+    *,
+    db_path: Path | None = None,
+) -> None:
+    """Record where a sent-on find ended up once triage has run."""
+    reason = (reason or "").strip()
+    store.note_triage_outcome(signal_ids, alert_id=alert_id, reason=reason, db_path=db_path)
+    if alert_id is not None:
+        return
+    for signal_id in signal_ids:
+        _audit_suppressed(signal_id, item, signal, OUTCOME_SUPPRESSED_TRIAGE, reason=reason)
+    key = (str(db_path), item.id)
+    if item.id is None or key in _POLLING:
+        # The check is still running: its own note, written as it ends,
+        # reads what triage recorded on the row.
+        return
+    told = _LAST_TOLD.get(key) or []
+    if any(row_id in signal_ids for row_id, _ in told):
+        # Triage finished after the check wrote "Told you": say it again
+        # from every find that check told, as they stand now.
+        note = _told_note(told, db_path=db_path)
+    else:
+        note = f"Noticed: {_note_summary(signal.normalized_summary)}. {_triage_words(reason)}"
+    try:
+        if note:
+            store.set_last_check_note(item.id, note, db_path=db_path)
+    except Exception:
+        logger.exception("monitoring.pipeline: last-check note failed for %r", item.slug)
+
+
+def _triage_words(reason: str) -> str:
+    """Why triage raised no card, in the person's words."""
+    words = _TRIAGE_WORDS.get(reason.split(":", 1)[0].strip().lower(), "")
+    if words:
+        return words
+    return "You muted this topic, so no card." if reason.lower().startswith("muted") else _TRIAGE_DEFAULT_WORDS
+
+
+# Watches being checked right now, and what each one's last check told
+# (signal id, summary), so triage finishing early or late leaves one true
+# note: the check's own note reads the rows as triage left them, and a
+# triage that finishes after it rewrites that note from the same finds.
+# Keyed by (database, watch id): ids are only unique within one database.
+_POLLING: set[tuple[str, int | None]] = set()
+_LAST_TOLD: dict[tuple[str, int | None], list[tuple[int, str]]] = {}
+
+
+def _told_note(told: list[tuple[int, str]], *, db_path: Path | None = None) -> str | None:
+    """The note for finds a check sent on: those still told, or, when
+    triage turned them all down, the last one and why."""
+    if not told:
+        return None
+    outcomes = store.triage_outcomes([row_id for row_id, _ in told], db_path=db_path)
+    turned_down = {
+        row_id: reason for row_id, (outcome, reason) in outcomes.items()
+        if outcome == OUTCOME_SUPPRESSED_TRIAGE
+    }
+    still = [summary for row_id, summary in told if row_id not in turned_down]
+    if still:
+        more = len(still) - 1
+        return f"Told you: {_note_summary(still[-1])}." + (f" And {more} more." if more > 0 else "")
+    row_id, summary = told[-1]
+    return f"Noticed: {_note_summary(summary)}. {_triage_words(turned_down[row_id])}"
 
 
 # --------------------------------------------------------------------- #
@@ -546,14 +683,13 @@ async def _flush_page_watch_digests(
             continue
         signal, enrichment = _digest_signal(item, held)
         newest_id = int(held[-1]["id"])
+        rest = [int(row["id"]) for row in held[:-1]]
         if not await promote_signal_to_alert(
-            signal, item, signal_id=newest_id, db_path=db_path, enrichment=enrichment,
+            signal, item, signal_id=newest_id, db_path=db_path, enrichment=enrichment, covers=rest,
         ):
             # The newest row is marked failed; the rest stay held and go
             # out with the next digest.
             continue
-        for row in held[:-1]:
-            store.mark_signal_processed(int(row["id"]), OUTCOME_ALERTED, db_path=db_path)
         sent += 1
     return sent
 
@@ -629,6 +765,8 @@ def _audit_suppressed(
     item: WatchlistItem,
     signal: Signal,
     outcome: str,
+    *,
+    reason: str = "",
 ) -> None:
     """Symmetric audit emission for a suppressed signal — pairs with
     ``external_signal_received`` so a reader sees both 'noticed' and
@@ -646,14 +784,16 @@ def _audit_suppressed(
             "severity_hint": signal.severity_hint.value,
             "dedup_key": signal.dedup_key,
             "outcome": outcome,
+            **({"reason": reason[:80]} if reason else {}),
         },
         **mailbox.audit_privacy(item),
     )
 
 
-def _note_for_brief(item: WatchlistItem, signal: Signal) -> None:
-    """A quiet watch's find, for the next brief to report (it reads this
-    audit row as something handled since the last one)."""
+def _note_for_brief(item: WatchlistItem, signal: Signal, *, quiet: bool = True) -> None:
+    """A find for the next brief to report, from a quiet watch or one the
+    relevance read placed there (the brief reads this audit row as something
+    handled since the last one)."""
     from openexecutive.monitoring.describe import watch_title
 
     try:
@@ -663,7 +803,7 @@ def _note_for_brief(item: WatchlistItem, signal: Signal) -> None:
     summary = _without_links(collapse_whitespace(signal.normalized_summary))[:200]
     audit_log(
         EVENT_QUIET_FIND,
-        f"Quiet watch on {label}: {summary}",
+        f"Quiet watch on {label}: {summary}" if quiet else f"Noticed on {label}: {summary}",
         actor="external_monitor",
         details={
             "watchlist_id": item.id,
@@ -877,6 +1017,7 @@ class _PollTally:
     # what it held back, how many entries it noted as already there, and
     # what the adapter said when it emitted nothing.
     told: list[str] = field(default_factory=list)
+    told_ids: list[int] = field(default_factory=list)
     held: list[tuple[str, str]] = field(default_factory=list)
     baselined: int = 0
     observation: str = ""
@@ -909,7 +1050,9 @@ _NOTE_SUMMARY_CHARS = 140
 _HELD_WORDS: dict[str, str] = {
     OUTCOME_SUPPRESSED_DRY_RUN: "It is watching quietly, so it did not tell you.",
     OUTCOME_SUPPRESSED_BELOW_FLOOR: "Not a big change, so it stayed quiet.",
-    OUTCOME_SUPPRESSED_LOW_RELEVANCE: "Not close enough to your company, so it stayed quiet.",
+    OUTCOME_SUPPRESSED_LOW_RELEVANCE: "Not close enough to your company, so it is only noted here.",
+    OUTCOME_BRIEF_LINE: "Might matter to your company, so it goes in your next brief.",
+    OUTCOME_SUPPRESSED_TRIAGE: _TRIAGE_DEFAULT_WORDS,
     OUTCOME_SUPPRESSED_BY_NOTES: "You told it to skip this, so it stayed quiet.",
     OUTCOME_HELD_DIGEST: "It already told you today, so this waits for the next summary.",
     OUTCOME_HELD_BRIEF: "It is watching quietly, so this goes in your next brief.",
@@ -929,11 +1072,18 @@ def _note_summary(text: str) -> str:
     return line[:1].upper() + line[1:]
 
 
-def check_note(item: WatchlistItem, tally: _PollTally, *, failed: bool = False) -> str:
-    """What this check found, and why it stayed quiet when it did."""
+def check_note(
+    item: WatchlistItem, tally: _PollTally, *, failed: bool = False, db_path: Path | None = None,
+) -> str:
+    """What this check found, and why it stayed quiet when it did. A find
+    triage has already turned down is not one it told."""
     if failed:
         return COULD_NOT_REACH
     if tally.told:
+        if len(tally.told_ids) == len(tally.told):
+            note = _told_note(list(zip(tally.told_ids, tally.told, strict=True)), db_path=db_path)
+            if note:
+                return note
         more = len(tally.told) - 1
         return f"Told you: {_note_summary(tally.told[-1])}." + (f" And {more} more." if more > 0 else "")
     for outcome, summary in reversed(tally.held):
@@ -1226,6 +1376,18 @@ async def _poll_one_watchlist_item(
             if not should_promote:
                 continue
 
+        where = placement(item, signal, enrichment_payload)
+        if where == "page":
+            _suppress(
+                signal_id, item, signal, OUTCOME_SUPPRESSED_LOW_RELEVANCE,
+                tally=tally, db_path=db_path,
+            )
+            continue
+        if where == "brief":
+            _suppress(signal_id, item, signal, OUTCOME_BRIEF_LINE, tally=tally, db_path=db_path)
+            _note_for_brief(item, signal, quiet=False)
+            continue
+
         if _hold_for_digest(item, now):
             # The watch already alerted inside the digest window: keep this
             # change for the one combined alert the window's end sends.
@@ -1240,6 +1402,7 @@ async def _poll_one_watchlist_item(
             enrichment=enrichment_payload,
         ):
             tally.told.append(signal.normalized_summary)
+            tally.told_ids.append(signal_id)
 
 
 
@@ -1350,6 +1513,8 @@ async def run_external_monitor_scan(
         per_source_start = datetime.now(UTC)
         tally = _PollTally()
         failed = False
+        if item.id is not None:
+            _POLLING.add((str(db_path), item.id))
         try:
             await _poll_one_watchlist_item(
                 item, now, budget=budget, tally=tally,
@@ -1378,9 +1543,13 @@ async def run_external_monitor_scan(
             failed = failed or tally.failed
             total_written += tally.written
             if item.id is not None:
+                # Recorded before the note is read, so a triage finishing
+                # from here on rewrites it rather than skipping it.
+                _LAST_TOLD[(str(db_path), item.id)] = list(zip(tally.told_ids, tally.told, strict=False))
+                _POLLING.discard((str(db_path), item.id))
                 try:
                     store.set_last_check_note(
-                        item.id, check_note(item, tally, failed=failed), db_path=db_path,
+                        item.id, check_note(item, tally, failed=failed, db_path=db_path), db_path=db_path,
                     )
                 except Exception:
                     logger.exception("monitoring.pipeline: last-check note failed for %r", item.slug)

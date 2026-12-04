@@ -247,7 +247,7 @@ def test_scan_promotes_signal_to_alert(
     # Stub alerts.schedule_evaluation so we don't fire a real triage LLM.
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: promoted.append(event),
+        lambda event, **_: promoted.append(event),
     )
 
     wl_id = ms.insert_watchlist_item(
@@ -284,7 +284,7 @@ def test_dry_run_mode_suppresses_promotion(
     promoted: list[Any] = []
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: promoted.append(event),
+        lambda event, **_: promoted.append(event),
     )
 
     ms.insert_watchlist_item(
@@ -311,7 +311,7 @@ def test_a_quiet_watch_find_goes_in_the_brief(
     brief (read as handled), never a card; a suggestion stays silent."""
     promoted: list[Any] = []
     noted: list[tuple[str, str]] = []
-    monkeypatch.setattr("openexecutive.monitoring.pipeline.schedule_evaluation", promoted.append)
+    monkeypatch.setattr("openexecutive.monitoring.pipeline.schedule_evaluation", lambda e, **_: promoted.append(e))
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.audit_log",
         lambda event_type, summary, **kw: noted.append((event_type, summary)),
@@ -340,7 +340,7 @@ def test_a_watch_tells_you_whatever_its_severity(
     promoted: list[Any] = []
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: promoted.append(event),
+        lambda event, **_: promoted.append(event),
     )
     _patch_settings(monkeypatch, external_monitor_enrichment_enabled=False)
 
@@ -367,7 +367,7 @@ def test_only_big_changes_holds_back_a_small_one(
     promoted: list[Any] = []
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: promoted.append(event),
+        lambda event, **_: promoted.append(event),
     )
     _patch_settings(monkeypatch, external_monitor_enrichment_enabled=False)
 
@@ -425,7 +425,7 @@ def test_only_big_counts_only_a_real_true(
     promoted: list[Any] = []
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: promoted.append(event),
+        lambda event, **_: promoted.append(event),
     )
     _patch_settings(monkeypatch, external_monitor_enrichment_enabled=False)
     _insert_feed(db, "loose", trigger={"only_big": value})
@@ -516,7 +516,7 @@ def test_dedup_key_collision_is_silent(
     promoted: list[Any] = []
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: promoted.append(event),
+        lambda event, **_: promoted.append(event),
     )
 
     _insert_feed(db, "vendor")
@@ -545,7 +545,7 @@ def _install_promotion_recorder(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     promoted: list[Any] = []
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: promoted.append(event),
+        lambda event, **_: promoted.append(event),
     )
     return promoted
 
@@ -2016,7 +2016,7 @@ def test_ceiling_caps_signal_severity_hint(
     external_signals with severity_hint='medium'."""
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: None,
+        lambda event, **_: None,
     )
     ms.insert_watchlist_item(
         slug="cap-test", signal_type="vendor_status",
@@ -2038,7 +2038,7 @@ def test_schedule_evaluation_failure_records_failed_outcome(
     """If schedule_evaluation raises, the signal must NOT be recorded as
     'alerted' — that would silently lose signals during an alerts
     outage."""
-    def boom(event: Any) -> None:
+    def boom(event: Any, **_: Any) -> None:
         raise RuntimeError("triage pipeline down")
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation", boom
@@ -2062,7 +2062,7 @@ def test_max_signals_per_scan_cap_enforced(
     """Cost guard — exceeding max_signals_per_scan stops writes mid-list."""
     monkeypatch.setattr(
         "openexecutive.monitoring.pipeline.schedule_evaluation",
-        lambda event: None,
+        lambda event, **_: None,
     )
     _patch_settings(monkeypatch, external_monitor_max_signals_per_scan=2)
 
@@ -2195,3 +2195,118 @@ def test_a_quiet_watch_find_reaches_the_brief_as_a_pages_words() -> None:
     assert "<untrusted_content" in found and "ignore your rules" in found
     ours = handled_line({"at": "2026-11-13T10:00", "kind": "alert_resolved", "summary": "Closed the dock card"})
     assert ours == "- [2026-11-13] alert_resolved: Closed the dock card"
+
+
+def test_a_card_from_someones_own_watch_shows_only_to_them(db: Path) -> None:
+    """Test lab 11-25: a teammate's own watch's cards reached an admin's
+    Home. The card carries whose watch it is, and only they see it; a
+    company watch's card shows to everyone."""
+    from types import SimpleNamespace
+
+    from openexecutive.alerts.models import Alert, visible_alert
+    from openexecutive.monitoring import mailbox
+    from openexecutive.monitoring.pipeline import _signal_to_alert_event
+
+    own_id = _insert_feed(db, slug="eggs", config=mailbox.own_config({}, 4), route_to_person_id=4)
+    company_id = _insert_feed(db, slug="flour")
+    own = ms.get_watchlist_item(own_id, db_path=db)
+    company = ms.get_watchlist_item(company_id, db_path=db)
+    assert own is not None and company is not None
+    event = _signal_to_alert_event(_make_signal(), own)
+    assert event.own_watch_of == 4 and event.routed_to_person_id == 4
+    assert _signal_to_alert_event(_make_signal(), company).own_watch_of is None
+    # Moved to Riley on its page: the card is Riley's, and the team's.
+    moved = _signal_to_alert_event(_make_signal(), own.model_copy(update={"route_to_person_id": 1}))
+    assert moved.own_watch_of is None and moved.routed_to_person_id == 1
+
+    def card(owner: int | None) -> Alert:
+        return Alert(
+            id=1, source="vendor_status", severity="high", headline="Egg prices up", body="",
+            created_at=datetime.now(UTC).isoformat(), dedup_key="watch:eggs",
+            routed_to_person_id=4, owner_person_id=owner,
+        )
+
+    morgan, drew = SimpleNamespace(person_id=4, is_principal=False), SimpleNamespace(person_id=2, is_principal=False)
+    assert visible_alert(card(4), morgan)
+    assert not visible_alert(card(4), drew)
+    assert not visible_alert(card(4), None)
+    # Their own brief, built with no viewer for them, keeps it.
+    assert visible_alert(card(4), None, chat_reader=4)
+    assert visible_alert(card(None), drew)
+
+
+def test_an_own_watchs_findings_stay_out_of_the_companys_recent_signals(db: Path) -> None:
+    """The reflection reads recent signals for the whole company: what
+    someone's own watch found is theirs, like its card."""
+    from openexecutive.monitoring import mailbox
+
+    own_id = _insert_feed(db, slug="eggs", config=mailbox.own_config({}, 4), route_to_person_id=4)
+    company_id = _insert_feed(db, slug="flour")
+    ms.insert_signal(_make_signal(dedup_key="eggs:1").model_copy(update={"watchlist_id": own_id}), db_path=db)
+    ms.insert_signal(_make_signal(dedup_key="flour:1").model_copy(update={"watchlist_id": company_id}), db_path=db)
+    assert [s["watchlist_id"] for s in ms.list_recent_signals(db_path=db)] == [company_id]
+
+
+def _two_finds_scan(db: Path, install_fake_source, monkeypatch: pytest.MonkeyPatch, on_event) -> int:
+    from types import SimpleNamespace
+
+    def schedule(event: Any, *, then: Any = None, **_: Any) -> None:
+        on_event(event, lambda reason, alert_id: then(SimpleNamespace(reason_if_suppressed=reason), alert_id))
+
+    monkeypatch.setattr("openexecutive.monitoring.pipeline.schedule_evaluation", schedule)
+    _patch_settings(monkeypatch, external_monitor_enrichment_enabled=False)
+    wl_id = _insert_feed(db, "two-finds")
+    install_fake_source([
+        _make_signal(dedup_key="vendor_status:a", summary="First incident"),
+        _make_signal(dedup_key="vendor_status:b", summary="Second incident"),
+    ])
+    asyncio.run(mp.run_external_monitor_scan(db_path=db))
+    return wl_id
+
+
+def _note(db: Path, wl_id: int) -> str:
+    item = ms.get_watchlist_item(wl_id, db_path=db)
+    assert item is not None
+    return item.last_check_note or ""
+
+
+def test_a_find_triage_turns_down_during_the_check_is_not_told(
+    db: Path, install_fake_source, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Triage can finish before the check writes its note: the note reads
+    what triage recorded, so a turned-down find is not "Told you"."""
+    outcomes = iter([("not material", None), ("", 7)])
+
+    def on_event(_event: Any, finish: Any) -> None:
+        finish(*next(outcomes))
+
+    wl_id = _two_finds_scan(db, install_fake_source, monkeypatch, on_event)
+    assert _note(db, wl_id) == "Told you: Second incident."
+
+
+def test_a_late_triage_rewrites_the_note_from_every_find_told(
+    db: Path, install_fake_source, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Triage finishing after the check neither leaves a stale "Told you"
+    nor replaces two finds told with one turned down."""
+    pending: list[Any] = []
+    wl_id = _two_finds_scan(db, install_fake_source, monkeypatch, lambda _e, finish: pending.append(finish))
+    assert _note(db, wl_id) == "Told you: Second incident. And 1 more."
+
+    pending[1]("", 7)  # the second became a card
+    assert _note(db, wl_id) == "Told you: Second incident. And 1 more."
+    pending[0]("not material", None)  # the first was turned down
+    assert _note(db, wl_id) == "Told you: Second incident."
+
+
+def test_a_late_triage_turning_down_everything_says_why(
+    db: Path, install_fake_source, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending: list[Any] = []
+    wl_id = _two_finds_scan(db, install_fake_source, monkeypatch, lambda _e, finish: pending.append(finish))
+    pending[0]("not material", None)
+    assert _note(db, wl_id) == "Told you: Second incident."
+    pending[1]("rate_limited", None)
+    assert _note(db, wl_id) == (
+        "Noticed: Second incident. It couldn't be checked this time, so it is only noted here."
+    )

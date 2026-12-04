@@ -823,3 +823,19 @@ async def test_a_store_failure_is_one_fixed_error(progress_source: AsyncMock) ->
     with pytest.raises(RuntimeError) as caught:
         await mcp_server.post_progress_update(**PROGRESS_ARGS)
     assert str(caught.value) == mcp_server.PROGRESS_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_people_roster_shows_a_relationship_to_the_principal_only(roster: dict[str, int]) -> None:
+    people_store.update_person(roster["teammate"], relationship="Son")
+    people_registry.invalidate()
+
+    async def ben_as(person_id: int, is_principal: bool) -> dict[str, Any]:
+        with patch.object(
+            mcp_server, "_require_person", AsyncMock(return_value=mcp_server.McpCaller(person_id, is_principal))
+        ):
+            out = json.loads(await mcp_server.people_roster())
+        return next(p for p in out if p["id"] == roster["teammate"])
+
+    assert (await ben_as(roster["principal"], True))["relationship"] == "Son"
+    assert (await ben_as(roster["teammate"], False))["relationship"] == ""

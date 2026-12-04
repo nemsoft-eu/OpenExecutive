@@ -1,22 +1,25 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import BrandMark from "@/components/BrandMark";
 import ApprovalsChip from "@/components/shell/ApprovalsChip";
 import Icon, { IconName } from "@/components/Icon";
 import UserBadge from "@/components/UserBadge";
+import { BetaTag } from "@/components/ui/BetaTag";
 import { useWorkspace } from "@/components/workspace/WorkspaceContext";
 import {
   buildDestinations,
+  groupBySection,
   isDestinationActive,
   isAdvancedPath,
   isNavActive,
   NEW_CHAT_DESCRIPTION,
   SETTINGS_NAV_ITEM,
+  type NavSectionKey,
 } from "@/components/shell/navConfig";
-import { getReviewStats, listMemoryChanges, listUnansweredQuestions } from "@/lib/api";
+import { CHATS_READ_EVENT, getReviewStats, getTexts, getUnreadChats, listMemoryChanges, listUnansweredQuestions, TEXTS_CHANGED_EVENT } from "@/lib/api";
 import { MEMORY_VISITED_EVENT, readLastVisit, writeLastVisit } from "@/lib/memoryChanges";
 
 /**
@@ -78,14 +81,19 @@ export default function AppSidebar({
   }, [pathname]);
 
   const memoryNews = useMemoryNews(pathname);
+  const chatsBadge = useUnreadChats(pathname);
 
   const destinations = buildDestinations({
     isOnboarded,
     reviewBadge,
+    chatsBadge,
     mode,
     roleKind: role.role_kind,
     hasDepartments,
+    textsEnabled: useTextsNav(),
   });
+  const sections = groupBySection(destinations);
+  const [folded, toggleFolded] = useFoldedSections();
   const newChatActive = home ? home.mode === "chat" && home.activeSessionId === undefined : false;
 
   return (
@@ -141,23 +149,56 @@ export default function AppSidebar({
       {/* The six places. Everything else is a tab inside one of them, or a
           tool on Settings. */}
       <nav aria-label="Main" className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-2">
-        <div className="space-y-1">
-          {destinations.map((d) => {
-            const isHome = d.key === "home";
-            const active =
-              isHome && home ? home.mode === "briefing" : isDestinationActive(d, pathname);
+        <div className="space-y-2">
+          {sections.map((section) => {
+            const isActive = (d: (typeof destinations)[number]) =>
+              d.key === "home" && home ? home.mode === "briefing" : isDestinationActive(d, pathname);
+            // The heading holding the page you're on never folds it away.
+            const holdsPage = section.items.some(isActive);
+            const open = holdsPage || !folded.includes(section.key);
+            const listId = `nav-section-${section.key}`;
+            const rows = (
+              <div id={listId} className="space-y-1">
+                {section.items.map((d) => {
+                  const isHome = d.key === "home";
+                  return (
+                    <NavRow
+                      key={d.key}
+                      href={isHome && home ? undefined : d.href}
+                      onClick={isHome && home ? home.onBriefing : onClose}
+                      label={d.label}
+                      icon={d.icon}
+                      description={d.description}
+                      active={isActive(d)}
+                      badge={d.badge}
+                      beta={d.beta}
+                      dot={d.key === "pulse" && memoryNews}
+                    />
+                  );
+                })}
+              </div>
+            );
+            // No heading (Home on top): its rows, always showing.
+            if (!section.label) return <div key={section.key}>{rows}</div>;
             return (
-              <NavRow
-                key={d.key}
-                href={isHome && home ? undefined : d.href}
-                onClick={isHome && home ? home.onBriefing : onClose}
-                label={d.label}
-                icon={d.icon}
-                description={d.description}
-                active={active}
-                badge={d.badge}
-                dot={d.key === "pulse" && memoryNews}
-              />
+              <div key={section.key}>
+                <button
+                  type="button"
+                  onClick={() => toggleFolded(section.key)}
+                  disabled={holdsPage}
+                  aria-expanded={open}
+                  aria-controls={listId}
+                  className="w-full flex items-center gap-1.5 px-3 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-fg-muted hover:text-fg disabled:hover:text-fg-muted cursor-pointer disabled:cursor-default"
+                >
+                  <span className="flex-1 text-left">{section.label}</span>
+                  <Icon
+                    name="chevron-right"
+                    size="w-3.5 h-3.5"
+                    className={`transition-transform ${open ? "rotate-90" : ""} ${holdsPage ? "opacity-0" : ""}`}
+                  />
+                </button>
+                {open && rows}
+              </div>
             );
           })}
         </div>
@@ -236,6 +277,7 @@ function NavRow({
   description,
   active,
   badge,
+  beta,
   dot,
 }: {
   href?: string;
@@ -246,6 +288,8 @@ function NavRow({
   description?: string;
   active: boolean;
   badge?: number;
+  /** Still new: a small "Beta" tag after the label. */
+  beta?: boolean;
   /** Something new to see there (Memory, since the last visit). */
   dot?: boolean;
 }) {
@@ -261,13 +305,81 @@ function NavRow({
       className={`w-full text-left px-3 h-11 rounded-xl flex items-center gap-3 text-[15px] transition-colors cursor-pointer ${tone}`}
     >
       <Icon name={icon} size="w-5 h-5" />
-      <span className="flex-1 truncate">{label}</span>
+      <span className="flex-1 min-w-0 flex items-center gap-2">
+        <span className="truncate">{label}</span>
+        {beta && <BetaTag />}
+      </span>
       {badge != null && badge > 0 && <Badge count={badge} />}
       {dot && (
         <span className="h-2 w-2 rounded-full bg-emerald-400" role="status" aria-label="New since your last visit" />
       )}
     </SidebarEntry>
   );
+}
+
+// Which sidebar headings this browser folded away.
+const FOLDED_KEY = "oe.nav.folded";
+
+// Every sidebar on the page reads the same saved value and hears a change.
+const foldListeners = new Set<() => void>();
+
+function savedFolded(): string {
+  try {
+    return window.localStorage.getItem(FOLDED_KEY) ?? "[]";
+  } catch {
+    return "[]";
+  }
+}
+
+function useFoldedSections(): [NavSectionKey[], (key: NavSectionKey) => void] {
+  const raw = useSyncExternalStore(
+    (onChange) => {
+      foldListeners.add(onChange);
+      return () => foldListeners.delete(onChange);
+    },
+    savedFolded,
+    // Before the page loads in the browser: every heading open.
+    () => "[]",
+  );
+  const folded = useMemo<NavSectionKey[]>(() => {
+    try {
+      const saved: unknown = JSON.parse(raw);
+      return Array.isArray(saved) ? saved.filter((k): k is NavSectionKey => typeof k === "string") : [];
+    } catch {
+      return [];
+    }
+  }, [raw]);
+  const toggle = (key: NavSectionKey) => {
+    const next = folded.includes(key) ? folded.filter((k) => k !== key) : [...folded, key];
+    try {
+      window.localStorage.setItem(FOLDED_KEY, JSON.stringify(next));
+    } catch {
+      // Storage is off: nothing to remember it in.
+    }
+    foldListeners.forEach((hear) => hear());
+  };
+  return [folded, toggle];
+}
+
+/** Whether Texts belongs in this person's menu: on for the company, set up
+ * or not (the Texts page walks them through setup). Looked at once, then
+ * again when they flip it. */
+function useTextsNav(): boolean {
+  const [on, setOn] = useState(false);
+  const [flips, setFlips] = useState(0);
+  useEffect(() => {
+    const onFlip = () => setFlips((n) => n + 1);
+    window.addEventListener(TEXTS_CHANGED_EVENT, onFlip);
+    return () => window.removeEventListener(TEXTS_CHANGED_EVENT, onFlip);
+  }, []);
+  useEffect(() => {
+    const ctl = new AbortController();
+    getTexts(ctl.signal)
+      .then((t) => setOn(Boolean(t?.available)))
+      .catch(() => {});
+    return () => ctl.abort();
+  }, [flips]);
+  return on;
 }
 
 /** Whether Memory has something new since it was last opened in this
@@ -311,6 +423,41 @@ function useMemoryNews(pathname: string): boolean {
 
   // On Memory itself there is nothing to point at; the visit restarts the clock.
   return news && !pathname.startsWith("/memories");
+}
+
+// How often the Chats badge reads again while the page is in view: a report
+// back lands in a chat with nothing else on the page changing.
+const UNREAD_POLL_MS = 60_000;
+
+/** The Chats badge: how many of the person's own chats have a reply they
+ * haven't opened (a booked call's report, a turn that finished on its own).
+ * Read on navigation, when a chat is opened, when the tab comes back into
+ * view, and every minute while it is in view. A failed read keeps the last
+ * count. */
+function useUnreadChats(pathname: string): number {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    let live = true;
+    const read = () => {
+      if (document.hidden) return;
+      getUnreadChats()
+        .then((n) => {
+          if (live) setCount(n);
+        })
+        .catch(() => {});
+    };
+    read();
+    const timer = setInterval(read, UNREAD_POLL_MS);
+    window.addEventListener(CHATS_READ_EVENT, read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      live = false;
+      clearInterval(timer);
+      window.removeEventListener(CHATS_READ_EVENT, read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [pathname]);
+  return count;
 }
 
 function Badge({ count }: { count: number }) {

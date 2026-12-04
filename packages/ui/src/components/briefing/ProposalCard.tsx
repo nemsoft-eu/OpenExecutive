@@ -14,7 +14,9 @@ import {
   type PersonBriefItem,
   type ProposalItem,
   cardCall,
+  markCardSeen,
 } from "@/lib/api";
+import { chatHref } from "@/lib/approvals";
 import { type SnoozeChoice, snoozeChoices } from "@/lib/snooze";
 
 import CardTalk from "./CardTalk";
@@ -310,7 +312,12 @@ export default function ProposalCard({
       {hasDetails ? (
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() => {
+            // Opening a card that is only to know reads it: it stays here
+            // for now and is in Tidied up, with Undo, on the next load.
+            if (!expanded && view?.clears_on_open) void markCardSeen(proposal.alert_id);
+            setExpanded((v) => !v);
+          }}
           aria-expanded={expanded}
           className="block w-full cursor-pointer rounded-lg text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
         >
@@ -319,6 +326,8 @@ export default function ProposalCard({
       ) : (
         <div>{header}</div>
       )}
+
+      {view?.why && <WhyYou text={view.why.text} href={chatHref(view.why.session_id || null)} />}
 
       {view?.waiting_because && (
         <p className="mt-2 text-sm leading-snug text-fg-muted break-words">
@@ -338,6 +347,11 @@ export default function ProposalCard({
           }}
           disabled={busy}
           onPick={settled ? undefined : (o) => void pick(o)}
+          onSkip={
+            sideDismiss?.onSelect && !settled && showActions
+              ? { label: sideDismiss.label, onSelect: sideDismiss.onSelect }
+              : undefined
+          }
           onSaid={(r) => {
             setSaid({ card: r.card, from: loaded });
             if (r.closed_alert_ids?.length) onClosed?.(r.closed_alert_ids);
@@ -470,6 +484,22 @@ export default function ProposalCard({
             </Button>
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+/** Why the reader is getting this card ("Why you"): the ask that made it,
+ *  with a link back to their own chat when there is one. */
+function WhyYou({ text, href }: { text: string; href: string | null }) {
+  return (
+    <div className="mt-3 rounded-xl border border-accent/35 bg-accent/10 px-3.5 py-2.5">
+      <div className="text-xs font-semibold text-accent">Why you</div>
+      <p className="mt-0.5 text-[15px] leading-snug text-fg break-words">{text}</p>
+      {href && (
+        <Link href={href} className="mt-1 inline-block text-sm text-accent hover:underline">
+          Open that chat →
+        </Link>
       )}
     </div>
   );

@@ -1,7 +1,9 @@
+import json
 import logging
 import os
 import re
 import threading
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -11,6 +13,9 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 # One PYTHON_JOB_EXTRA_LIBRARIES entry: a package name, optionally with its
 # import name when that differs ("scikit-learn (import sklearn)").
 _EXTRA_LIBRARY = re.compile(r"[A-Za-z0-9_.\-]+( \(import [A-Za-z0-9_.]+\))?")
+# One PYTHON_JOB_EXTRA_COMMANDS entry: a command, optionally with the one-word
+# product it belongs to ("soffice (LibreOffice)"), never free text.
+_EXTRA_COMMAND = re.compile(r"[A-Za-z0-9_.\-]+( \([A-Z][A-Za-z0-9\-]{0,30}\))?")
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 # Walk up from this file to find the repo root .env. If no .env exists
@@ -71,6 +76,62 @@ _DEFAULT_OPENROUTER_CATALOG_PROVIDERS: tuple[str, ...] = (
 _DEFAULT_OPENROUTER_CATALOG_REFRESH_S = 6 * 60 * 60.0
 
 
+# Claude as the Council names it, and the id a cloud serves a model under
+# (``global.anthropic.claude-sonnet-5-5-v1:0``, ``claude-sonnet-5-5@20260301``).
+# Both end up in a request path, so neither may hold ``/``, ``?`` or ``#``.
+_CLOUD_CLAUDE_NAME = re.compile(r"claude-[a-z]+-\d[a-z0-9.-]*")
+_CLOUD_MODEL_ID = re.compile(r"[A-Za-z0-9._:@-]+")
+# A region or project id; both become part of the cloud's host or path.
+_CLOUD_REGION = re.compile(r"[a-z0-9-]+")
+# The only place a service account key may send itself for a token.
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+
+def _check_service_account_key(raw: str) -> None:
+    """VERTEX_CREDENTIALS_JSON is a service account key that gets its token
+    from Google. Errors never quote it: it holds the private key."""
+    try:
+        info = json.loads(raw)
+    except ValueError:
+        raise ValueError("VERTEX_CREDENTIALS_JSON isn't JSON") from None
+    if not isinstance(info, dict) or info.get("type") != "service_account":
+        raise ValueError("VERTEX_CREDENTIALS_JSON isn't a service account key")
+    if info.get("token_uri", GOOGLE_TOKEN_URI) != GOOGLE_TOKEN_URI:
+        raise ValueError(f"VERTEX_CREDENTIALS_JSON's token_uri must be {GOOGLE_TOKEN_URI}")
+
+
+def _parse_model_map(v: Any, name: str) -> dict[str, str]:
+    """``model=deployment`` pairs (comma-separated) or a JSON object, for a
+    setting that maps model names to a backend's own names. Blank → ``{}``."""
+    if isinstance(v, dict):
+        pairs = list(v.items())
+    elif v is None or _blank_or_comment(v):
+        return {}
+    elif isinstance(v, str) and v.strip().startswith("{"):
+        loaded = json.loads(v)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{name} must be a JSON object or model=deployment pairs")
+        pairs = list(loaded.items())
+    elif isinstance(v, str):
+        pairs = []
+        for item in v.split(","):
+            if not item.strip():
+                continue
+            model, sep, target = item.partition("=")
+            if not sep:
+                raise ValueError(f"{name}: {item.strip()!r} is not model=deployment")
+            pairs.append((model, target))
+    else:
+        raise ValueError(f"{name} must be a JSON object or model=deployment pairs")
+    out: dict[str, str] = {}
+    for model, target in pairs:
+        model, target = str(model).strip(), str(target).strip()
+        if not model or not target:
+            raise ValueError(f"{name}: every entry needs a model and a deployment")
+        out[model] = target
+    return out
+
+
 def _parse_csv_list(v: Any) -> list[str]:
     """Env-var list parsing shared by the comma-separated ``*_MODELS`` /
     ``*_PROVIDERS`` settings: accepts a real list or ``"a, b,,c"``, strips
@@ -92,6 +153,22 @@ def _parse_csv_list(v: Any) -> list[str]:
 MAX_FUTURE_SKEW_HOURS = 24 * 365
 MAX_SIGNAL_AGE_DAYS = 365 * 100
 
+
+def _short_names(v: str | None, item_re: re.Pattern[str], env: str, kind: str) -> str | None:
+    """A short comma-separated list of names for a tool description, or None.
+
+    It goes into a tool description, so only names matching ``item_re``. A bad
+    value is dropped, not fatal: it is optional and the control plane may push
+    it to machines that must still boot."""
+    v = " ".join((v or "").split())
+    if not v:
+        return None
+    items = [item.strip() for item in v.split(",")]
+    if len(v) > 300 or not all(item_re.fullmatch(item) for item in items):
+        logging.getLogger(__name__).warning("%s ignored: not a short comma-separated list of %s", env, kind)
+        return None
+    return ", ".join(items)
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=str(_ENV_FILE),
@@ -101,6 +178,9 @@ class Settings(BaseSettings):
         # `make dev` exports those as empty strings; without this flag an
         # optional int like DISCORD_NOTIFY_CHANNEL_ID crashes startup.
         env_ignore_empty=True,
+        # A failed check never prints the settings it was given: they hold
+        # keys (a Vertex service account key is a whole setting).
+        hide_input_in_errors=True,
     )
 
     # Optional: a deployment can run entirely on local / OpenRouter models
@@ -261,8 +341,10 @@ class Settings(BaseSettings):
     # ---- Speech to text (voice notes, the chat mic) ---------------------
     # Any server with the standard POST /audio/transcriptions call (OpenAI,
     # Groq, OpenRouter, a self-hosted Whisper server). Unset, it uses
-    # OpenRouter when OPENROUTER_API_KEY is set; with neither there is no
-    # transcription and voice notes get a line asking for text instead.
+    # OpenRouter when OPENROUTER_API_KEY is set, then Gemini when
+    # GEMINI_API_KEY is; with none there is no transcription here: the chat
+    # mic uses the browser's own speech recognition and voice notes get a
+    # line asking for text instead.
     transcription_base_url: str | None = Field(None, alias="TRANSCRIPTION_BASE_URL")
     transcription_api_key: str | None = Field(None, alias="TRANSCRIPTION_API_KEY")
     # Blank: elevenlabs/scribe-v2 on OpenRouter, whisper-1 elsewhere.
@@ -473,6 +555,148 @@ class Settings(BaseSettings):
             )
         return self
 
+    # ---- Azure (Microsoft Foundry / Azure OpenAI) -----------------------
+    # Models a company already runs in its own Azure account. Each model the
+    # Council and the model settings name (``claude-sonnet-5-5``,
+    # ``openai/gpt-6-astra``, ``meta-llama/llama-4-maverick``) is mapped to
+    # the deployment that serves it, and only mapped models go to Azure.
+    # Claude runs on Foundry's Anthropic endpoint (prompt caching and
+    # thinking kept); every other model on its OpenAI-compatible v1 endpoint.
+    #
+    #   AZURE_AI_ENDPOINT=https://contoso-ai.services.ai.azure.com
+    #   AZURE_AI_API_KEY=...            # or the three AZURE_AI_* Entra settings
+    #   AZURE_AI_DEPLOYMENTS=claude-sonnet-5-5=claude-sonnet-prod,openai/gpt-6-astra=gpt6
+    azure_ai_endpoint: str | None = Field(None, alias="AZURE_AI_ENDPOINT")
+    azure_ai_api_key: str | None = Field(None, alias="AZURE_AI_API_KEY")
+    # Sign in as an Entra app instead of with a key (client credentials).
+    azure_ai_tenant_id: str | None = Field(None, alias="AZURE_AI_TENANT_ID")
+    azure_ai_client_id: str | None = Field(None, alias="AZURE_AI_CLIENT_ID")
+    azure_ai_client_secret: str | None = Field(None, alias="AZURE_AI_CLIENT_SECRET")
+    # Unset: each endpoint's own audience (``providers.azure``).
+    azure_ai_token_scope: str | None = Field(None, alias="AZURE_AI_TOKEN_SCOPE")
+    # ``model=deployment`` pairs, comma-separated, or a JSON object.
+    azure_ai_deployments: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=dict, alias="AZURE_AI_DEPLOYMENTS"
+    )
+    azure_ai_timeout_s: float = Field(180.0, alias="AZURE_AI_TIMEOUT_S")
+
+    @field_validator("azure_ai_deployments", mode="before")
+    @classmethod
+    def _parse_azure_deployments(cls, v: Any) -> dict[str, str]:
+        return _parse_model_map(v, "AZURE_AI_DEPLOYMENTS")
+
+    @model_validator(mode="after")
+    def _validate_azure(self) -> "Settings":
+        if not self.azure_ai_deployments:
+            return self
+        endpoint = (self.azure_ai_endpoint or "").strip()
+        if not endpoint.startswith("https://"):
+            raise ValueError("AZURE_AI_DEPLOYMENTS needs AZURE_AI_ENDPOINT (https://<resource>.services.ai.azure.com)")
+        entra = (self.azure_ai_tenant_id, self.azure_ai_client_id, self.azure_ai_client_secret)
+        if not self.azure_ai_api_key and not all(entra):
+            raise ValueError(
+                "AZURE_AI_DEPLOYMENTS needs AZURE_AI_API_KEY, or AZURE_AI_TENANT_ID, "
+                "AZURE_AI_CLIENT_ID and AZURE_AI_CLIENT_SECRET for an Entra app"
+            )
+        return self
+
+    # ---- Claude on Amazon Bedrock / Google Vertex AI (providers.cloud) ----
+    # ``model=id`` pairs (comma-separated, or a JSON object): the Claude
+    # model as the Council names it, then the id the cloud serves it under.
+    #
+    #   BEDROCK_REGION=us-east-1
+    #   BEDROCK_API_KEY=...   # or BEDROCK_ACCESS_KEY_ID + BEDROCK_SECRET_ACCESS_KEY
+    #   BEDROCK_MODELS=claude-sonnet-5-5=global.anthropic.claude-sonnet-5-5-v1:0
+    bedrock_region: str | None = Field(None, alias="BEDROCK_REGION")
+    bedrock_api_key: str | None = Field(None, alias="BEDROCK_API_KEY")
+    bedrock_access_key_id: str | None = Field(None, alias="BEDROCK_ACCESS_KEY_ID")
+    bedrock_secret_access_key: str | None = Field(None, alias="BEDROCK_SECRET_ACCESS_KEY")
+    bedrock_models: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict, alias="BEDROCK_MODELS")
+    #   VERTEX_PROJECT_ID=my-project
+    #   VERTEX_REGION=global
+    #   VERTEX_CREDENTIALS_JSON={...}   # a service account key; unset = the machine's own
+    #   VERTEX_MODELS=claude-sonnet-5-5=claude-sonnet-5-5@20260301
+    vertex_project_id: str | None = Field(None, alias="VERTEX_PROJECT_ID")
+    vertex_region: str | None = Field(None, alias="VERTEX_REGION")
+    vertex_credentials_json: str | None = Field(None, alias="VERTEX_CREDENTIALS_JSON")
+    vertex_models: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict, alias="VERTEX_MODELS")
+    cloud_timeout_s: float = Field(180.0, alias="CLOUD_TIMEOUT_S")
+
+    @field_validator("bedrock_models", mode="before")
+    @classmethod
+    def _parse_bedrock_models(cls, v: Any) -> dict[str, str]:
+        return _parse_model_map(v, "BEDROCK_MODELS")
+
+    @field_validator("vertex_models", mode="before")
+    @classmethod
+    def _parse_vertex_models(cls, v: Any) -> dict[str, str]:
+        return _parse_model_map(v, "VERTEX_MODELS")
+
+    @field_validator("bedrock_region", "vertex_region", "vertex_project_id", mode="before")
+    @classmethod
+    def _strip_cloud_names(cls, v: Any) -> Any:
+        return v.strip() or None if isinstance(v, str) else v
+
+    @model_validator(mode="after")
+    def _validate_cloud_claude(self) -> "Settings":
+        for name, models in (("BEDROCK_MODELS", self.bedrock_models), ("VERTEX_MODELS", self.vertex_models)):
+            wrong = [m for m in models if not _CLOUD_CLAUDE_NAME.fullmatch(m)]
+            if wrong:
+                raise ValueError(f"{name} maps Claude models only; {', '.join(wrong)} isn't one")
+            bad_ids = [m for m, cloud_id in models.items() if not _CLOUD_MODEL_ID.fullmatch(cloud_id)]
+            if bad_ids:
+                raise ValueError(f"{name}: the id for {', '.join(bad_ids)} has characters a model id can't")
+        if self.bedrock_models:
+            if not self.bedrock_region:
+                raise ValueError("BEDROCK_MODELS needs BEDROCK_REGION (e.g. us-east-1)")
+            if bool(self.bedrock_access_key_id) != bool(self.bedrock_secret_access_key):
+                raise ValueError("BEDROCK_ACCESS_KEY_ID and BEDROCK_SECRET_ACCESS_KEY go together")
+        if self.bedrock_region and not _CLOUD_REGION.fullmatch(self.bedrock_region):
+            raise ValueError("BEDROCK_REGION isn't a region name (e.g. us-east-1)")
+        if self.vertex_models and not (self.vertex_project_id and self.vertex_region):
+            raise ValueError("VERTEX_MODELS needs VERTEX_PROJECT_ID and VERTEX_REGION")
+        if self.vertex_region and not _CLOUD_REGION.fullmatch(self.vertex_region):
+            raise ValueError("VERTEX_REGION isn't a region name (e.g. us-east5 or global)")
+        if self.vertex_project_id and not _CLOUD_REGION.fullmatch(self.vertex_project_id):
+            raise ValueError("VERTEX_PROJECT_ID isn't a project id (e.g. acme-ai)")
+        if self.vertex_credentials_json:
+            _check_service_account_key(self.vertex_credentials_json)
+        return self
+
+    # ---- Google and xAI keys (providers.vendors) -------------------------
+    # A key of the vendor's own sends its models (``google/…`` /
+    # ``x-ai/…``) straight to it instead of through OpenRouter. The model
+    # lists are what the Council offers with the key (OpenRouter's catalog
+    # adds the rest when it is on); the vendor's own id is the part after
+    # the slash.
+    gemini_api_key: str | None = Field(None, alias="GEMINI_API_KEY")
+    gemini_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["google/gemini-3.8-flash", "google/gemini-3.5-flash-lite"],
+        alias="GEMINI_MODELS",
+    )
+    xai_api_key: str | None = Field(None, alias="XAI_API_KEY")
+    xai_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["x-ai/grok-4.6", "x-ai/grok-4.5"],
+        alias="XAI_MODELS",
+    )
+    vendor_timeout_s: float = Field(180.0, alias="VENDOR_TIMEOUT_S")
+
+    @field_validator("gemini_models", "xai_models", mode="before")
+    @classmethod
+    def _parse_vendor_models(cls, v: Any) -> list[str]:
+        return _parse_csv_list(v)
+
+    @model_validator(mode="after")
+    def _validate_vendor_models(self) -> "Settings":
+        for name, prefix, models in (
+            ("GEMINI_MODELS", "google/", self.gemini_models),
+            ("XAI_MODELS", "x-ai/", self.xai_models),
+        ):
+            wrong = [m for m in models if not m.startswith(prefix)]
+            if wrong:
+                raise ValueError(f"{name} lists {', '.join(wrong)}: each model starts with {prefix}")
+        return self
+
     @model_validator(mode="after")
     def _validate_provider_available(self) -> "Settings":
         # At least one backend must be reachable, or every model call fails.
@@ -480,11 +704,19 @@ class Settings(BaseSettings):
             self.anthropic_api_key
             or self.openrouter_enabled
             or self.local_models_enabled
+            or self.azure_ai_deployments
+            or self.gemini_api_key
+            or self.xai_api_key
+            or self.bedrock_models
+            or self.vertex_models
         ):
             raise ValueError(
                 "No LLM provider configured. Set ANTHROPIC_API_KEY, or enable "
                 "OpenRouter (OPENROUTER_ENABLED=true + OPENROUTER_API_KEY), or "
-                "enable local models (LOCAL_MODELS_ENABLED=true + LOCAL_BASE_URL)."
+                "enable local models (LOCAL_MODELS_ENABLED=true + LOCAL_BASE_URL), "
+                "or map Azure deployments (AZURE_AI_ENDPOINT + AZURE_AI_DEPLOYMENTS), "
+                "or set GEMINI_API_KEY or XAI_API_KEY, or map Claude on Bedrock "
+                "(BEDROCK_MODELS) or Vertex (VERTEX_MODELS)."
             )
         return self
 
@@ -576,6 +808,15 @@ class Settings(BaseSettings):
     # ~3x faster and much cheaper; bump to `medium` when answers feel shallow.
     specialist_effort: Literal["low", "medium", "high", "xhigh", "max"] = Field(
         "low", alias="SPECIALIST_EFFORT"
+    )
+    # How hard work nobody is watching thinks: the Executive's scheduled turns
+    # (department work, follow-ups, nudges) and the passes that call tools on
+    # their own (the morning review and Take the lead, research, the chat
+    # look-back). Empty (the default) sends no thinking fields, as before; a
+    # level asks for adaptive thinking at that effort on every model that
+    # takes it (providers.registry.thinking_for_unattended).
+    unattended_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = Field(
+        "", alias="UNATTENDED_EFFORT"
     )
 
     @model_validator(mode="after")
@@ -866,6 +1107,12 @@ class Settings(BaseSettings):
     python_jobs_enabled: bool = Field(True, alias="PYTHON_JOBS_ENABLED")
     python_sandbox_dir: Path = Field(Path("/opt/pysandbox"), alias="PYTHON_SANDBOX_DIR")
     python_job_timeout_s: float = Field(120.0, alias="PYTHON_JOB_TIMEOUT_S", ge=5, le=900)
+    # How long a job on the job runner may run when the web chat that asked
+    # carries on without it (workflows/python_job_later.py): the turn waits a
+    # minute, then the job keeps going and its result is posted in the chat.
+    python_job_background_timeout_s: float = Field(
+        900.0, alias="PYTHON_JOB_BACKGROUND_TIMEOUT_S", ge=5, le=900
+    )
     # The sandbox process's data limit (RLIMIT_DATA): measured, pandas plus a
     # chart needs about 1.5 GB of it; 1 GB is too little.
     python_job_memory_mb: int = Field(1536, alias="PYTHON_JOB_MEMORY_MB", ge=512, le=16384)
@@ -880,6 +1127,13 @@ class Settings(BaseSettings):
     # tool's description (e.g. "scipy, scikit-learn (import sklearn)"). Used
     # only with PYTHON_JOB_RUNNER_URL; the local sandbox can't install more.
     python_job_extra_libraries: str | None = Field(None, alias="PYTHON_JOB_EXTRA_LIBRARIES")
+    # Command-line tools the runner has, which a job runs with subprocess
+    # (e.g. "ffmpeg, soffice (LibreOffice), pandoc"), named in the same
+    # description. Used only with PYTHON_JOB_RUNNER_URL.
+    python_job_extra_commands: str | None = Field(None, alias="PYTHON_JOB_EXTRA_COMMANDS")
+    # The runner can open the sites a job names (``sites``) for that job:
+    # the job tool then offers them. Used only with PYTHON_JOB_RUNNER_URL.
+    python_job_runner_sites: bool = Field(False, alias="PYTHON_JOB_RUNNER_SITES")
 
     @field_validator("python_job_runner_url")
     @classmethod
@@ -900,20 +1154,12 @@ class Settings(BaseSettings):
     @field_validator("python_job_extra_libraries")
     @classmethod
     def _validate_python_job_extra_libraries(cls, v: str | None) -> str | None:
-        # It goes into a tool description, so only package names, each with an
-        # optional import name ("scikit-learn (import sklearn)"). A bad
-        # value is dropped, not fatal: it is optional and the control plane may
-        # push it to machines that must still boot.
-        v = " ".join((v or "").split())
-        if not v:
-            return None
-        items = [item.strip() for item in v.split(",")]
-        if len(v) > 300 or not all(_EXTRA_LIBRARY.fullmatch(item) for item in items):
-            logging.getLogger(__name__).warning(
-                "PYTHON_JOB_EXTRA_LIBRARIES ignored: not a short comma-separated list of package names"
-            )
-            return None
-        return ", ".join(items)
+        return _short_names(v, _EXTRA_LIBRARY, "PYTHON_JOB_EXTRA_LIBRARIES", "package names")
+
+    @field_validator("python_job_extra_commands")
+    @classmethod
+    def _validate_python_job_extra_commands(cls, v: str | None) -> str | None:
+        return _short_names(v, _EXTRA_COMMAND, "PYTHON_JOB_EXTRA_COMMANDS", "command names")
 
     @model_validator(mode="after")
     def _validate_python_job_runner_key(self) -> "Settings":
@@ -1454,8 +1700,8 @@ class Settings(BaseSettings):
     # #80). 0 disables the gate. A timestamp more than a day in the FUTURE
     # is deferred instead (skipped, not recorded, re-judged once the date
     # passes) so a feed can't mute an announcement by post-dating it.
-    # Sources without an upstream timestamp (stock, page_watch, query) are
-    # unaffected.
+    # Sources without an upstream timestamp (stock, page_watch, a web search
+    # result with no publish date) are unaffected.
     external_monitor_max_signal_age_days: int = Field(
         7, ge=0, le=MAX_SIGNAL_AGE_DAYS, alias="EXTERNAL_MONITOR_MAX_SIGNAL_AGE_DAYS"
     )
@@ -1869,3 +2115,16 @@ def get_settings() -> Settings:
     with _settings_lock:
         _settings_cache = (key, mcp_config_file_present(settings.mcp_servers_config_path), settings)
     return settings.model_copy(deep=True)
+
+
+# Past its whole-turn deadline (``chat_stream_timeout_s``), what a background
+# turn still does: save the reply, name the chat, tell whoever started it.
+BACKGROUND_WRAP_UP_S = 120.0
+
+
+def background_turn_limit() -> timedelta:
+    """The longest a background turn (``api.routes.chat.start_background_turn``)
+    runs, start to end: its deadline plus the wrap-up. Whoever started it hears
+    how it went by then, so a record still saying "working" after this long
+    lost its turn (a restart) and reads as stopped."""
+    return timedelta(seconds=get_settings().chat_stream_timeout_s + BACKGROUND_WRAP_UP_S)

@@ -298,11 +298,22 @@ def test_fanout_cap_bounds_the_prepass() -> None:
 
 def _drive_agent_loop(
     prepass_enabled: bool,
+    *,
+    unattended: bool = False,
+    thinks: bool = False,
 ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
     """Run _stream_agent_loop with the pre-pass spied on.
 
+    ``unattended`` marks the turn's session unattended; ``thinks`` makes
+    ``thinking_for_unattended`` add thinking, as UNATTENDED_EFFORT would.
     Returns (pre-pass call kwargs, the message lists handed to messages_stream).
     """
+    from types import SimpleNamespace
+
+    from openexecutive.orchestrator.schedule_tools import current_session
+
+    def _thinking(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+        return {**kwargs, "thinking": {"type": "adaptive"}} if thinks else kwargs
     calls: list[dict[str, Any]] = []
 
     async def _spy(
@@ -358,14 +369,19 @@ def _drive_agent_loop(
         ):
             pass
 
-    with (
-        patch(
-            "openexecutive.orchestrator.executive.get_provider", return_value=provider
-        ),
-        patch.object(Executive, "_routing_prepass", new=_spy),
-        patch("openexecutive.orchestrator.executive._emit_cache_event"),
-    ):
-        asyncio.run(_drive())
+    token = current_session.set(SimpleNamespace(unattended=True) if unattended else None)  # type: ignore[arg-type]
+    try:
+        with (
+            patch(
+                "openexecutive.orchestrator.executive.get_provider", return_value=provider
+            ),
+            patch.object(Executive, "_routing_prepass", new=_spy),
+            patch("openexecutive.orchestrator.executive._emit_cache_event"),
+            patch("openexecutive.orchestrator.executive.thinking_for_unattended", new=_thinking),
+        ):
+            asyncio.run(_drive())
+    finally:
+        current_session.reset(token)
     return calls, streamed
 
 
@@ -386,6 +402,22 @@ def test_agent_loop_skips_the_prepass_when_disabled() -> None:
     # above means "pre-pass skipped", not "loop crashed before reaching it".
     assert len(streamed) == 1
     assert all(m["content"] != "PREPASS_MARKER" for m in streamed[0])
+
+
+def test_an_unattended_turn_that_thinks_skips_the_prepass() -> None:
+    """The pre-pass's tool_use turn carries no thinking block, so a turn the
+    loop sends with thinking on (UNATTENDED_EFFORT) must not start with it."""
+    calls, streamed = _drive_agent_loop(prepass_enabled=True, unattended=True, thinks=True)
+    assert calls == []
+    assert len(streamed) == 1
+    assert all(m["content"] != "PREPASS_MARKER" for m in streamed[0])
+
+
+def test_an_unattended_turn_that_does_not_think_keeps_the_prepass() -> None:
+    # Control: unattended alone (UNATTENDED_EFFORT off) still routes first.
+    calls, streamed = _drive_agent_loop(prepass_enabled=True, unattended=True, thinks=False)
+    assert len(calls) == 1
+    assert streamed and streamed[0][-1]["content"] == "PREPASS_MARKER"
 
 
 def test_uncapped_prepass_dispatches_every_pick() -> None:

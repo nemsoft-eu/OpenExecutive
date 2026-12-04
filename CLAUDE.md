@@ -97,17 +97,20 @@ RAG context goes in the **user turn**, not the system prompt.
    is silently ignored, so it looks like a check while doing nothing — which
    makes the exact key list load-bearing:
 
-   - **A chat scenario is judged on `query` and `expected_topics` only.**
-     `judge_chat` (`evals/judges.py`) interpolates nothing else. `id`, `domain`,
-     `description` and `company_context` are used by the runner for selection
-     and setup.
-   - **`required_routing` is read by no code in this repo.** The chat runner
-     calls `executive.chat()`, which surfaces no consulted-specialist list, so
-     routing is not observable there at all. Do not add it expecting an
-     assertion; pin routing behaviour in a unit test instead (see
-     `tests/unit/test_routing_prepass.py`).
-   - **`quality_criteria` reaches `judge_workflow` only**, for artifact
-     scenarios. On a chat scenario it is inert.
+   - **A chat scenario is judged on `query` and `expected_topics`**, plus a
+     section each for `peer_memory_context`, `workspace_mode: solo`,
+     `delegation` and `standing_facts` when the scenario sets them
+     (`judge_chat` in `evals/judges.py`). `id`, `domain`, `description` and
+     `company_context` are used by the runner for selection and setup.
+   - **`required_routing` (or `no_routing: true`) is a real check.** The chat
+     runner records the specialists a turn consulted (its `specialist_start`
+     debug events) and `evals/scenarios.py` `routing_check` fails the scenario
+     when a required one is missing, or when any was consulted under
+     `no_routing`. It runs only in the live eval suite, so still pin routing
+     behaviour in a unit test (see `tests/unit/test_routing_prepass.py`).
+   - **`quality_criteria` reaches `judge_workflow`** for artifact scenarios,
+     and the chat judge only inside the peer-memory and solo sections. On any
+     other chat scenario it is inert.
 
 6. If the agent introduces a new pattern (new tool, new routing path, new memory contract), update `packages/core/openexecutive/architecture/architecture-facts.yaml`. Pure additions to `SPECIALIST_REGISTRY` are auto-reflected in the `agents` section without YAML edits.
 
