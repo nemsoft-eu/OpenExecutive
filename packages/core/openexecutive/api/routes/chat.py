@@ -1819,9 +1819,6 @@ async def _run_chat_turn(
         from openexecutive.people.you import names_for
 
         timeline = TurnTimeline()
-        # The steps this stream shows the asker name them "you"
-        # (``turn_timeline.for_reader``); they are saved with names.
-        reader = await asyncio.to_thread(names_for, caller_person_id)
         timed_out = False
         client_disconnected = False
         stopped = False
@@ -1849,6 +1846,12 @@ async def _run_chat_turn(
                 turn_id, session.session_id, message,
                 person_id=caller_person_id, sender_surface=line_surface,
             )
+            # The steps this stream shows the asker name them "you"
+            # (``turn_timeline.for_reader``); they are saved with names.
+            # Read inside this try, the first await of the body: a page that
+            # leaves while it runs cancels the body here, and the finally
+            # below still lets the turn lock and the stop switch go.
+            reader = await asyncio.to_thread(names_for, caller_person_id)
             # A card this turn makes says it came from these words
             # (``alerts.origin``): the person's own, never what a button or
             # a card wrote for them ("" leaves the card no ask), nor a file's

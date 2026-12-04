@@ -6,6 +6,7 @@ generator, through the same registry the endpoint uses.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -145,3 +146,28 @@ def test_continuing_a_conversation_releases_its_turn_lock(
     assert second.status_code == 200
     assert _events(second.text)[-1]["type"] == "done"
     assert chat_route._session_turn_locks == {}
+
+
+def test_a_page_that_leaves_while_the_reader_is_read_releases_the_turn(
+    temp_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The reader is the stream's first await. A page that goes away then
+    # cancels the body there; outside the body's try the lock and the stop
+    # switch stayed held, and the chat's next message waited out the lock.
+    import asyncio
+
+    from openexecutive.people import you
+
+    read: list[Any] = []
+
+    def _left(person_id: Any) -> tuple[str, ...]:
+        read.append(person_id)
+        raise asyncio.CancelledError
+
+    _fake_executive(monkeypatch)
+    monkeypatch.setattr(you, "names_for", _left)
+    with contextlib.suppress(BaseException):
+        _client().post("/chat", json={"message": "book the room", "client_turn_id": CLIENT_ID})
+    assert len(read) == 1
+    assert chat_route._session_turn_locks == {}
+    assert chat_route._active_stops == {}
