@@ -159,16 +159,18 @@ async def mailbox_ready(person: Any, email: str, gmail: Any = None, *, on_its_ow
             409, "inbox_off",
             "Turn on As you to send from here, or send it from your mailbox.",
         )
-    added = mailboxes.key_of(person.email, {mailboxes.CARD_KEY: email})
-    watching = (
-        any(box.key == added and box.checking for box in mailboxes.list_for(person.id, person.email))
-        if gmail_key_mailbox(added) else get_watch(person.id).enabled
-    )
-    if on_its_own and not watching:
-        raise SendRefused(
-            409, "inbox_off",
-            "Turn on As you and Draft replies to your inbox to send from here, or send it from your mailbox.",
+    if on_its_own:
+        # Read only here: a tap never depends on the switches being readable.
+        added = mailboxes.key_of(person.email, {mailboxes.CARD_KEY: email})
+        watching = (
+            any(box.key == added and box.checking for box in mailboxes.list_for(person.id, person.email))
+            if gmail_key_mailbox(added) else get_watch(person.id).enabled
         )
+        if not watching:
+            raise SendRefused(
+                409, "inbox_off",
+                "Turn on As you and Draft replies to your inbox to send from here, or send it from your mailbox.",
+            )
     if _client_slot_active():
         raise SendRefused(409, "client_slot", "Sending from here is paused while a client is active. Send it from your mailbox.")
     client = gmail if gmail is not None else gmail_for(email)

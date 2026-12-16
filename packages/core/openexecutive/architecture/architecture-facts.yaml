@@ -12030,9 +12030,12 @@ integrations:
         sent; reads never raise. Pruned at 90 days, no row cap.
       - Chat apps only. For each people.store.active_principals() row,
         re-read via scheduler.runner._live_principal just before its send,
-        one scheduler.notices.tell(person, Notice(FOLLOW_UP, LABEL,
-        detail=text), chat_only=True) (the text goes as written, their
-        phone or browser told too; deliver_to_person underneath), run under
+        one deliver_to_person(person, text, chat_only=True), the text worded
+        by scheduler.notices.words(person, Notice(FOLLOW_UP, LABEL,
+        detail=text)) (as written). Not notices.tell: its phone and browser
+        leg runs before deliver_to_person, outside the outbound guard and
+        the roster gate, and counts as delivered when the DM is refused, so
+        the update would never be held. Run under
         set_session(None), restrict_to_principal(), via_app(source),
         recorded_as(BRIEF_DELIVERY_KIND), tag_proactive("progress_update",
         "progress:<id>") and track_holds(). Not inside private_rows(): that

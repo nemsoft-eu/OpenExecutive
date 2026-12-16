@@ -347,8 +347,8 @@ class MorningBriefWorkflow(Workflow):
             tz = get_user_timezone()
             week = await week_ahead.read_week_calendar(now, tz) if own_private_ok else None
             week_calendar_read = week is not None
-            # Solo reads it for every run already; in team it is the owner's
-            # own, so only on a run for them.
+            # Solo has read it already on a run that is the owner's alone; in
+            # team it is the owner's own too, so only on such a run.
             due_week = today_data.get("due_soon")
             if due_week is None:
                 due_week = principal_due_soon() if own_private_ok else []
