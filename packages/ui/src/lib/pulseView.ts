@@ -12,7 +12,9 @@ export type PulseView =
   | "schedule"
   | "activity"
   | "worked_out"
-  | "initiatives"
+  | "topics"
+  | "everything"
+  | "skills"
   | "advice"
   | "corrections"
   | "history"
@@ -20,7 +22,8 @@ export type PulseView =
 
 export const MEMORY_VIEWS = [
   "worked_out",
-  "initiatives",
+  "topics",
+  "skills",
   "advice",
   "corrections",
   "history",
@@ -48,13 +51,18 @@ export function pulseViewFor(tab: string | null | undefined): PulseView {
     // Decisions are kept as facts now, with the rest of what you taught it.
     case "decisions":
       return "corrections";
+    // Projects are topic pages now.
+    case "initiatives":
+      return "topics";
     case "worked-out":
     case "worked_out":
       return "worked_out";
     case "value":
     case "month":
       return "value";
-    case "initiatives":
+    case "topics":
+    case "everything":
+    case "skills":
     case "advice":
     case "corrections":
     case "history":

@@ -73,7 +73,8 @@ DRAFT_ARTIFACT_TOOL: dict[str, Any] = {
         "something you created in one of the principal's connected apps. "
         "It belongs to the person you are talking with: it lands in their "
         "'/today' review queue and on their Made for you page with your "
-        "rationale attached, and nobody else can open it. The result "
+        "rationale attached. Nobody else can open it unless they share it "
+        "with a teammate, who sees the document but never your rationale. The result "
         "gives you its id and a link to share. It does NOT page or DM "
         "anyone. When the principal ASKS for a written deliverable, always "
         "publish it with this tool and reply with the link. When you draft "
@@ -195,7 +196,8 @@ LIST_ARTIFACTS_TOOL: dict[str, Any] = {
     "description": (
         "List deliverables you have already produced for the person you are "
         "talking with — their drafted artifacts, their workflow outputs and "
-        "the team's scheduled ones — newest first, with id, title, format "
+        "the team's scheduled ones, and those a teammate shared with them "
+        "(marked shared_with_you_by) — newest first, with id, title, format "
         "and a short preview. Use it before writing something that may "
         "already exist, or to find the artifact they are referring to."
     ),
@@ -218,8 +220,9 @@ LIST_ARTIFACTS_TOOL: dict[str, Any] = {
 GET_ARTIFACT_TOOL: dict[str, Any] = {
     "name": "get_artifact",
     "description": (
-        "Read one of your artifacts by id (from list_artifacts, a link, or "
-        "the principal). Returns its content as text — Markdown for "
+        "Read one of your artifacts, or one a teammate shared with the person "
+        "you are talking with, by id (from list_artifacts, a link, or the "
+        "principal). Returns its content as text — Markdown for "
         "documents, tables for spreadsheets, the readable text of a web "
         "page, or the summary and URL of a link. Use it to cite, build on "
         "or revise earlier work."
@@ -363,8 +366,17 @@ async def handle_draft_artifact(tool_input: dict[str, Any]) -> str:
 async def handle_list_artifacts(tool_input: dict[str, Any]) -> str:
     query = str(tool_input.get("query") or "").strip().lower()
     limit = _clamp_int(tool_input.get("limit"), _LIST_DEFAULT, 1, _LIST_MAX)
+    viewer = current_viewer()
     try:
-        records = list_artifacts(_LIST_SCAN, viewer=current_viewer())
+        records = list_artifacts(_LIST_SCAN, viewer=viewer)
+        # And what teammates shared with them, marked as such.
+        from openexecutive.orchestrator.artifact_shares import shared_with_me
+
+        own = {r.id for r in records}
+        theirs = [(rec, sharer) for rec, sharer in await asyncio.to_thread(shared_with_me, viewer) if rec.id not in own]
+        shared = {rec.id: sharer for rec, sharer in theirs}
+        if theirs:
+            records = sorted([*records, *(rec for rec, _ in theirs)], key=lambda r: r.created_at, reverse=True)
     except Exception as exc:
         logger.exception("list_artifacts failed")
         return _err(f"list failed: {exc}")
@@ -386,6 +398,7 @@ async def handle_list_artifacts(tool_input: dict[str, Any]) -> str:
             "source": rec.source_label,
             "created_at": rec.created_at,
             "preview": preview,
+            **({"shared_with_you_by": _person_name(shared[rec.id])} if rec.id in shared else {}),
         })
         if len(items) >= limit:
             break
@@ -398,7 +411,10 @@ async def handle_get_artifact(tool_input: dict[str, Any]) -> str:
     try:
         # Off the event loop, as the draft and download are: a sheet at the
         # cap is tens of MB to read and parse.
-        rec = await asyncio.to_thread(load_artifact, composite_id, viewer=current_viewer())
+        # Theirs, or one a teammate shared with them (read only).
+        from openexecutive.orchestrator.artifact_shares import open_for
+
+        rec = await asyncio.to_thread(open_for, composite_id, viewer=current_viewer())
     except (MalformedArtifactId, ArtifactNotFound) as exc:
         return _err(str(exc))
 
@@ -512,6 +528,13 @@ def _retire_superseded(prior_id: str, viewer: Viewer) -> None:
                 set_status(prior.id or 0, "read")
     except Exception:
         logger.exception("draft_artifact: retiring superseded %s failed", prior_id)
+
+
+def _person_name(person_id: int) -> str:
+    from openexecutive.people.store import get_person
+
+    person = get_person(person_id)
+    return person.full_name if person is not None else "a teammate"
 
 
 def _clamp_int(raw: Any, default: int, lo: int, hi: int) -> int:

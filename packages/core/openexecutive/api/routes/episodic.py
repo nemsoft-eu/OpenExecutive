@@ -19,15 +19,14 @@ from openexecutive.memory.episodic import (
     get_initiative,
     list_advice,
     list_initiatives,
+    share_initiative,
     update_advice,
     update_decision,
     update_initiative,
 )
 from openexecutive.memory.facts import (
     Fact,
-    approve_fact,
     decision_rows,
-    decline_fact,
     get_fact,
     list_facts,
     readable,
@@ -80,13 +79,20 @@ class DecisionOut(Decision):
     can_share: bool = False
     # The caller may make it private again (a shared one they recorded).
     can_make_private: bool = False
-    # Shared by a teammate whose facts the principal approves first: not the
-    # team's yet.
-    waiting_for_approval: bool = False
 
 
 class DecisionShare(BaseModel):
     shared: bool
+
+
+class InitiativeOut(Initiative):
+    # Only the caller reads it: it came up in their own chat and they have
+    # not shared it with the team.
+    private: bool = False
+    # The caller may share it with the team (their own private initiative).
+    can_share: bool = False
+    # The caller may make it private again (one they shared).
+    can_make_private: bool = False
 
 
 def _decision_reader(request: Request) -> tuple[int | None, bool]:
@@ -113,10 +119,7 @@ def _decision_out(fact: Fact, reader: int | None, principal: bool) -> DecisionOu
         **_as_decision(fact).model_dump(),
         private=private,
         can_share=private and fact.private_to_person_id == reader and fact.status == "active",
-        can_make_private=not private and own and (
-            fact.status == "active" or (fact.status == "proposed" and fact.recorded_by_role == "teammate")
-        ),
-        waiting_for_approval=fact.status == "proposed",
+        can_make_private=not private and own and fact.status == "active",
     )
 
 
@@ -189,30 +192,76 @@ def share_decision_route(decision_id: int, body: DecisionShare, request: Request
 # --- Initiatives ---
 
 
-@router.get("/memories/initiatives", response_model=list[Initiative])
-def get_initiatives() -> list[Initiative]:
-    return list_initiatives()
+def _initiative_out(initiative: Initiative, reader: int | None) -> InitiativeOut:
+    private = initiative.private_to_person_id is not None
+    return InitiativeOut(
+        **initiative.model_dump(),
+        private=private,
+        can_share=private and reader is not None and initiative.private_to_person_id == reader,
+        can_make_private=not private and reader is not None and initiative.shared_by_person_id == reader,
+    )
 
 
-@router.patch("/memories/initiatives/{initiative_id}", response_model=Initiative)
-def patch_initiative(initiative_id: int, body: InitiativeUpdate, request: Request) -> Initiative:
-    # Initiatives are the company's memory, read on everyone's turns: changed
-    # as the team's decisions are (``patch_decision``).
-    _require_principal(request, "change an initiative")
-    if not update_initiative(initiative_id, **body.model_dump(exclude_unset=True)):
+def _own_private_initiative(initiative_id: int, reader: int | None) -> bool:
+    mine = get_initiative(initiative_id, reader=reader)
+    return mine is not None and mine.private_to_person_id is not None
+
+
+@router.get("/memories/initiatives", response_model=list[InitiativeOut])
+def get_initiatives(request: Request) -> list[InitiativeOut]:
+    """The team's initiatives, and the caller's own private ones (a project
+    that came up in someone's own chat is theirs alone until they share it)."""
+    reader, _principal = _decision_reader(request)
+    return [_initiative_out(i, reader) for i in list_initiatives(reader=reader)]
+
+
+@router.patch("/memories/initiatives/{initiative_id}", response_model=InitiativeOut)
+def patch_initiative(initiative_id: int, body: InitiativeUpdate, request: Request) -> InitiativeOut:
+    # The team's initiatives are the company's memory, read on everyone's
+    # turns: changed as the team's decisions are (``patch_decision``). A
+    # private one is its person's own to change.
+    reader, _principal = _decision_reader(request)
+    if not _own_private_initiative(initiative_id, reader):
+        _require_principal(request, "change an initiative")
+    if get_initiative(initiative_id, reader=reader) is None or not update_initiative(
+        initiative_id, **body.model_dump(exclude_unset=True)
+    ):
         raise HTTPException(status_code=404, detail="Initiative not found")
-    updated = get_initiative(initiative_id)
+    updated = get_initiative(initiative_id, reader=reader)
     if updated is None:
         raise HTTPException(status_code=404, detail="Initiative not found")
-    return updated
+    return _initiative_out(updated, reader)
 
 
 @router.delete("/memories/initiatives/{initiative_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_initiative(initiative_id: int, request: Request) -> Response:
-    _require_principal(request, "remove an initiative")
-    if not delete_initiative(initiative_id):
+    reader, _principal = _decision_reader(request)
+    if not _own_private_initiative(initiative_id, reader):
+        _require_principal(request, "remove an initiative")
+    if get_initiative(initiative_id, reader=reader) is None or not delete_initiative(initiative_id):
         raise HTTPException(status_code=404, detail="Initiative not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/memories/initiatives/{initiative_id}/share", response_model=InitiativeOut)
+def share_initiative_route(initiative_id: int, body: DecisionShare, request: Request) -> InitiativeOut:
+    """Share the caller's own private initiative with the team
+    (``shared: true``), or make one they shared private to them again
+    (``shared: false``)."""
+    reader, principal = _decision_reader(request)
+    moved = (
+        share_initiative(initiative_id, shared=body.shared, person_id=reader)
+        if reader is not None else None
+    )
+    if moved is None:
+        raise HTTPException(status_code=404, detail="Initiative not found")
+    _audit_fact(
+        "initiative_shared" if body.shared else "initiative_made_private",
+        f"Initiative {moved.id} {'shared with the team' if body.shared else 'made private'}",
+        {"initiative_id": moved.id, "caller_person_id": reader},
+        actor="principal" if principal else "teammate",
+    )
+    return _initiative_out(moved, reader)
 
 
 # --- Advice ---
@@ -262,9 +311,6 @@ class FactsPage(BaseModel):
     # The facts this caller may retire: every active one for the principal; a
     # teammate's own attributed ones for them.
     retirable_ids: list[int] = []
-    # Whether this caller approves or declines a decision copied in from mail
-    # that waits for their OK (the principal only).
-    can_review: bool = False
     # The caller's own private decisions, which they may share with the team.
     shareable_ids: list[int] = []
     # Shared decisions the caller recorded, which they may make private again.
@@ -277,10 +323,6 @@ class FactRetire(BaseModel):
 
 class FactEdit(BaseModel):
     statement: str
-
-
-class FactReview(BaseModel):
-    reason: str = ""
 
 
 def _caller_id(request: Request) -> int | None:
@@ -397,7 +439,7 @@ def get_facts(
             for f in rows
         ]
     return FactsPage(
-        facts=rows, can_retire=principal, retirable_ids=retirable, can_review=principal,
+        facts=rows, can_retire=principal, retirable_ids=retirable,
         shareable_ids=[i for i, d in flags.items() if d.can_share],
         unshareable_ids=[i for i, d in flags.items() if d.can_make_private],
     )
@@ -485,41 +527,6 @@ def edit_standing_fact(fact_id: int, body: FactEdit, request: Request) -> Fact:
 def _require_principal(request: Request, what: str) -> None:
     if not _caller_is_principal(request):
         raise HTTPException(status_code=403, detail=f"Only the principal can {what}")
-
-
-@router.post("/memories/facts/{fact_id}/approve", response_model=Fact)
-def approve_standing_fact(fact_id: int, request: Request) -> Fact:
-    """Put a proposed fact in force: a decision copied in from mail or a chat
-    app that waits for the principal's OK (``memory.facts.approve_fact``)."""
-    _require_principal(request, "approve a fact")
-    approved = approve_fact(fact_id)
-    if approved is None:
-        raise HTTPException(status_code=409, detail="Fact is not waiting for approval")
-    fact, superseded = approved
-    _audit_fact(
-        "fact_reviewed", f"Standing fact {fact_id} approved: {fact.subject[:80]}",
-        {"fact_id": fact_id, "decision": "approved", "subject": fact.subject,
-         "statement": fact.statement, "superseded_ids": [f.id for f in superseded]},
-        actor="principal",
-    )
-    return fact
-
-
-@router.post("/memories/facts/{fact_id}/decline", response_model=Fact)
-def decline_standing_fact(fact_id: int, request: Request, body: FactReview | None = None) -> Fact:
-    """Drop a proposed fact; it is never used. Principal only."""
-    _require_principal(request, "decline a fact")
-    reason = " ".join(((body.reason if body else "") or "declined from the Memory page").split())
-    declined = decline_fact(fact_id, reason=reason[:280])
-    if declined is None:
-        raise HTTPException(status_code=409, detail="Fact is not waiting for approval")
-    _audit_fact(
-        "fact_reviewed", f"Standing fact {fact_id} declined: {declined.subject[:80]}",
-        {"fact_id": fact_id, "decision": "declined", "subject": declined.subject,
-         "statement": declined.statement},
-        actor="principal",
-    )
-    return declined
 
 
 # --- People (peer memory) ---

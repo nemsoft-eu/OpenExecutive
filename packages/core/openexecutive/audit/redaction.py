@@ -92,6 +92,8 @@ _SENSITIVE_SUBSTRINGS = (
     "search_past_chats",
     # look_up returns what is linked to a name in the speaker's own memory.
     "look_up",
+    # recall returns the speaker's own memory: facts, notes, figures, links.
+    "recall",
 )
 
 # Keys inside a tool_input dict whose values are stripped before being

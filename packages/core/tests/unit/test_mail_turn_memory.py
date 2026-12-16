@@ -45,6 +45,6 @@ def test_both_chat_paths_teach_a_mail_turn_the_same_way() -> None:
         src = inspect.getsource(method)
         assert "mail_words = _mail_turn_words(" in src, method.__name__
         assert "_sync_mail_turn_words(mail_words" in src, method.__name__
-        # Extraction, open loops and style still read speaker_text, which a
-        # mail turn leaves empty.
-        assert "should_extract(speaker_text" in src, method.__name__
+        # Open loops and style still read speaker_text, which a mail turn
+        # leaves empty.
+        assert "speaker_text = \"\" if touched_mail" in src, method.__name__

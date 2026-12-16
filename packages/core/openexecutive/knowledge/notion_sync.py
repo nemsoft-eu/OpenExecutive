@@ -495,7 +495,15 @@ def _remove_stale_page_files(page_id: str, keep: Path) -> None:
 
 
 def _clear_legacy_company_notion(store: ChromaDBStore) -> None:
-    store.delete_documents(ChromaDBStore.COMPANY_COLLECTION, {"type": "notion"})
+    """Sweep the old ``type=notion`` rows out of the company collection.
+
+    Best effort: ``delete_documents`` raises when the store fails, and this
+    runs first in every tick, so a failed sweep is logged rather than allowed
+    to abort the reconcile and every page ingest after it."""
+    try:
+        store.delete_documents(ChromaDBStore.COMPANY_COLLECTION, {"type": "notion"})
+    except Exception:
+        logger.exception("notion-sync: couldn't clear legacy notion rows")
 
 
 @dataclass

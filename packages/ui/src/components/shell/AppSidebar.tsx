@@ -21,6 +21,7 @@ import {
 } from "@/components/shell/navConfig";
 import { CHATS_READ_EVENT, getReviewStats, getTexts, getUnreadChats, listMemoryChanges, listUnansweredQuestions, TEXTS_CHANGED_EVENT } from "@/lib/api";
 import { MEMORY_VISITED_EVENT, readLastVisit, writeLastVisit } from "@/lib/memoryChanges";
+import { WorkingNowNotice, WorkingNowSidebar } from "@/components/sessions/WorkingNow";
 
 /**
  * Wiring the chat home passes in. `/` keeps its state in memory (mode,
@@ -33,6 +34,8 @@ export interface SidebarHomeControls {
   activeSessionId?: string;
   onBriefing: () => void;
   onNewChat: () => void;
+  /** Opens one of the person's chats in place (Working now). */
+  onOpenChat?: (sessionId: string) => void;
 }
 
 interface AppSidebarProps {
@@ -95,6 +98,14 @@ export default function AppSidebar({
   const sections = groupBySection(destinations);
   const [folded, toggleFolded] = useFoldedSections();
   const newChatActive = home ? home.mode === "chat" && home.activeSessionId === undefined : false;
+  // Opening a chat from Working now: in place on Home, else a link; either
+  // way the menu closes on a phone.
+  const openChat = home?.onOpenChat
+    ? (sessionId: string) => {
+        home.onOpenChat?.(sessionId);
+        onClose();
+      }
+    : undefined;
 
   return (
     <aside
@@ -146,6 +157,12 @@ export default function AppSidebar({
         </SidebarEntry>
       </div>
 
+      {/* What is working now, alongside whatever chat is open. */}
+      <div className="flex-shrink-0">
+        <WorkingNowSidebar activeSessionId={home?.activeSessionId} onOpen={openChat} />
+      </div>
+      <WorkingNowNotice activeSessionId={home?.activeSessionId} onOpen={home?.onOpenChat} />
+
       {/* The six places. Everything else is a tab inside one of them, or a
           tool on Settings. */}
       <nav aria-label="Main" className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-2">
@@ -161,10 +178,13 @@ export default function AppSidebar({
               <div id={listId} className="space-y-1">
                 {section.items.map((d) => {
                   const isHome = d.key === "home";
+                  // The dot means something new was kept: it opens What it
+                  // does, where New since shows (and the visit is counted).
+                  const news = d.key === "pulse" && memoryNews;
                   return (
                     <NavRow
                       key={d.key}
-                      href={isHome && home ? undefined : d.href}
+                      href={isHome && home ? undefined : news ? "/memories?tab=does" : d.href}
                       onClick={isHome && home ? home.onBriefing : onClose}
                       label={d.label}
                       icon={d.icon}
@@ -172,7 +192,7 @@ export default function AppSidebar({
                       active={isActive(d)}
                       badge={d.badge}
                       beta={d.beta}
-                      dot={d.key === "pulse" && memoryNews}
+                      dot={news}
                     />
                   );
                 })}

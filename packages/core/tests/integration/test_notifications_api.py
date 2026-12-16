@@ -202,13 +202,10 @@ def test_moving_time_zone_releases_what_waited(client: TestClient) -> None:
     assert sara in held._due(datetime.now(UTC) + timedelta(minutes=1), None)
 
 
-def test_right_now_pings_round_trip_and_survive_an_older_page(client: TestClient) -> None:
-    assert client.get("/notifications/settings", headers=OWNER).json()["right_now"] == "important"
+def test_right_now_is_gone_and_an_older_page_sending_it_is_ignored(client: TestClient) -> None:
+    assert client.get("/notifications/settings", headers=OWNER).json()["right_now"] is None
     res = client.put("/notifications/settings", headers=OWNER, json=_body(right_now="everything"))
-    assert res.status_code == 200 and res.json()["right_now"] == "everything"
-    # A page that doesn't know the field keeps the stored choice.
-    res = client.put("/notifications/settings", headers=OWNER, json=_body())
-    assert res.json()["right_now"] == "everything"
+    assert res.status_code == 200 and res.json()["right_now"] is None
     assert client.put(
         "/notifications/settings", headers=OWNER, json=_body(right_now="loud")
     ).status_code == 422
@@ -222,3 +219,35 @@ def test_a_teammate_turns_their_morning_brief_off_and_an_older_page_keeps_it(
     assert res.status_code == 200 and res.json()["morning_brief"] is False
     # A page that doesn't send it keeps the stored choice.
     assert client.put("/notifications/settings", headers=SARA, json=_body()).json()["morning_brief"] is False
+
+
+def test_the_owner_picks_weekly_summaries_and_the_weekly_review_is_scheduled(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.scheduler import runner
+
+    calls: list[str] = []
+    monkeypatch.setattr(runner, "seed_weekly_review", lambda: calls.append("seed") or 1)
+    monkeypatch.setattr(runner, "cancel_weekly_reviews", lambda: calls.append("cancel") or 1)
+    assert client.get("/notifications/settings", headers=OWNER).json()["summaries"] == "daily"
+
+    res = client.put("/notifications/settings", headers=OWNER, json=_body(summaries="weekly"))
+    assert res.status_code == 200 and res.json()["summaries"] == "weekly"
+    assert calls == ["seed"]
+    # A page that doesn't send it keeps the stored choice; nothing changes.
+    assert client.put("/notifications/settings", headers=OWNER, json=_body()).json()["summaries"] == "weekly"
+    assert calls == ["seed"]
+
+
+def test_a_teammates_weekly_summaries_leave_the_weekly_review_alone(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.scheduler import runner
+
+    calls: list[str] = []
+    monkeypatch.setattr(runner, "seed_weekly_review", lambda: calls.append("seed") or 1)
+    res = client.put("/notifications/settings", headers=SARA, json=_body(summaries="weekly"))
+    assert res.status_code == 200 and res.json()["summaries"] == "weekly"
+    assert get_notification_settings(_id("Sara Kim")).summaries == "weekly"
+    assert calls == []
+    assert client.put("/notifications/settings", headers=SARA, json=_body(summaries="hourly")).status_code == 422

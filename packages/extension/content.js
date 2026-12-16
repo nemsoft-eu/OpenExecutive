@@ -4,13 +4,25 @@
 // next step the Executive wants done (signed in as the person, same origin),
 // hands it to the background, and posts back what happened. On any page it
 // does the steps the background sends it (look, click, type, pick, key,
-// scroll) and shows the Stop bar while it works. A step handed over to the
-// person shows the "Waiting on you" bar until they press Done or Stop.
+// scroll). A step handed over to the person shows the "Waiting on you" bar
+// until they press Done or Stop.
 
 (function () {
-  if (window.top !== window) return;
-  if (globalThis.__oeLoaded) return;
+  // In a frame inside a page (a sign-in box another site embeds), only the
+  // steps run, each asked of that frame alone (`frame: true`); the relay,
+  // texts and the hand-over bar belong to the page itself.
+  const TOP = window.top === window;
+  // A copy from before an update is cut off from the extension and does
+  // nothing any more: the new one (injected on update) takes over.
+  if (globalThis.__oeLoaded && globalThis.__oeAlive?.()) return;
   globalThis.__oeLoaded = true;
+  globalThis.__oeAlive = () => {
+    try {
+      return Boolean(chrome.runtime?.id);
+    } catch {
+      return false;
+    }
+  };
   const OE = globalThis.OE;
 
   // ---- The relay (connected Open Executive sites only) ----
@@ -75,13 +87,15 @@
     }
   }
 
-  chrome.storage.onChanged.addListener((changes) => {
-    if (changes.origins) {
-      void relay();
-      void textsLoop();
-    }
-  });
-  void relay();
+  if (TOP) {
+    chrome.storage.onChanged.addListener((changes) => {
+      if (changes.origins) {
+        void relay();
+        void textsLoop();
+      }
+    });
+    void relay();
+  }
 
   // ---- Texts (connected Open Executive sites only) ----
   //
@@ -147,7 +161,7 @@
       texting = false;
     }
   }
-  void textsLoop();
+  if (TOP) void textsLoop();
 
   // Whether Texts is on for the person signed in on this site. The
   // background keeps one answer per site: on while any site says on.
@@ -202,6 +216,13 @@
   // ---- Doing steps on this page ----
 
   let refs = new Map();
+  // Each number's element by what it is (`keyOf`) and how many on the page
+  // were the same at the look (`of`), so one the site drew again since the
+  // look is found again when it was the only one like it (`element`).
+  let keys = new Map();
+  // A frame numbers its elements after the page's own and earlier frames'
+  // (`base`), so one number names one element across the whole page.
+  let refBase = 0;
 
   function visible(el) {
     const r = el.getBoundingClientRect();
@@ -227,12 +248,19 @@
     if (aria) return aria;
     const by = el.getAttribute("aria-labelledby");
     if (by) {
-      const t = by.split(/\s+/).map((id) => document.getElementById(id)?.innerText || "").join(" ").trim();
+      const t = by.split(/\s+/).map((id) => (el.getRootNode()?.getElementById?.(id) || document.getElementById(id))?.innerText || "").join(" ").trim();
       if (t) return t;
     }
     if (el.labels && el.labels.length) return Array.from(el.labels).map((l) => l.innerText).join(" ");
+    // A box inside a component: the component often carries the label. The
+    // box's own placeholder comes first, as one component may hold several
+    // boxes; a button in a component keeps its own text.
+    const box = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+    const host = box && el.getRootNode && el.getRootNode().host;
+    const hostLabel = host && (host.getAttribute("label") || host.getAttribute("aria-label"));
     return (
       el.getAttribute("placeholder") ||
+      hostLabel ||
       el.innerText ||
       el.getAttribute("title") ||
       el.getAttribute("alt") ||
@@ -275,6 +303,18 @@
       const list = Array.from(el.options).slice(0, 12).map((o) => o.text.trim());
       parts.push(`options=${JSON.stringify(list)}${el.options.length > 12 ? "…" : ""}`);
     }
+    if (tag === "input" && (type === "range" || type === "number")) {
+      // Its range, so the value to set it to is clear (a time slider from 6 to 24 is in hours).
+      for (const k of ["min", "max", "step"]) if (el.getAttribute(k)) parts.push(`${k}=${JSON.stringify(OE.squeeze(el.getAttribute(k), 20))}`);
+    }
+    if (role === "slider" || role === "spinbutton") {
+      const reads = readingOf(el);
+      if (reads) parts.push(`reads=${JSON.stringify(OE.squeeze(reads, 40))}`);
+      for (const k of ["min", "max"]) {
+        const v = el.getAttribute(`aria-value${k}`);
+        if (v) parts.push(`${k}=${JSON.stringify(OE.squeeze(v, 20))}`);
+      }
+    }
     if (type === "checkbox" || type === "radio" || role === "checkbox" || role === "switch") {
       parts.push(el.checked || el.getAttribute("aria-checked") === "true" ? "checked" : "not checked");
     }
@@ -286,26 +326,37 @@
   const INTERACTIVE = [
     "a[href]", "button", "input:not([type=hidden])", "select", "textarea", "summary",
     "[role=button]", "[role=link]", "[role=checkbox]", "[role=radio]", "[role=tab]", "[role=menuitem]",
-    "[role=option]", "[role=combobox]", "[role=switch]", "[role=textbox]", "[contenteditable='']",
+    "[role=option]", "[role=combobox]", "[role=switch]", "[role=textbox]", "[role=slider]", "[role=spinbutton]",
+    "[contenteditable='']",
     "[contenteditable='true']",
   ].join(",");
   const MAX_ELEMENTS = 300;
 
-  function look() {
+  function look(base = 0) {
     refs = new Map();
+    keys = new Map();
+    refBase = TOP ? 0 : Math.max(0, Number(base) || 0);
     const lines = [];
-    let n = 0;
+    let n = refBase;
     let more = false;
+    const seen = new Map();
+    const shown = [];
     for (const el of document.querySelectorAll(INTERACTIVE)) {
       if (!visible(el)) continue;
-      if (n >= MAX_ELEMENTS) {
+      if (n - refBase >= MAX_ELEMENTS) {
         more = true;
         break;
       }
+      const key = keyOf(el);
+      if (key) seen.set(key, (seen.get(key) || 0) + 1);
       n += 1;
       refs.set(n, el);
+      if (key) shown.push([n, key]);
       lines.push(`[${n}] ${describe(el)}`);
     }
+    // Past the numbered ones the page wasn't counted: whether one was the
+    // only one like it isn't known then, so none is found again.
+    for (const [ref, key] of shown) keys.set(ref, { key, of: more ? null : seen.get(key), url: location.href });
     return {
       ok: true,
       url: location.href,
@@ -313,6 +364,11 @@
       text: OE.squeeze(document.body ? document.body.innerText : "", 12000),
       elements: lines.join("\n") + (more ? `\n(more below: scroll down and look again)` : ""),
       scrolled: Math.round((window.scrollY / Math.max(1, document.documentElement.scrollHeight - innerHeight)) * 100),
+      // The last number given, for the next frame to number after.
+      last: n,
+      // Embedded parts big enough to hold something (a sign-in box), for the
+      // background to read too.
+      frames: TOP ? framesShown() : 0,
       // The visible area, so the background can map its screenshot to the page.
       view: viewNow(),
     };
@@ -328,11 +384,23 @@
   // next free one. `focused` is the number of the listed field the keyboard
   // types into now, null when it is elsewhere (another field, the address
   // bar), so a server types only once the cursor is really there.
+  // How many embedded frames the page shows big enough to hold a box,
+  // payment providers' left out (never read or typed in).
+  function framesShown() {
+    let n = 0;
+    for (const el of OE.deepFind(document.documentElement, (x) => x.tagName === "IFRAME" || x.tagName === "FRAME", 50)) {
+      if (OE.paymentFrame(el.src, el.title || el.name) || !visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width >= 80 && r.height >= 40) n += 1;
+    }
+    return n;
+  }
+
   const TEXTLIKE = new Set(["", "text", "email", "tel", "password", "number"]);
   const MAX_FIELDS = 6;
 
   function refOf(el) {
-    let last = 0;
+    let last = refBase;
     for (const [n, known] of refs) {
       if (known === el) return n;
       if (n > last) last = n;
@@ -343,20 +411,27 @@
 
   function signInFields() {
     const inputs = [];
-    for (const el of document.querySelectorAll("input")) {
+    // Inside components too: some sites keep their sign-in boxes in them.
+    for (const el of OE.deepFind(document.documentElement, (x) => x.tagName === "INPUT", Infinity)) {
       if (el.disabled || el.readOnly || !visible(el)) continue;
       if (!TEXTLIKE.has(String(el.getAttribute("type") || "").toLowerCase())) continue;
       const kind = OE.signInFieldKind(attrs(el));
-      if (kind) inputs.push({ el, kind });
+      const user = /\b(username|webauthn)\b/i.test(el.getAttribute("autocomplete") || "");
+      if (kind) inputs.push({ el, kind, user });
     }
     const secrets = inputs.filter((f) => f.kind === "password" || f.kind === "code");
-    if (!secrets.length) return { fields: [], focused: null };
+    // A sign-in that asks who you are first (the password comes next): its
+    // email, phone or username box stands for the form.
+    const anchors = secrets.length ? secrets : OE.signInAnchor(inputs);
+    if (!anchors.length) return { fields: [], focused: null };
     // Its form, or for one outside any form the fields right around it.
     const all = inputs.map((f) => f.el);
-    const areas = secrets.map((f) => f.el.form || OE.signInAreaOf(f.el, all, document.body)).filter(Boolean);
-    const inArea = (el) => (el.form ? areas.includes(el.form) : areas.some((a) => a.tagName !== "FORM" && a.contains(el)));
+    const areas = anchors.map((f) => f.el.form || OE.signInAreaOf(f.el, all, document.body)).filter(Boolean);
+    // A box inside a component has no form (el.form stays null across a
+    // shadow root), so a form around the components is an area like any box.
+    const inArea = (el) => (el.form ? areas.includes(el.form) : areas.some((a) => OE.composedContains(a, el)));
     const picked = OE.pickSignInFields(inputs.filter((f) => inArea(f.el)), MAX_FIELDS);
-    const typingIn = document.hasFocus() ? document.activeElement : null;
+    const typingIn = document.hasFocus() ? OE.deepActive(document) : null;
     const here = picked.find((f) => f.el === typingIn);
     return {
       fields: picked.map((f) => ({
@@ -368,12 +443,70 @@
     };
   }
 
+  // A page that asks which account to sign in with ("Choose an account"):
+  // its rows, each one account, numbered like any element, and its "Use
+  // another account" row. The chat's sign-in form shows them to tap; only
+  // the person's tap picks one (pickAccount), never the Executive.
+  const MAX_ACCOUNTS = 8;
+  const ROW = "a[href], button, [role=link], [role=button], [role=option], [role=menuitem], [role=listitem], [data-identifier], li[tabindex], div[tabindex]";
+
+  function accountChoices() {
+    const none = { accounts: [], other: null };
+    const heads = OE.deepFind(document.documentElement, (x) => /^H[1-3]$/.test(x.tagName) || x.getAttribute("role") === "heading", 30)
+      .filter(visible)
+      .map((h) => h.innerText || h.textContent || "");
+    if (!OE.accountChooserPage([document.title, ...heads])) return none;
+    const rows = [];
+    let other = null;
+    for (const el of OE.deepFind(document.documentElement, (x) => x.matches(ROW), 400)) {
+      if (!visible(el) || el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+      const text = String(el.innerText || el.textContent || "");
+      if (OE.otherAccountLabel(text) || OE.otherAccountLabel(el.getAttribute("aria-label"))) {
+        if (!other || OE.composedContains(other, el)) other = el;
+        continue;
+      }
+      const row = OE.accountRow(text);
+      if (!row) continue;
+      // One row per account: the innermost element that holds it, the one
+      // a person's click lands on.
+      const same = rows.find((r) => r.email === row.email);
+      if (same && OE.composedContains(same.el, el)) Object.assign(same, row, { el });
+      else if (!same && rows.length < MAX_ACCOUNTS) rows.push({ ...row, el });
+    }
+    if (!rows.length) return none;
+    return {
+      accounts: rows.map((r) => ({ ref: refOf(r.el), name: r.name, email: r.email })),
+      other: other ? refOf(other) : null,
+    };
+  }
+
+  // The account the person tapped in the chat's sign-in form, clicked on the
+  // page: matched again by number and email (or the "Use another account"
+  // row by number), so a page that moved on gets nothing. Only the person's
+  // own form sends this, never the Executive's steps.
+  function pickAccount(args) {
+    if (!TOP || !OE.sameSite(location.href, args.site)) {
+      return { now: { ok: false, error: "The page moved to another site. Look at it again." } };
+    }
+    const now = accountChoices();
+    const ref = Number(args.ref);
+    const email = String(args.email || "").toLowerCase();
+    const hit = email
+      ? now.accounts.find((a) => a.ref === ref && a.email === email)
+      : now.other === ref ? { ref } : null;
+    const el = hit ? element(hit.ref) : null;
+    if (!el) return { now: { ok: false, error: "The accounts on the page changed. Look at it again." } };
+    return { now: { ok: true, done: true }, after: () => click(el) };
+  }
+
   // What a step acts on: the focused element for a key, the element at a
   // point of the screenshot for click_at, else the one with that number.
-  function targetOf(action, args) {
-    if (action === "key") return document.activeElement;
+  // Naming a held step for its card (`use` false) leaves the number's one
+  // finding-again for the step itself.
+  function targetOf(action, args, use = true) {
+    if (action === "key") return OE.deepActive(document);
     if (action === "click_at") return elementAt(args.cx, args.cy);
-    return element(args.ref);
+    return element(args.ref, use);
   }
 
   // The viewport's size and scroll, in CSS pixels.
@@ -381,49 +514,138 @@
     return { width: innerWidth, height: innerHeight, x: Math.round(scrollX), y: Math.round(scrollY) };
   }
 
-  // The page's element at a point, looking past the Stop bar.
+  // The page's element at a point.
   function elementAt(x, y) {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-    const shown = bar && bar.isConnected;
-    if (shown) bar.remove();
-    try {
-      // A page built of components keeps its controls inside their shadow
-      // roots: the document only names the component, and a click on it
-      // never reaches the button inside. Go down to the element itself.
-      let el = document.elementFromPoint(x, y);
-      while (el && el.shadowRoot) {
-        const inner = el.shadowRoot.elementFromPoint(x, y);
-        if (!inner || inner === el) break;
-        el = inner;
-      }
-      return el;
-    } finally {
-      if (shown) document.documentElement.appendChild(bar);
+    // A page built of components keeps its controls inside their shadow
+    // roots: the document only names the component, and a click on it
+    // never reaches the button inside. Go down to the element itself.
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
     }
-  }
-
-  function element(ref) {
-    const el = refs.get(Number(ref));
-    if (!el || !el.isConnected) return null;
     return el;
   }
 
+  // What an element is, to find it again once the site drew it anew (a
+  // button a page re-renders is a new element with the same name and role).
+  // One with no name has nothing to know it by, so it has no key.
+  function keyOf(el) {
+    if (!labelOf(el).trim()) return null;
+    return el.tagName === "A" && el.href ? `${nameOf(el)} -> ${el.href}` : nameOf(el);
+  }
+
+  // The element a number names. One the site drew again since the look (no
+  // longer on the page) is found again: the element that is the same (name,
+  // role, link), when it was the only one like it at the look and is the
+  // only one now, on the page the look was taken on (OE.sameAgain). Anything
+  // less sure is gone, never a guess. A number is used to find one again
+  // only on its first step after the look: once a step has acted on it, a
+  // retry on a redrawn page (a second "Place order") is gone until a new look.
+  function element(ref, use = true) {
+    const el = refs.get(Number(ref));
+    const was = keys.get(Number(ref));
+    if (use) keys.delete(Number(ref));
+    if (el && el.isConnected) return el;
+    if (!was) return null;
+    const same = Array.from(document.querySelectorAll(INTERACTIVE)).filter((x) => visible(x) && keyOf(x) === was.key);
+    const at = OE.sameAgain(was, same.length, location.href);
+    if (at < 0) return null;
+    const found = same[at];
+    refs.set(Number(ref), found);
+    return found;
+  }
+
   const GONE = { ok: false, error: "That element isn't on the page any more. Look again." };
+
+  // What the person typed in the chat's sign-in form, into the page's own
+  // sign-in boxes (each matched again by number, label and kind, so a page
+  // that moved on gets nothing), then Enter. Only the person's own form
+  // sends this, never the Executive's steps; what is typed isn't answered back.
+  function fillSignIn(args) {
+    // Checked again here: the tab may have moved to another site since.
+    // A frame checks its own site (the one it had when its boxes were read);
+    // the background has checked the page's.
+    if (!OE.sameSite(location.href, TOP ? args.site : args.frame_site)) {
+      return { now: { ok: false, error: "The page moved to another site. Look at it again." } };
+    }
+    const given = Array.isArray(args.fields) ? args.fields : [];
+    const pairs = OE.matchSignInFields(given, signInFields().fields, MAX_FIELDS)
+      .map((p) => ({ el: element(p.ref), value: p.value }));
+    // Every box or none: a sign-in is never sent half filled.
+    if (!given.length || given.length > MAX_FIELDS || pairs.length !== given.length || pairs.some((p) => !p.el)) {
+      return { now: { ok: false, error: "The sign-in boxes on the page changed. Look at it again." } };
+    }
+    let last = null;
+    let filled = 0;
+    for (const { el, value } of pairs) {
+      el.focus();
+      setValue(el, value);
+      last = el;
+      filled += 1;
+    }
+    if (!filled) return { now: { ok: false, error: "The sign-in boxes on the page changed. Look at it again." } };
+    const done = { ok: true, done: true, filled };
+    return args.submit === true ? { now: done, after: () => sendForm(last) } : { now: done };
+  }
+
+  // Send what was typed in a sign-in box: Enter for a box its form owns. A box
+  // inside a component often has no form, and Enter does nothing there: the
+  // nearest box around it (a few levels up) with a button that sends it, else
+  // Enter for the component to hear. A button with a written type="submit"
+  // first (a bare <button> counts as submit in HTML, so a "Show password" eye
+  // would too), else one that says it signs in; never one that signs in
+  // another way ("Continue with Google", "Use a passkey") or does something
+  // else ("Show", "Forgot password?", "Back").
+  function sendForm(el) {
+    if (el.form) {
+      pressEnter(el);
+      return;
+    }
+    const other = /\b(with|google|apple|microsoft|facebook|passkey|sso|single sign|show|hide|forgot|reset|back|cancel|shop|shopping|cart|checkout|resend|send (a )?new|sign ?up|register|create)\b/i;
+    const says = (b) => /sign in|log ?in|continue|next|submit|verify/i.test(labelOf(b)) && !other.test(labelOf(b));
+    const sends = (b) => b.getAttribute("type") === "submit" && !other.test(labelOf(b));
+    // Never a button of some other form on the page (a search box, a newsletter).
+    const buttons = (box) => OE.deepFind(box, (x) => x.matches("button, input[type=submit], [role=button]") && !x.form && visible(x), 50);
+    let box = OE.composedParent(el);
+    for (let depth = 0; box && box !== document.body && depth < 6; depth += 1) {
+      const all = buttons(box);
+      // A button that only says it signs in counts near the box (four levels).
+      const go = all.find(sends) || (depth < 4 ? all.find(says) : undefined);
+      if (go) {
+        // A component may enable its button only once it re-renders with
+        // what was typed: wait a moment, and press Enter if it still can't.
+        const off = () => go.disabled === true || go.getAttribute("aria-disabled") === "true";
+        if (off()) setTimeout(() => (off() ? pressEnter(el) : click(go)), 300);
+        else click(go);
+        return;
+      }
+      box = OE.composedParent(box);
+    }
+    pressEnter(el);
+  }
 
   function setValue(el, text) {
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
     if (setter) setter.call(el, text);
     else el.value = text;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
+    // composed: a box inside a component is heard outside it, as typing is.
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   function pressEnter(el) {
-    const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
     const go = el.dispatchEvent(new KeyboardEvent("keydown", opts));
     el.dispatchEvent(new KeyboardEvent("keypress", opts));
     el.dispatchEvent(new KeyboardEvent("keyup", opts));
+    // Only a box the form owns is sent here, as the browser does for a key a
+    // person presses. A box inside a component has no form of its own: the
+    // component hears Enter (composed) and sends the form itself, so sending
+    // it here too would send it twice.
     if (go && el.form && el.tagName === "INPUT") el.form.requestSubmit();
   }
 
@@ -455,11 +677,27 @@
   // gone before an answer could be sent.
   function act(msg) {
     const { action, args = {} } = msg;
-    if (action === "look") return { now: look() };
-    if (action === "fields") return { now: { ok: true, url: location.href, ...signInFields() } };
+    if (action === "look") return { now: look(args.base) };
+    if (action === "fields") {
+      // A frame numbers in the block the background gave it.
+      const base = Math.max(0, Number(args.base) || 0);
+      if (!TOP && refBase !== base) {
+        refs = new Map();
+        keys = new Map();
+        refBase = base;
+      }
+      const found = signInFields();
+      // No boxes to type in: maybe a list of accounts to pick from.
+      const choices = found.fields.length || !TOP ? { accounts: [], other: null } : accountChoices();
+      let last = refBase;
+      for (const n of refs.keys()) last = Math.max(last, n);
+      return { now: { ok: true, url: location.href, ...found, ...choices, last } };
+    }
+    if (action === "fill") return fillSignIn(args);
+    if (action === "pick") return pickAccount(args);
     if (action === "scroll") {
       if (args.ref != null) {
-        const el = element(args.ref);
+        const el = element(args.ref, false);
         if (!el) return { now: GONE };
         el.scrollIntoView({ block: "center" });
       } else {
@@ -468,7 +706,12 @@
       return { now: { ok: true, done: true } };
     }
     if (action === "key") {
-      const el = document.activeElement || document.body;
+      const el = OE.deepActive(document) || document.body;
+      // The cursor is in an embedded frame: the background sends the key there
+      // (from a frame, the page itself asks which frame has it).
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        return { now: TOP ? { ok: false, in_frame: true, frame_src: String(el.src || "") } : { ok: false, error: "Click the box first, then press the key." } };
+      }
       if (args.key === "Enter") return { now: { ok: true, done: true }, after: () => pressEnter(el) };
       if (args.key === "Backspace" && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
         if (OE.sensitiveField(attrs(el))) return { now: { ok: false, error: "That's a sensitive field. Ask them to do it." } };
@@ -476,15 +719,51 @@
         return { now: { ok: true, done: true } };
       }
       if (args.key === "Tab") {
-        const all = Array.from(document.querySelectorAll(INTERACTIVE)).filter(visible);
+        // In page order, boxes inside components too, as a person's Tab goes.
+        const all = OE.deepFind(document.documentElement, (x) => x.matches(INTERACTIVE) && visible(x), Infinity);
         const i = all.indexOf(el);
         all[(i + 1) % Math.max(1, all.length)]?.focus();
         return { now: { ok: true, done: true } };
       }
-      const opts = { key: args.key, code: args.key, bubbles: true, cancelable: true };
+      const arrow = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[args.key];
+      // A number box steps on Up and Down only; Left and Right move its caret.
+      const stepsHere = nativeStepper(el) && (el.getAttribute("type").toLowerCase() === "range" || args.key === "ArrowUp" || args.key === "ArrowDown");
+      if (arrow && stepsHere) {
+        if (OE.sensitiveField(attrs(el))) return { now: { ok: false, error: "That's a sensitive field. Ask them to do it." } };
+        if (el.disabled || el.readOnly || el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true") {
+          return { now: { ok: false, error: "That field is turned off on the page right now. Look again." } };
+        }
+        // The page hears the key first, as with a person's; if it handles the
+        // key itself (cancels it), its own step stands. Otherwise step the
+        // field as the browser would: a key a page script sends never moves a
+        // plain slider or number box by itself. On a right-to-left page Right
+        // lowers a slider, as a person's key does.
+        const opts = { key: args.key, code: args.key, bubbles: true, cancelable: true, composed: true };
+        const before = el.value;
+        const own = !el.dispatchEvent(new KeyboardEvent("keydown", opts));
+        const rtl = (args.key === "ArrowLeft" || args.key === "ArrowRight") && getComputedStyle(el).direction === "rtl";
+        const moved = own ? el.value !== before : stepNative(el, rtl ? -arrow : arrow);
+        el.dispatchEvent(new KeyboardEvent("keyup", opts));
+        if (!moved && !own) {
+          return { now: { ok: false, error: `It didn't move; it reads ${JSON.stringify(readingOf(el))}. Set it to a value instead (browser_select).` } };
+        }
+        // The page's own step may redraw a frame later.
+        if (own) return settle().then(() => ({ now: { ok: true, done: true, reads: readingOf(el) } }));
+        return { now: { ok: true, done: true, reads: readingOf(el) } };
+      }
+      const opts = { key: args.key, code: args.key, bubbles: true, cancelable: true, composed: true };
       el.dispatchEvent(new KeyboardEvent("keydown", opts));
       el.dispatchEvent(new KeyboardEvent("keyup", opts));
-      return { now: { ok: true, done: true } };
+      // Only an arrow on a custom slider waits for the redraw to read its new
+      // value (it updates a frame later). Any other key answers at once: Enter
+      // can leave the page, and a reply lost to that would press it again.
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      const slider = arrow && (role === "slider" || role === "spinbutton" || el.hasAttribute("aria-valuenow"));
+      if (!slider) return { now: { ok: true, done: true } };
+      return settle().then(() => {
+        const reads = readingOf(el);
+        return { now: reads ? { ok: true, done: true, reads } : { ok: true, done: true } };
+      });
     }
     if (action === "click_at") {
       const at = elementAt(args.cx, args.cy);
@@ -492,14 +771,14 @@
         return { now: { ok: false, error: "Nothing to click there. Look again." } };
       }
       if (at.tagName === "IFRAME" || at.tagName === "FRAME") {
-        return { now: { ok: false, error: "That's inside a frame on the page, which can't be clicked from here. Ask them to." } };
+        return { now: { ok: false, error: "That's inside an embedded part of the page: look again and use its numbered element there." } };
       }
       return {
         now: { ok: true, done: true, clicked: OE.squeeze(labelOf(at), 80) },
         after: () => clickAt(at, args.cx, args.cy),
       };
     }
-    const el = element(args.ref);
+    const el = element(args.ref, action !== "point");
     if (!el) return { now: GONE };
     if (action === "point") {
       point(el);
@@ -527,9 +806,7 @@
       return { now: { ok: true, done: true } };
     }
     if (action === "select") {
-      if (el.tagName !== "SELECT") {
-        return { now: { ok: false, error: "That isn't a plain dropdown. Click it, look, then click the option." } };
-      }
+      if (el.tagName !== "SELECT") return setControl(el, String(args.option || ""));
       const i = OE.pickOption(Array.from(el.options).map((o) => o.text), args.option);
       if (i < 0) return { now: { ok: false, error: "No option with that text. Look at its options again." } };
       el.selectedIndex = i;
@@ -538,6 +815,140 @@
       return { now: { ok: true, done: true, picked: el.options[i].text.trim() } };
     }
     return { now: { ok: false, error: "Unknown step." } };
+  }
+
+  // ---- Setting a slider, a date, a time or a number in one step ----
+
+  const NATIVE_SET = ["range", "number", "date", "time", "datetime-local", "month"];
+  // The most presses a custom slider gets to reach its value: a whole day in
+  // 5-minute steps.
+  const MAX_PRESSES = 300;
+  // And the longest it presses, well inside the background's step time
+  // (STEP_MS, 40 s): a hidden page's timers run slowly, and a step answered
+  // "didn't finish" must not go on moving the slider under later steps.
+  const PRESS_MS = 25000;
+
+  function nativeStepper(el) {
+    return el.tagName === "INPUT" && ["range", "number"].includes((el.getAttribute("type") || "").toLowerCase());
+  }
+
+  // Steps a plain slider or number box once; false when it didn't move
+  // (step="any" has no step to take, or it's at its end).
+  function stepNative(el, by) {
+    const was = el.value;
+    try {
+      if (by > 0) el.stepUp();
+      else el.stepDown();
+    } catch {
+      return false;
+    }
+    if (el.value === was) return false;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  // What a slider, a number box or a date field reads now ("17", "5:00 PM"), or "".
+  function readingOf(el) {
+    // A card number, a code or the like is never read out.
+    if (!el || el === document.body || OE.sensitiveField(attrs(el))) return "";
+    const text = el.getAttribute("aria-valuetext");
+    if (text) return OE.squeeze(text, 60);
+    if (el.tagName === "INPUT" && NATIVE_SET.includes((el.getAttribute("type") || "").toLowerCase())) return OE.squeeze(el.value, 60);
+    const now = el.getAttribute("aria-valuenow");
+    return now ? OE.squeeze(now, 60) : "";
+  }
+
+  // A frame for the page to redraw, or a short wait where Chrome draws no
+  // frames (a minimized window, a tab in the background), as a look does.
+  const settle = () =>
+    new Promise((done) => {
+      const t = setTimeout(done, 120);
+      requestAnimationFrame(() => {
+        clearTimeout(t);
+        setTimeout(done, 40);
+      });
+    });
+
+  // Puts a slider, a number box or a date or time field at `wanted` in one
+  // step: a plain field takes the value; a custom slider is pressed toward
+  // it until it reads it. Says what it reads after.
+  async function setControl(el, wanted) {
+    const tag = el.tagName;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const role = el.getAttribute("role");
+    if (OE.sensitiveField(attrs(el))) {
+      return { now: { ok: false, error: "That's a password, card or similar field. Ask them to fill it in themselves." } };
+    }
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") {
+      return { now: { ok: false, error: "That field is turned off on the page right now. Look again." } };
+    }
+    if (el.readOnly || el.getAttribute("aria-readonly") === "true") {
+      return { now: { ok: false, error: "That field can't be changed on the page; it only shows a value. Look for the control that sets it." } };
+    }
+    if (tag === "INPUT" && NATIVE_SET.includes(type)) {
+      const plan = OE.nativeSetValue(type, wanted, { min: el.getAttribute("min"), max: el.getAttribute("max"), step: el.getAttribute("step") });
+      if (plan.error) return { now: { ok: false, error: plan.error } };
+      const value = plan.value;
+      el.scrollIntoView({ block: "center" });
+      el.focus();
+      const before = el.value;
+      // A value the page won't keep is put back, so a refused step leaves the page as it was.
+      const refused = async (error) => {
+        if (el.value !== before) {
+          setValue(el, before);
+          await settle();
+        }
+        return { now: { ok: false, error } };
+      };
+      setValue(el, value);
+      await settle();
+      // A slider snaps to its nearest step; say where it landed.
+      if (type === "range" && !OE.landedOn(value, el.value, el.getAttribute("step"))) {
+        return refused(`It read ${JSON.stringify(el.value)}, not ${JSON.stringify(value)}, so it's back at ${JSON.stringify(before)}. Look again.`);
+      }
+      // The page's own check: a value off its step (49.99 in a whole-number
+      // box, 5:10 PM in quarter hours) would be refused when the form goes.
+      if (el.validity && (el.validity.stepMismatch || el.validity.rangeUnderflow || el.validity.rangeOverflow)) {
+        return refused(`The page won't take ${JSON.stringify(el.value)} (${OE.squeeze(el.validationMessage || "it's off the steps it allows", 120)}), so it's back at ${JSON.stringify(before)}.`);
+      }
+      if (el.value !== value && type !== "range") {
+        return refused(`It didn't take ${JSON.stringify(value)}; it read ${JSON.stringify(el.value)}, so it's back at ${JSON.stringify(before)}. Look again.`);
+      }
+      const done = { ok: true, done: true, reads: readingOf(el) || el.value };
+      return { now: plan.note ? { ...done, note: plan.note } : done };
+    }
+    if (role === "slider" || role === "spinbutton" || el.hasAttribute("aria-valuenow")) {
+      el.scrollIntoView({ block: "center" });
+      el.focus();
+      const min = el.getAttribute("aria-valuemin");
+      const max = el.getAttribute("aria-valuemax");
+      // A slider with only a number (6 to 24) given a time: its hours.
+      const shown = el.getAttribute("aria-valuetext");
+      const asNumber = shown && !/^-?\d+(\.\d+)?$/.test(shown.trim()) ? null : OE.fieldValue("range", wanted, { min, max });
+      const keyDown = (key) => {
+        const opts = { key, code: key, bubbles: true, cancelable: true, composed: true };
+        el.dispatchEvent(new KeyboardEvent("keydown", opts));
+        el.dispatchEvent(new KeyboardEvent("keyup", opts));
+      };
+      const now = await OE.pressToward({
+        read: () => ({
+          number: el.getAttribute("aria-valuenow"),
+          text: el.getAttribute("aria-valuetext") || "",
+          min: el.getAttribute("aria-valuemin"),
+          max: el.getAttribute("aria-valuemax"),
+        }),
+        press: (way, sideways) => keyDown(sideways ? (way > 0 ? "ArrowRight" : "ArrowLeft") : way > 0 ? "ArrowUp" : "ArrowDown"),
+        settle,
+        wanted: asNumber ?? wanted,
+        maxPresses: MAX_PRESSES,
+        until: Date.now() + PRESS_MS,
+      });
+      return { now };
+    }
+    return {
+      now: { ok: false, error: "That isn't a dropdown, slider, number, date or time field. Click it, look, then click the option." },
+    };
   }
 
   // ---- Pointing something out ----
@@ -603,41 +1014,6 @@
     });
   }
 
-  // ---- The Stop bar ----
-
-  let bar = null;
-  let barTimer = 0;
-  // The bar was showing when a screenshot hid it.
-  let snapped = false;
-
-  function showBar() {
-    if (!bar) {
-      const host = document.createElement("div");
-      host.style.cssText = "all:initial;position:fixed;top:0;left:0;right:0;z-index:2147483647;";
-      const root = host.attachShadow({ mode: "closed" });
-      root.innerHTML = `
-        <style>
-          .b{display:flex;align-items:center;justify-content:center;gap:12px;padding:6px 12px;
-             background:#4f46e5;color:#fff;font:600 13px/1.4 system-ui,sans-serif;}
-          button{all:unset;cursor:pointer;background:#dc2626;color:#fff;border-radius:999px;padding:4px 14px;font:600 13px system-ui,sans-serif;}
-        </style>
-        <div class="b" role="status"><span>Open Executive is working in this tab</span><button type="button">Stop</button></div>`;
-      root.querySelector("button").addEventListener("click", () => {
-        void chrome.runtime.sendMessage({ type: "stop" }).catch(() => undefined);
-        hideBar();
-      });
-      bar = host;
-    }
-    if (!bar.isConnected) document.documentElement.appendChild(bar);
-    clearTimeout(barTimer);
-    barTimer = setTimeout(hideBar, 10000);
-  }
-
-  function hideBar() {
-    clearTimeout(barTimer);
-    bar?.remove();
-  }
-
   /** Where the password, card and code fields (and payment providers'
    * frames) are on screen, in CSS pixels: never shown in a screenshot. */
   function masks() {
@@ -648,11 +1024,27 @@
       if (r.top > innerHeight || r.left > innerWidth) return;
       out.push({ x: r.left - 2, y: r.top - 2, w: r.width + 4, h: r.height + 4 });
     };
-    for (const el of document.querySelectorAll("input, textarea")) {
+    // Inside components too, as the sign-in list finds them.
+    // No cap: a mask must reach every field, however long the page.
+    for (const el of OE.deepFind(document.documentElement, (x) => x.tagName === "INPUT" || x.tagName === "TEXTAREA", Infinity)) {
       if (OE.sensitiveField(attrs(el))) add(el);
     }
-    for (const el of document.querySelectorAll("iframe")) {
+    for (const el of OE.deepFind(document.documentElement, (x) => x.tagName === "IFRAME", Infinity)) {
       if (OE.paymentFrame(el.src, el.title || el.name)) add(el);
+    }
+    return out.slice(0, 200);
+  }
+
+  /** The page's frames on screen, in CSS pixels, with the address each was
+   * given: the background blacks out one whose page shows a password, card
+   * or code box. */
+  function frameBoxes() {
+    const out = [];
+    for (const el of OE.deepFind(document.documentElement, (x) => x.tagName === "IFRAME" || x.tagName === "FRAME", Infinity)) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1 || r.bottom < 0 || r.right < 0) continue;
+      if (r.top > innerHeight || r.left > innerWidth) continue;
+      out.push({ x: r.left - 2, y: r.top - 2, w: r.width + 4, h: r.height + 4, src: String(el.src || "") });
     }
     return out.slice(0, 200);
   }
@@ -662,10 +1054,13 @@
   /** Whether a sign-in form is on the page now (a password, a code, an
    * account name a sign-in asks for first). */
   function hasSignIn() {
-    for (const el of document.querySelectorAll("input:not([type=hidden])")) {
+    for (const el of OE.deepFind(document.documentElement, (x) => x.tagName === "INPUT", Infinity)) {
+      if (String(el.getAttribute("type") || "").toLowerCase() === "hidden") continue;
       if (visible(el) && OE.signInField(attrs(el))) return true;
     }
-    return false;
+    // "Choose an account" is a sign-in step too: leaving it for the site
+    // means they are in.
+    return TOP && accountChoices().accounts.length > 0;
   }
 
   let handBar = null;
@@ -760,6 +1155,19 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    // A frame answers only what is asked of it alone, and only steps: a
+    // message to the whole tab is the page's to answer.
+    if (TOP ? msg && msg.frame === true : !msg || msg.frame !== true || !["act", "name", "signin", "focus"].includes(msg.type)) {
+      return false;
+    }
+    if (msg.type === "focus") {
+      // Only the background asks: whether the cursor is in this frame.
+      if (_sender.id !== chrome.runtime.id || _sender.tab) return false;
+      const at = OE.deepActive(document);
+      const onFrame = Boolean(at && (at.tagName === "IFRAME" || at.tagName === "FRAME"));
+      reply({ focused: document.hasFocus(), on_frame: onFrame, frame_src: onFrame ? String(at.src || "") : "" });
+      return false;
+    }
     if (msg && msg.type === "texts_post") {
       if (_sender.id !== chrome.runtime.id || _sender.tab) return false;
       postTexts(msg.body || {}).then(reply, () => reply({ ok: false }));
@@ -769,10 +1177,6 @@
     if (msg.type === "hello") {
       void hello().then(reply);
       return true;
-    }
-    if (msg.type === "stopped") {
-      hideBar();
-      return false;
     }
     if (msg.type === "signin") {
       // Only the background asks: whether a sign-in form is on the page.
@@ -808,16 +1212,9 @@
       return true;
     }
     if (msg.type === "snap") {
-      // Only the background asks: the Stop bar out of its screenshot.
+      // Only the background asks, before a screenshot.
       if (_sender.id !== chrome.runtime.id || _sender.tab) return false;
-      if (msg.hide) {
-        snapped = Boolean(bar && bar.isConnected);
-        bar?.remove();
-      } else if (snapped && bar) {
-        snapped = false;
-        document.documentElement.appendChild(bar);
-      }
-      // A frame for the page to draw without it before the screenshot, and
+      // A frame for the page to settle before the screenshot, and
       // where its password, card and code fields are, for the background to
       // black out in the picture. A page Chrome isn't drawing (a window
       // behind others, a locked screen) gets no frame: it answers anyway.
@@ -825,7 +1222,7 @@
       const answer = () => {
         if (answered) return;
         answered = true;
-        reply({ ok: true, view: viewNow(), masks: msg.hide ? masks() : [] });
+        reply({ ok: true, view: viewNow(), masks: msg.masks ? masks() : [], frames: msg.masks ? frameBoxes() : [] });
       };
       requestAnimationFrame(() => setTimeout(answer, 30));
       setTimeout(answer, 300);
@@ -841,7 +1238,12 @@
     if (msg.type === "name") {
       // Only the background asks: what a held step would act on, by name.
       if (_sender.id !== chrome.runtime.id || _sender.tab) return false;
-      const target = targetOf(msg.action, msg.args || {});
+      const target = targetOf(msg.action, msg.args || {}, false);
+      // The cursor is in an embedded frame: the background names it there.
+      if (TOP && msg.action === "key" && target && (target.tagName === "IFRAME" || target.tagName === "FRAME")) {
+        reply({ element: null, in_frame: true, frame_src: String(target.src || "") });
+        return false;
+      }
       reply({ element: target && target !== document.body ? nameOf(target) : null });
       return false;
     }
@@ -857,20 +1259,26 @@
       }
       if (OE.blockedUrl(here)) return { now: { ok: false, error: "That page can't be used by the extension." } };
       if (!shows) {
-        const stop = OE.sendingStop(here, msg.args);
+        // `at` is the tab's address: a frame (its own address) leaves that
+        // to the background, which checks it against the tab.
+        const args = TOP ? msg.args : { ...(msg.args || {}), at: undefined };
+        const stop = OE.sendingStop(here, args);
         if (stop) return { now: stop };
         // A step approved on a card acts only on the element it was approved for.
         const expected = (msg.args || {}).element;
         if (typeof expected === "string" && expected) {
           const target = targetOf(msg.action, msg.args || {});
+          // A key for a box in a frame: that frame checks it.
+          if (TOP && msg.action === "key" && target && (target.tagName === "IFRAME" || target.tagName === "FRAME")) {
+            return { now: { ok: false, in_frame: true, frame_src: String(target.src || "") } };
+          }
           if (!target || nameOf(target) !== expected) {
             return { now: { ok: false, error: "The page changed since this was approved. Look again." } };
           }
         }
       }
       try {
-        showBar();
-        return act(msg);
+        return await act(msg);
       } catch (e) {
         return { now: { ok: false, error: `That didn't work on this page (${String(e && e.message ? e.message : e).slice(0, 120)}).` } };
       }

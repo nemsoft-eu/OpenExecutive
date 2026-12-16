@@ -9,22 +9,8 @@ kept reading `./episodic_memory.db` in the working directory, and failed with
 from __future__ import annotations
 
 import inspect
-from pathlib import Path
-
-import pytest
 
 from openexecutive.memory import episodic
-
-
-def test_format_for_prompt_reads_the_patched_db_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db_path = tmp_path / "episodic.db"
-    episodic.initialize_db(db_path)
-    episodic.store_initiative("Open a second warehouse in Leeds", "active", db_path=db_path)
-    monkeypatch.setattr(episodic, "DB_PATH", db_path)
-
-    assert "Open a second warehouse in Leeds" in episodic.format_for_prompt()
 
 
 def test_no_db_path_default_is_bound_at_import() -> None:
@@ -38,7 +24,7 @@ def test_no_db_path_default_is_bound_at_import() -> None:
     }
     # Not vacuous. `_get_conn` is `utils.db.opener`'s, which resolves the path
     # on every call, so it is checked on its own.
-    assert {"initialize_db", "format_for_prompt"} <= defaults.keys()
+    assert {"initialize_db", "list_initiatives"} <= defaults.keys()
     assert inspect.signature(episodic._get_conn).parameters["db_path"].default is None
     bound = sorted(
         name

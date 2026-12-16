@@ -201,7 +201,6 @@ def _turn_stubs(stack: Any, executive: Any) -> None:
     for target, kw in [
         ("openexecutive.orchestrator.executive.Executive", {"new": executive}),
         ("openexecutive.knowledge.retriever.retrieve", {"return_value": ""}),
-        ("openexecutive.memory.episodic.format_for_prompt", {"return_value": ""}),
         ("openexecutive.memory.session_store.load_messages", {"return_value": []}),
         ("openexecutive.memory.session_store.create_session", {}),
         ("openexecutive.memory.session_store.save_message", {}),

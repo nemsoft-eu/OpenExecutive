@@ -50,10 +50,6 @@ def test_run_executive_does_not_force_committee_review() -> None:
             "openexecutive.knowledge.retriever.retrieve",
             new=lambda **_k: "",
         ),
-        patch(
-            "openexecutive.memory.episodic.format_for_prompt",
-            new=lambda: "",
-        ),
         patch.object(poller, "get_settings", return_value=_settings()),
     ):
         gateway = AsyncMock()

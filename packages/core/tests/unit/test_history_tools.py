@@ -336,12 +336,16 @@ def _offered(provider: ScriptedProvider) -> list[str]:
     return [t["name"] for t in provider.calls[0]["tools"] if "input_schema" in t]
 
 
-def test_the_loop_offers_it_only_to_someone_who_may_recall(roster: SimpleNamespace) -> None:
-    h.set_person_settings(roster.principal, by="test", reply_notes=False)
-    assert ht.RECALL_HISTORY not in _offered(_loop(_web(roster.principal), []))
-    h.set_person_settings(roster.principal, by="test", reply_notes=True)
-    names = _offered(_loop(_web(roster.principal), []))
-    assert ht.RECALL_HISTORY in names and names == sorted(names)
+def test_the_loop_offers_recall_in_its_place(roster: SimpleNamespace) -> None:
+    # recall (orchestrator/recall_tools.py) reads the notes now; the chat
+    # offers it, never recall_history, whether or not notes are kept.
+    from openexecutive.orchestrator.recall_tools import RECALL
+
+    for keep in (False, True):
+        h.set_person_settings(roster.principal, by="test", reply_notes=keep)
+        names = _offered(_loop(_web(roster.principal), []))
+        assert ht.RECALL_HISTORY not in names
+        assert RECALL in names and names == sorted(names)
 
 
 def test_a_call_it_was_not_offered_is_an_unknown_tool(roster: SimpleNamespace) -> None:

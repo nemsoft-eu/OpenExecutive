@@ -52,7 +52,7 @@ async def test_a_new_point_that_needs_them_is_sent_on_their_chat_app(env: dict[s
 
     assert result.status == "sent" and result.channel == "telegram"
     [(text, label, chat_only)] = env["sent"]
-    assert text == "Right now: Andy Agee — replied on the loan figures and wants a call."
+    assert text == "Something new on Home: Andy Agee — replied on the loan figures and wants a call."
     assert label == "Right now" and chat_only is True
 
 
@@ -76,7 +76,8 @@ async def test_everything_sends_every_new_point_in_one_message(env: dict[str, An
     await right_now_ping.maybe_ping([ANDY, BOARD], set(), earlier_today=True, now=NOW)
 
     [(text, _, _)] = env["sent"]
-    assert text.startswith("Right now:\n• Andy Agee") and "• Board deck" in text
+    assert text.startswith("Something new on Home: Andy Agee — replied on the loan figures and wants a call (and 1 more)")
+    assert "\n\n• Andy Agee" in text and "• Board deck" in text
 
 
 @pytest.mark.parametrize(

@@ -236,6 +236,21 @@ def test_keeping_replies_in_the_mailbox_is_the_callers_own_choice_and_off_by_def
     assert inbox.get_watch(ids["teammate"]).mailbox_drafts is False
 
 
+def test_follow_ups_are_the_callers_own_choice_and_off_by_default(
+    client: TestClient, ids: dict[str, int]
+) -> None:
+    set_enabled(ids["principal"], True, updated_by="t")
+    body = client.put("/delegation/inbox", json={"enabled": True}, headers=OWNER).json()
+    assert body["inbox"]["follow_ups"] is False
+    body = client.put("/delegation/inbox", json={"follow_ups": True}, headers=OWNER).json()
+    assert body["inbox"]["follow_ups"] is True and body["inbox"]["enabled"] is True
+    assert inbox.get_watch(ids["principal"]).follow_ups is True
+    body = client.put("/delegation/inbox", json={"follow_ups": False}, headers=OWNER).json()
+    assert body["inbox"]["follow_ups"] is False
+    assert client.put("/delegation/inbox", json={"follow_ups": True}, headers=NOT_ON_TEAM).status_code == 403
+    assert inbox.get_watch(ids["teammate"]).follow_ups is False
+
+
 def test_changing_a_replys_words_on_its_card(
     client: TestClient, ids: dict[str, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:

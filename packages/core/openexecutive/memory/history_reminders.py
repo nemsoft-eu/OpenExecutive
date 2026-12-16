@@ -12,7 +12,7 @@ the channel senders' audit rows for it are private to the person (the owner's
 to the owner) and stay off the shared activity rail. The person asks for the detail in a conversation only they
 can read, where ``recall_history`` answers (``orchestrator.history_tools``).
 It goes to their own DM, Telegram chat or email address
-(``scheduler.runner.deliver_to_person``), never a shared channel, at most once
+(``scheduler.notices``), never a shared channel, at most once
 a day (one try: a failed send waits for the next due day), during the
 workspace's daytime.
 
@@ -39,12 +39,14 @@ _task: asyncio.Task[int] | None = None
 
 def reminder_text(count: int, today: date) -> str:
     """The message: how many, never what."""
-    things = "one thing" if count == 1 else f"{count} things"
+    things = "One thing" if count == 1 else f"{_COUNTS.get(count, str(count))} things"
     return (
-        f"From your notes: {things} you said you'd do by email {'is' if count == 1 else 'are'} "
-        f"due today ({today:%a} {today.day} {today:%b}). Ask me \"what's due today?\" in the "
-        "web app or a direct message and I'll go through them."
+        f"{things} you said you'd do by email {'is' if count == 1 else 'are'} due today "
+        f"({today:%a} {today.day} {today:%b}). Ask \"what's due today?\" to go through them."
     )
+
+
+_COUNTS = {2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight", 9: "Nine"}
 
 
 def _in_hours(now: datetime) -> bool:
@@ -61,7 +63,7 @@ async def remind_due(now: datetime) -> int:
     from openexecutive.memory import history
     from openexecutive.memory.history_brief import local_today
     from openexecutive.people.store import get_person
-    from openexecutive.scheduler.runner import deliver_to_person
+    from openexecutive.scheduler import notices
 
     today = local_today(now)
     day = today.isoformat()
@@ -92,7 +94,10 @@ async def remind_due(now: datetime) -> int:
             # own, and the send stays off the shared activity rail.
             rows = private_rows() if person.is_principal else rows_for_person(person_id)
             with rows:
-                delivery = await deliver_to_person(person, reminder_text(len(due), today), label="Due today")
+                text = reminder_text(len(due), today)
+                delivery = await notices.tell(
+                    person, notices.Notice(notices.NEWS, "Due today", text, line=text, label="Due today"),
+                )
         except Exception:
             logger.warning("history: reminding person %s failed", person_id, exc_info=True)
             continue

@@ -15,6 +15,12 @@ export interface LiveTurn {
   /** Working on it with nothing new to show (a tool running). */
   thinking: boolean;
   activity: string | null;
+  /** Written again whole: the reply shown stays until the next words come,
+   * then they replace it. */
+  rewriting?: boolean;
+  /** Taking a second look: the reply shown stays as it is until the turn
+   * ends, when the saved one (its changes marked) is read. */
+  secondLook?: boolean;
 }
 
 export interface Typist {
@@ -76,6 +82,8 @@ export function applyLiveEvent(
               actions: t.actions,
               thinking: !t.reply,
               activity: null,
+              rewriting: Boolean(t.rewriting),
+              secondLook: Boolean(t.second_look),
             }
           : null;
       return step({ state: { turn, typing }, reload: true });
@@ -101,6 +109,7 @@ export function applyLiveEvent(
     }
     case "chunk":
     case "rewrite":
+    case "second_look":
     case "thinking":
     case "activity":
     case "action_taken":
@@ -108,10 +117,21 @@ export function applyLiveEvent(
       const turn = state.turn;
       if (!turn || turn.turnKey !== event.turn_key) return step({});
       if (event.type === "chunk") {
-        return step({ state: { ...state, turn: { ...turn, reply: turn.reply + event.content, thinking: false, activity: null } } });
+        // Taking a second look: what shows stays until the saved reply.
+        if (turn.secondLook) return step({ state: { ...state, turn: { ...turn, thinking: false, activity: null } } });
+        // Written again: only words replace the reply (blank space ahead of
+        // them keeps it, as the server counts it as nothing written).
+        if (turn.rewriting && !event.content.trim()) return step({});
+        const before = turn.rewriting ? "" : turn.reply;
+        return step({ state: { ...state, turn: { ...turn, reply: before + event.content, rewriting: false, thinking: false, activity: null } } });
       }
-      // Written again whole: the next chunks replace what came so far.
-      if (event.type === "rewrite") return step({ state: { ...state, turn: { ...turn, reply: "" } } });
+      // Written again whole: the next chunks replace what came so far. Until
+      // they come, the reply shown stays, rather than vanishing while the
+      // next round works.
+      if (event.type === "second_look") {
+        return turn.reply.trim() ? step({ state: { ...state, turn: { ...turn, secondLook: true } } }) : step({});
+      }
+      if (event.type === "rewrite") return step({ state: { ...state, turn: { ...turn, rewriting: true } } });
       if (event.type === "thinking") return step({ state: { ...state, turn: { ...turn, thinking: true } } });
       if (event.type === "activity") return step({ state: { ...state, turn: { ...turn, activity: event.label } } });
       if (event.type === "action_taken") {

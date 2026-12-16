@@ -439,6 +439,15 @@ def test_mail_chat_titles_show_once_this_chat_read_mail_too(db: Path, roster: Si
     assert "Mail read" in block and "more that read their mail" not in block
 
 
+def test_a_recent_chat_titled_with_what_they_forgot_is_not_named(db: Path, roster: SimpleNamespace) -> None:
+    from openexecutive.memory import topics
+
+    _dated_chat(db, "a", roster.principal, "Keypad code 4417", "2026-10-14T15:00:00+00:00")
+    assert topics.forget_words(roster.principal, ["4417"]) == []
+    block = cs.recent_chats_block(_web(roster.principal), now=_NOW)
+    assert "4417" not in block and "an earlier chat" in block
+
+
 def test_recent_chats_is_capped_at_fifteen(db: Path, roster: SimpleNamespace) -> None:
     for i in range(20):
         _dated_chat(db, f"c{i}", roster.principal, f"Topic {i:02d}", f"2026-10-14T{i:02d}:00:00+00:00")

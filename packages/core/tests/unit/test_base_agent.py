@@ -42,36 +42,19 @@ def _run_analyze(**kwargs: str) -> AsyncMock:
     return create_mock
 
 
-def test_analyze_includes_past_decisions_block_when_episodic_context_given() -> None:
-    create_mock = _run_analyze(episodic_context="Recent decisions:\n- 2026-01-01 [strategy]: Expand to EU")
-    user_content = create_mock.await_args.kwargs["messages"][0]["content"]
-    assert "<past_decisions>" in user_content
-    assert "Expand to EU" in user_content
-    assert "</past_decisions>" in user_content
-
-
-def test_analyze_omits_past_decisions_block_when_empty() -> None:
-    create_mock = _run_analyze(episodic_context="")
-    user_content = create_mock.await_args.kwargs["messages"][0]["content"]
-    assert "<past_decisions>" not in user_content
-
-
-def test_analyze_block_order_past_decisions_outermost() -> None:
-    """Block order in user turn: <past_decisions> > <relevant_knowledge> > <conversation_context> > query.
-
-    The model reads top-down; episodic memory frames everything that follows.
-    """
+def test_analyze_block_order_knowledge_then_context_then_query() -> None:
+    """Block order in user turn: <relevant_knowledge> > <conversation_context> > query,
+    and no <past_decisions> block: projects are no longer read into a turn."""
     create_mock = _run_analyze(
-        episodic_context="EPISODIC",
         retrieved_knowledge="KNOWLEDGE",
         context="CONTEXT",
     )
     content = create_mock.await_args.kwargs["messages"][0]["content"]
-    past_idx = content.index("<past_decisions>")
     knowledge_idx = content.index("<relevant_knowledge>")
     context_idx = content.index("<conversation_context>")
     query_idx = content.index("What should we do?")
-    assert past_idx < knowledge_idx < context_idx < query_idx
+    assert knowledge_idx < context_idx < query_idx
+    assert "<past_decisions>" not in content
 
 
 def test_analyze_works_with_only_query() -> None:

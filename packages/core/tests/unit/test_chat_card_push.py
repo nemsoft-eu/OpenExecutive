@@ -200,7 +200,7 @@ def test_accept_answers_the_invite(owner: int, monkeypatch: pytest.MonkeyPatch) 
 def test_a_take_the_lead_card_is_done_as_it_stands(owner: int, monkeypatch: pytest.MonkeyPatch) -> None:
     done: list[tuple[dict[str, Any], bool]] = []
 
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         done.append((payload, by_principal))
         return json.dumps({"status": "sent"})
 
@@ -395,3 +395,57 @@ def test_a_card_that_cant_be_read_is_not_left_busy(owner: int, monkeypatch: pyte
     monkeypatch.setattr(ledger, "get_decision_instance", locked)
     assert asyncio.run(channel_cards.resolve(card, get_person(owner), approve=False)).startswith("Not done")
     assert card not in channel_cards._resolving
+
+
+def test_a_card_their_phone_already_showed_does_not_go_again(owner: int, pushed: list[Any]) -> None:
+    from openexecutive.scheduler import notices
+
+    card = _reply(owner)
+    notices.plug(reached=lambda person, note: note.ref.get("decision_id") == card)
+    try:
+        assert asyncio.run(channel_cards.push_waiting(NOW)) == 0
+        assert pushed == []
+        # Settled: a later pass doesn't send it either.
+        assert asyncio.run(channel_cards.push_waiting(NOW + timedelta(minutes=1))) == 0
+        assert pushed == []
+        # Never posted to the chat app: a tap there has nothing to check against.
+        assert channel_cards.shown_at(card) == ""
+    finally:
+        notices.unplug()
+
+
+def test_a_card_opens_with_the_line_a_writer_gives_and_keeps_its_buttons(owner: int, pushed: list[Any]) -> None:
+    from openexecutive.scheduler import notices
+
+    async def writer(person: Any, note: notices.Notice) -> str:
+        return f"Quick one: {note.title.lower()}."
+
+    card = _reply(owner)
+    notices.plug(writer=writer, heading=lambda: "Harbor & Pine")
+    try:
+        assert asyncio.run(channel_cards.push_waiting(NOW)) == 1
+    finally:
+        notices.unplug()
+    text = channel_cards.card_text(card) or ""
+    [(_, _, shown, options)] = pushed
+    assert shown == f"Harbor & Pine\nQuick one: {text.splitlines()[0].lower()}.\n\n{text}"
+    # The buttons are the card's own, versioned by the card's words alone.
+    assert options == channel_cards.card_options(card, text)
+
+
+def test_a_card_near_the_limit_goes_without_its_line() -> None:
+    from openexecutive.integrations.discord_bot import _MAX_CARD_TEXT
+    from openexecutive.scheduler import notices
+
+    assert channel_cards.MESSAGE_MAX <= _MAX_CARD_TEXT
+
+    async def writer(person: Any, note: notices.Notice) -> str:
+        return "A reply is ready for you to look at, and it's a long one, " * 2
+
+    text = "Reply ready to send\n" + "x" * (channel_cards.CARD_MAX - 30)
+    notices.plug(writer=writer)
+    try:
+        shown = asyncio.run(channel_cards._opened(None, channel_cards.card_notice(1, text), text))
+    finally:
+        notices.unplug()
+    assert shown == text

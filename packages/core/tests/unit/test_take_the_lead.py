@@ -112,6 +112,21 @@ def test_rules_belong_to_their_scope() -> None:
     assert ttl.list_rules([ttl.person_scope(4)]) == []
 
 
+def test_the_same_rule_twice_is_one_rule() -> None:
+    # Test lab 12-05: asked again for a domain someone already had a rule on,
+    # it added a copy and said "Added a rule"; the copy changed nothing.
+    first = ttl.add_rule(ttl.SCOPE_COMPANY, "domain", "harborline.example", created_by="t")
+    again = ttl.add_rule(ttl.SCOPE_COMPANY, "domain", "Harborline.example", created_by="u")
+    assert again.id == first.id
+    assert first.created and not again.created
+    # Folded beyond ASCII (SQLite's lower() isn't).
+    cafe = ttl.add_rule(ttl.SCOPE_COMPANY, "words", "Café", created_by="t")
+    assert ttl.add_rule(ttl.SCOPE_COMPANY, "words", "CAFÉ", created_by="t").id == cafe.id
+    assert len(ttl.list_rules([ttl.SCOPE_COMPANY])) == 2
+    # A Goes rule on the same thing is a different rule.
+    assert ttl.add_rule(ttl.SCOPE_COMPANY, "domain", "harborline.example", created_by="t", effect=ttl.EFFECT_GO).created
+
+
 # ── the gate ──────────────────────────────────────────────────────────────────
 
 
@@ -781,7 +796,7 @@ def _held(owner: Any) -> int:
 def test_approving_does_the_exact_action_once(client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     done: list[dict[str, Any]] = []
 
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         done.append(payload)
         assert by_principal is True
         return json.dumps({"status": "sent"})
@@ -803,7 +818,7 @@ def test_a_step_the_app_turns_down_says_why_in_plain_words(
 ) -> None:
     """The card names the app and says nothing changed; the app's own error
     text (its argument names) never reaches the person."""
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         return "Error: 'start_index' is required unless 'heading' is provided."
 
     monkeypatch.setattr(ttl, "carry_out", carry_out)
@@ -812,8 +827,112 @@ def test_a_step_the_app_turns_down_says_why_in_plain_words(
     response = client.post(f"/decisions/{decision_id}/approve", json={})
     assert response.status_code == 502
     detail = response.json()["detail"]
-    assert detail == "It couldn't do that. Google Docs turned that step down, so nothing changed."
+    assert detail == (
+        "It couldn't do that. Google Docs turned that step down, so nothing changed. "
+        "It's still here, so you can try again, change it or skip it."
+    )
     assert "start_index" not in detail
+
+
+def test_a_step_that_went_nowhere_stays_on_its_card(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Approved, but the app turned it down before anything went: the card
+    stays waiting with the reason on it, so it can be tried again, instead
+    of vanishing with nothing done."""
+    from openexecutive.alerts import card_talk
+
+    tries: list[str] = []
+
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
+        tries.append(payload["input"]["summary"])
+        return "Error: HttpError 400 Invalid start time" if len(tries) == 1 else json.dumps({"id": "ev1"})
+
+    monkeypatch.setattr(ttl, "carry_out", carry_out)
+    decision_id = ttl.hold("google_workspace__create_event", {"summary": "Prep", "start_time": "2026-12-05T10:00:00Z"},
+                           ttl.Hit("level", "Approvals is on Careful"), source="reflection", mcp=True)
+    assert client.post(f"/decisions/{decision_id}/approve", json={}).status_code == 502
+    assert ledger.get_decision_instance(decision_id).status == ledger.STATUS_PROPOSED
+    [alert] = alerts_store.list_alerts(limit=10, status="unread")
+    assert alert.external_id == f"decision:{decision_id}"
+    [turn] = card_talk.read([alert])[alert.id].turns
+    assert turn.who == "me" and "didn't go through" in turn.text and "try again" in turn.text
+    # Tried again, it goes, once.
+    response = client.post(f"/decisions/{decision_id}/approve", json={})
+    assert response.status_code == 200, response.text
+    assert ledger.get_decision_instance(decision_id).status == ledger.STATUS_APPROVED_UNCHANGED
+    assert tries == ["Prep", "Prep"]
+
+
+def test_an_edit_made_on_a_tap_that_went_nowhere_is_kept(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tries: list[str] = []
+
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
+        tries.append(payload["input"]["text"])
+        return "Error: channel_not_found" if len(tries) == 1 else json.dumps({"status": "sent"})
+
+    monkeypatch.setattr(ttl, "carry_out", carry_out)
+    decision_id = _held(owner)
+    edited = {"edits": {"input": {"text": "Pay it Friday"}}}
+    assert client.post(f"/decisions/{decision_id}/approve", json=edited).status_code == 502
+    after = ledger.get_decision_instance(decision_id)
+    assert after is not None and after.status == ledger.STATUS_PROPOSED
+    assert json.loads(after.proposed_payload_json)["input"]["text"] == "Pay it Friday"
+    response = client.post(f"/decisions/{decision_id}/approve", json={})
+    assert response.status_code == 200, response.text
+    # Still recorded as approved with the edit made on the first tap.
+    assert response.json()["status"] == ledger.STATUS_APPROVED_WITH_EDIT
+    assert tries == ["Pay it Friday", "Pay it Friday"]
+
+
+def test_a_card_for_several_whose_call_broke_says_it_may_have_gone() -> None:
+    """``carry_out`` marks a call that raised, so ``nothing_went`` never
+    offers it again."""
+    assert ttl.nothing_went("Error: HttpError 400 bad request")
+    assert ttl.nothing_went("Error: invalid_grant: Token has been expired or revoked.")
+    assert ttl.nothing_went(json.dumps({"error": "Nothing was booked: that time has passed."}))
+    assert not ttl.nothing_went(json.dumps({"error": "x", "done": 0, "of": 2, "raised": True}))
+
+
+@pytest.mark.parametrize("result", [
+    "Error: the request timed out",
+    # The gateway's own timeout, exactly as it returns it.
+    json.dumps({
+        "error": "google_workspace__send_gmail_message did not answer within 60s. It may still have run: check its "
+                 "effect before calling it again.",
+        "timed_out": True,
+    }),
+    json.dumps({"error": "1 of 2 went through, then step 2 didn't: no", "done": 1, "of": 2}),
+    # A card for several whose first call broke rather than being turned down.
+    json.dumps({"error": "0 of 2 went through, then step 1 didn't: Server disconnected", "done": 0, "of": 2,
+                "raised": True}),
+    "Error: It did run, but its result was withheld.",
+    "Error: <HttpError 500 Backend Error>",
+    "Error: 503 Service Unavailable",
+    "Error: Server disconnected without sending a response",
+    "Error: peer closed connection without sending complete message body (incomplete chunked read)",
+    "Error: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol",
+    "Error: [Errno 32] Broken pipe",
+    # Not known to be a refusal: it may have gone.
+    "Error: something odd happened",
+    "Error: HttpError 408 Request Timeout",
+])
+def test_a_step_that_may_have_gone_closes_as_failed(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch, result: str
+) -> None:
+    """A step that may have gone through, even partly, is never offered
+    again: a retry could do it twice."""
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
+        return result
+
+    monkeypatch.setattr(ttl, "carry_out", carry_out)
+    decision_id = ttl.hold("google_workspace__create_event", {"summary": "Prep", "start_time": "2026-12-05T10:00:00Z"},
+                           ttl.Hit("level", "Approvals is on Careful"), source="reflection", mcp=True)
+    response = client.post(f"/decisions/{decision_id}/approve", json={})
+    assert response.status_code == 502
+    assert "still here" not in response.json()["detail"]
     assert ledger.get_decision_instance(decision_id).status == ledger.STATUS_FAILED
 
 
@@ -915,7 +1034,7 @@ def test_a_teammates_own_held_card_reaches_carry_out_as_theirs(
     people_registry.invalidate()
     seen: list[tuple[dict[str, Any], bool, bool]] = []
 
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         seen.append((payload, by_principal, own_card))
         return json.dumps({"status": "assigned"})
 
@@ -995,7 +1114,7 @@ def test_a_teammate_cant_see_or_approve_someone_elses(client: TestClient, owner:
 # ── the routes ────────────────────────────────────────────────────────────────
 
 
-def test_the_owner_turns_it_on_and_adds_rules(client: TestClient, owner: Any) -> None:
+def test_the_owner_turns_it_on_and_adds_rules(client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     body = client.get("/take-the-lead").json()
     assert body["enabled"] is False and body["paused"] is False and len(body["ask_first"]) == 7
     assert all(a["hint"] for a in body["ask_first"])
@@ -1004,6 +1123,11 @@ def test_the_owner_turns_it_on_and_adds_rules(client: TestClient, owner: Any) ->
     assert {a["kind"]: a["on"] for a in body["ask_first"]}["someone_new"] is False
     body = client.post("/take-the-lead/rules", json={"kind": "domain", "value": "rival.example"}).json()
     [rule] = body["rules"]
+    # Posted again: still one rule, and no second "Added" in the audit log.
+    audited: list[str] = []
+    monkeypatch.setattr("openexecutive.audit.log_event", lambda _t, summary, **_k: audited.append(summary))
+    assert len(client.post("/take-the-lead/rules", json={"kind": "domain", "value": "Rival.example"}).json()["rules"]) == 1
+    assert audited == []
     assert client.post("/take-the-lead/rules", json={"kind": "amount", "value": "lots"}).status_code == 422
     assert client.delete(f"/take-the-lead/rules/{rule['id']}").json()["rules"] == []
     assert client.put("/take-the-lead", json={"ask_first": {"bogus": True}}).status_code == 422
@@ -1365,7 +1489,7 @@ def _training_card(owner: Any) -> tuple[int, int]:
 
 
 def _carry_out_into(done: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         done.append(payload)
         return json.dumps({"status": "sent"})
 
@@ -1386,7 +1510,7 @@ def test_approve_and_allow(client: TestClient, owner: Any, monkeypatch: pytest.M
 def test_the_tick_is_kept_when_the_step_fails(client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """An app turning the step down doesn't make them teach it again: the
     tick is about the kind of step, not this one call."""
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         return json.dumps({"error": "Artifact 'alert:7' not found"})
 
     monkeypatch.setattr(ttl, "carry_out", carry_out)
@@ -1399,7 +1523,7 @@ def test_the_tick_is_kept_when_the_step_fails(client: TestClient, owner: Any, mo
 
 def test_the_tick_is_kept_when_the_step_raises(client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """However the one call ended, a crash included, the tick stays."""
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         raise RuntimeError("the connection dropped")
 
     monkeypatch.setattr(ttl, "carry_out", carry_out)
@@ -1522,9 +1646,59 @@ def test_allowing_needs_a_provable_owner(client: TestClient, owner: Any, monkeyp
     assert response.status_code == 403 and done == [] and ttl.list_allowed() == []
 
 
+def test_an_approve_from_a_card_that_says_so_allows_its_kind(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # In training makes a new kind of step a card once: the owner's Approve
+    # on a card that says it allows the kind (``allow``, sent by the card
+    # that showed the line) is the OK for the kind, with no extra tick. A
+    # plain Approve, from a card that didn't say so, only does the step.
+    _carry_out_into([], monkeypatch)
+    sam = _teammate()
+    _training()
+    plain = ttl.hold("message_person", {"person_id": sam, "text": "Note"},
+                     ttl.Hit(ttl.TRAINING, "it's in training"), source="reflection", mcp=False)
+    assert client.post(f"/decisions/{plain}/approve", json={}).status_code == 200
+    assert client.get("/take-the-lead").json()["learned"] == []
+    says = ttl.hold("message_person", {"person_id": sam, "text": "Note 2"},
+                    ttl.Hit(ttl.TRAINING, "it's in training"), source="reflection", mcp=False)
+    assert client.post(f"/decisions/{says}/approve", json={"edits": {"allow": True}}).status_code == 200
+    body = client.get("/take-the-lead").json()
+    assert [a["label"] for a in body["learned"]] == ["Send messages and emails"]
+    key, _label = ttl.allowance("message_person", {"person_id": sam, "text": "Another"}, mcp=False)
+    assert ttl.find_allowed(key) is not None
+
+
+def test_a_go_said_on_a_card_that_says_so_allows_its_kind(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # "Change it to 3pm and go", said on the card, keeps the card's promise
+    # as its Approve does.
+    from fastapi import HTTPException
+
+    _carry_out_into([], monkeypatch)
+    sam = _teammate()
+    _training()
+    says = ttl.hold("message_person", {"person_id": sam, "text": "Note"},
+                    ttl.Hit(ttl.TRAINING, "it's in training"), source="reflection", mcp=False)
+
+    async def go(instance: Any, text: str, *, approve: Any, **_: Any) -> Any:
+        await approve(instance, {})
+        raise HTTPException(status_code=418, detail="done")
+
+    monkeypatch.setattr(decisions_route, "say_on_held", go)
+    assert client.post(f"/decisions/{says}/say", json={"text": "go"}).status_code == 418
+    assert [a["label"] for a in client.get("/take-the-lead").json()["learned"]] == ["Send messages and emails"]
+
+
 def test_suggests_after_unchanged_approvals_and_allows_from_settings(
     client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # An Approve that can't be tied to the owner does the step without
+    # learning it; after a few, Settings offers to allow it.
+    from openexecutive.api.routes import decisions
+
+    monkeypatch.setattr(decisions, "_provably_principal", lambda _request: False)
     _carry_out_into([], monkeypatch)
     sam = _teammate()
     _training()
@@ -1671,17 +1845,19 @@ def test_a_card_for_several_calls_is_not_changed_before_approving(
     assert response.status_code == 422 and done == []
 
 
-def test_a_full_list_refuses_the_allow_before_acting(
+def test_a_list_that_filled_since_the_card_does_the_step_once(
     client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The card said its Approve teaches, then the list filled: the step is
+    # done, once, and nothing more is learned.
     done: list[dict[str, Any]] = []
     _carry_out_into(done, monkeypatch)
     monkeypatch.setattr(ttl, "ALLOWED_MAX", 1)
     ttl.allow("take_the_lead|workflow|x", "Start the x workflow", created_by="t")
     decision_id, _ = _training_card(owner)
     response = client.post(f"/decisions/{decision_id}/approve", json={"edits": {"allow": True}})
-    assert response.status_code == 409 and done == []
-    assert ledger.get_decision_instance(decision_id).status == ledger.STATUS_PROPOSED  # type: ignore[union-attr]
+    assert response.status_code == 200 and len(done) == 1
+    assert [a.label for a in ttl.list_allowed()] == ["Start the x workflow"]
 
 
 def test_the_learned_note_keeps_wording_only_and_stays_short() -> None:
@@ -1721,7 +1897,7 @@ def test_examples_are_fenced_as_quoted_data() -> None:
     assert note.rstrip().endswith("</owner_examples>")
 
 
-def test_a_removed_one_isnt_suggested_straight_back(
+def test_a_removed_one_asks_once_again(
     client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _carry_out_into([], monkeypatch)
@@ -1733,17 +1909,12 @@ def test_a_removed_one_isnt_suggested_straight_back(
                                ttl.Hit(ttl.TRAINING, "it's in training"), source="reflection", mcp=False)
         assert client.post(f"/decisions/{decision_id}/approve", json={"edits": edits}).status_code == 200
 
-    for n in range(ttl.SUGGEST_AFTER - 1):
-        approve(n)
-    approve(99, allow=True)
+    approve(0, allow=True)
     [learned] = client.get("/take-the-lead").json()["learned"]
     body = client.delete(f"/take-the-lead/learned/{learned['id']}").json()
     assert body["learned"] == [] and body["suggested"] == []
-    for n in range(ttl.SUGGEST_AFTER):
-        approve(100 + n)
-    assert [s["approvals"] for s in client.get("/take-the-lead").json()["suggested"]] == [ttl.SUGGEST_AFTER]
-    # Allowing it again starts fresh.
-    approve(200, allow=True)
+    # Removed, the next one is a card again; its Approve allows it afresh.
+    approve(1, allow=True)
     [again] = client.get("/take-the-lead").json()["learned"]
     assert again["uses"] == 0 and again["example"] == {}
 
@@ -2532,7 +2703,7 @@ def test_an_approved_email_reads_as_what_went_out_and_when(owner: Any) -> None:
 def test_approving_an_edited_email_logs_what_went_and_when(
     client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+    async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False) -> str:
         return "Email sent! Message ID: ab"
 
     monkeypatch.setattr(ttl, "carry_out", carry_out)
@@ -3156,3 +3327,373 @@ def test_a_held_follow_up_says_what_and_when(monkeypatch: pytest.MonkeyPatch) ->
     # The plain line on shared lists keeps the words out.
     assert ttl.summarize("schedule_followup", step, quote=False) == "Set a follow-up"
 
+
+
+def test_a_teammates_tap_on_their_own_card_runs_it_as_approved(owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rufus (2026-12-03): a teammate's step that reaches outside the team
+    waits on their own card, so their tap is the OK for it, contacts
+    included, as the owner's is. Someone else's tap is not."""
+    from openexecutive.orchestrator import executive, levels
+    from openexecutive.orchestrator.people_tools import contacts_reachable_now
+
+    sam = people_store.upsert_person(full_name="Sam Sales", email="sam@co.example")
+    seen: list[tuple[bool, bool]] = []
+
+    async def email(tool_input: dict[str, Any]) -> str:
+        seen.append((levels.is_approved(), contacts_reachable_now()))
+        return "{}"
+
+    monkeypatch.setitem(executive._ALL_SKILL_HANDLERS, "email_person", email)
+    payload = {"held": True, "tool": "email_person", "input": {"to": "dana@else.example"},
+               "requested_by_person_id": sam, "own_ask": True}
+    asyncio.run(ttl.carry_out({**payload, "tapped_by": sam}, by_principal=False, own_card=True, own_ask=True))
+    asyncio.run(ttl.carry_out({**payload, "tapped_by": sam}, by_principal=False, own_card=False))
+    # A send from another path that marks only own_card (an Act-as-me
+    # draft) keeps the gateway's checks.
+    asyncio.run(ttl.carry_out({**payload, "tapped_by": sam}, by_principal=False, own_card=True))
+    # A card held on a turn not sure they asked carries no own_ask.
+    asyncio.run(ttl.carry_out({**payload, "own_ask": False, "tapped_by": sam}, by_principal=False,
+                              own_card=True, own_ask=True))
+    assert seen[0] == (True, True)
+    assert seen[1][0] is False and seen[2][0] is False and seen[3][0] is False
+
+
+def test_every_held_steps_card_says_so_for_the_chat(client: TestClient, owner: Any) -> None:
+    """The chat shows a held step's card by the server's ``held_step``,
+    whichever check held it: In training's card as much as Approvals'."""
+    from openexecutive.memory.decision_ledger import HELD_STEP_CLASSES
+    from openexecutive.orchestrator import department_gate
+
+    assert {ttl.DECISION_CLASS, department_gate.DECISION_CLASS} == HELD_STEP_CLASSES
+    decision_id, _ = _training_card(owner)
+    shown = json.loads(client.get(f"/decisions/{decision_id}").json()["proposed_payload_json"])
+    assert shown["held_step"] is True and shown["allow"]["label"]
+    # "On its own next time" is offered only where the server would take it.
+    assert shown["may_allow"] is True
+
+
+def test_on_its_own_next_time_is_offered_only_to_whom_it_is_taken_from(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.api.routes import decisions
+
+    decision_id, _ = _training_card(owner)
+    monkeypatch.setattr(ttl, "room_for", lambda key: False)
+    # With the allowed list full, an Approve wouldn't teach it: no promise.
+    shown = json.loads(client.get(f"/decisions/{decision_id}").json()["proposed_payload_json"])
+    assert shown["may_allow"] is False
+    monkeypatch.setattr(ttl, "room_for", lambda key: True)
+    monkeypatch.setattr(decisions, "_approver_is_principal", lambda request: False)
+    shown = json.loads(client.get(f"/decisions/{decision_id}").json()["proposed_payload_json"])
+    assert shown["may_allow"] is False
+
+
+def test_one_card_holds_several_calls_of_one_tool(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Six renames held in one round are one card: it lists them all, and
+    one tap carries out each."""
+    from openexecutive.orchestrator import card_details
+
+    done: list[dict[str, Any]] = []
+    _carry_out_into(done, monkeypatch)
+    _training()
+    rename = "google_workspace__update_drive_file"
+    steps = [{"file_id": f"f{n}", "name": f"Notice {n}.pdf"} for n in range(3)]
+    decision_id = ttl.hold(rename, steps[0], ttl.Hit(ttl.TRAINING, "it's in training"),
+                           source="chat", mcp=True, more=steps[1:])
+    card = ledger.get_decision_instance(decision_id)
+    assert card is not None and card.decision_class == ttl.DECISION_CLASS
+    payload = json.loads(card.proposed_payload_json)
+    assert card_details.held_steps(payload) == steps and payload["fields"] == []
+    assert payload["summary"].endswith("and 2 more like it") and payload["allow"]["label"]
+    # The same calls held again are that card, not a new one.
+    assert ttl.hold(rename, steps[0], ttl.Hit(ttl.TRAINING, "it's in training"),
+                    source="chat", mcp=True, more=steps[1:]) == decision_id
+    response = client.post(f"/decisions/{decision_id}/approve", json={})
+    assert response.status_code == 200, response.text
+    assert [card_details.held_steps(p) for p in done] == [steps]
+
+
+def test_yes_in_the_chat_can_also_allow_it_next_time(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An In training card under a reply has Today's "on its own next time":
+    the chat's yes carries it (``approve_in_chat``)."""
+    from starlette.requests import Request
+
+    done: list[dict[str, Any]] = []
+    _carry_out_into(done, monkeypatch)
+    decision_id, _ = _training_card(owner)
+    seen: list[Any] = []
+    real = decisions_route.approve_decision
+
+    async def approve(instance_id: int, body: Any, request: Any) -> Any:
+        seen.append(body.edits)
+        return await real(instance_id, body, request)
+
+    monkeypatch.setattr(decisions_route, "approve_decision", approve)
+    monkeypatch.setattr(decisions_route, "_approver_is_principal", lambda request: True)
+    monkeypatch.setattr(decisions_route, "_provably_principal", lambda request: True)
+    monkeypatch.setattr(decisions_route, "_resolver", lambda instance, request: owner.id)
+    request = Request({"type": "http", "headers": [], "method": "POST", "path": "/chat"})
+    note = asyncio.run(decisions_route.approve_in_chat(decision_id, request, allow=True))
+    assert note.done is True, note
+    assert seen == [{"allow": True}] and len(done) == 1
+    assert [a.label for a in ttl.list_allowed()] == ["Send messages and emails"]
+
+
+def test_asked_wait_is_the_check_a_turn_asks_before_a_round_runs(
+    owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``asked_wait``: In training holds an acting step; a read, a step that
+    acts on nothing, and mail only to the owner run."""
+    send = "google_workspace__send_gmail_message"
+    monkeypatch.setattr(ttl, "_careful_turn", lambda: None)
+    _training()
+    hit = ttl.asked_wait(send, {"to": "x@far.example", "body": "Hi"}, mcp=True)
+    assert hit is not None and hit.kind == ttl.TRAINING
+    assert ttl.asked_wait(send, {"to": OWNER, "body": "Hi"}, mcp=True) is None
+    assert ttl.asked_wait("google_workspace__search_gmail_messages", {"q": "x"}, mcp=True) is None
+    assert ttl.asked_wait("lookup_person", {"name": "Dana"}, mcp=False) is None
+    assert ttl.asked_wait("", {}, mcp=True) is None
+
+
+def test_a_card_for_several_steps_is_the_owners_unless_each_would_be_the_same_persons(
+    owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One tap carries out every step on a card: steps whose cards would be
+    different people's go on the owner's, never on the first step's
+    approver's. A text from someone's phone is never joined."""
+    sam = _teammate()
+    monkeypatch.setattr(ttl, "card_of", lambda tool, step, hit, *, source: sam if step["text"] == "team" else owner.id)
+    hit = ttl.Hit("rule", "a rule of yours says to wait")
+    same = ttl.hold("message_person", {"person_id": 1, "text": "team"}, hit, source="chat", mcp=False,
+                    more=[{"person_id": 2, "text": "team"}])
+    assert ledger.get_decision_instance(same).approver_person_id == sam  # type: ignore[union-attr]
+    mixed = ttl.hold("message_person", {"person_id": 1, "text": "team"}, hit, source="chat", mcp=False,
+                     more=[{"person_id": 3, "text": "outside"}])
+    assert ledger.get_decision_instance(mixed).approver_person_id == owner.id  # type: ignore[union-attr]
+    with pytest.raises(ValueError):
+        ttl.hold("send_text", {"conversation_id": "a", "text": "Hi"}, hit, source="chat", mcp=False,
+                 more=[{"conversation_id": "b", "text": "Hi"}])
+
+
+def test_undo_puts_a_cards_words_back(client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo of a change said on a card (PUT /decisions/{id}/said) keeps the
+    fields as given, under the same rules as a change said there, and says
+    so in the card's talk."""
+    from types import SimpleNamespace
+
+    from openexecutive.alerts import card_talk, store
+
+    decision_id = _held(owner)
+    talk: list[tuple[int, str, str]] = []
+    monkeypatch.setattr(store, "get_alert_by_external", lambda source, external: SimpleNamespace(id=77))
+    monkeypatch.setattr(card_talk, "add_turn", lambda alert_id, who, text, **_: talk.append((alert_id, who, text)))
+
+    def said() -> Any:
+        instance = ledger.get_decision_instance(decision_id)
+        assert instance is not None
+        return json.loads(instance.proposed_payload_json).get("said_input")
+
+    response = client.put(f"/decisions/{decision_id}/said", json={"said": {"text": "Pay it Friday"}})
+    assert response.status_code == 200, response.text
+    assert said() == {"text": "Pay it Friday"}
+    assert [f["value"] for f in response.json()["fields"]] == ["Pay it Friday"]
+    assert talk == [(77, "me", "Put it back the way it was.")]
+    # Back as filed: words equal to the step's own are no change.
+    assert client.put(f"/decisions/{decision_id}/said", json={"said": {"text": "Pay the invoice"}}).status_code == 200
+    assert said() == {}
+    # Only the card's own fields, as its Approve edits take them.
+    assert client.put(f"/decisions/{decision_id}/said", json={"said": {"person_id": "9"}}).status_code == 422
+    assert said() == {}
+    # A change made since the page loaded (in a chat app) is not put back over.
+    client.put(f"/decisions/{decision_id}/said", json={"said": {"text": "Pay it Monday"}})
+    stale = client.put(f"/decisions/{decision_id}/said", json={"said": {}, "seen": {"text": "Pay it Friday"}})
+    assert stale.status_code == 409 and said() == {"text": "Pay it Monday"}
+    fresh = client.put(f"/decisions/{decision_id}/said", json={"said": {}, "seen": {"text": "Pay it Monday"}})
+    assert fresh.status_code == 200 and said() == {}
+
+
+def test_only_who_may_change_a_card_undoes_on_it(
+    client: TestClient, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decision_id = _held(owner)
+    monkeypatch.setattr(decisions_route, "_approver_is_principal", lambda request: False)
+    monkeypatch.setattr(decisions_route, "_resolver", lambda instance, request: owner.id)
+    response = client.put(f"/decisions/{decision_id}/said", json={"said": {"text": "Pay it elsewhere"}})
+    assert response.status_code == 409
+
+
+def test_a_text_written_twice_to_one_person_is_one_card_of_its_last_version() -> None:
+    first = {"conversation_id": "c1", "text": "Just saw it. No fix until next summer, letters go out Dec 11-15."}
+    rewrite = {"conversation_id": "c1", "text": "Just saw it. Ford doesn't expect a fix until Aug 2027, letters go out Dec 11-15."}
+    seen: dict[str, list[tuple[str, str]]] = {}
+    slot = ttl.own_device_slot("send_text", first, mcp=False, step_id="a", seen=seen)
+    assert ttl.own_device_slot("send_text", rewrite, mcp=False, step_id="b", seen=seen) == slot
+    # A different text to the same person, or one for later, is a card of its own.
+    other = {"conversation_id": "c1", "text": "Also, are we still on for lunch?"}
+    assert ttl.own_device_slot("send_text", other, mcp=False, step_id="c", seen=seen) != slot
+    later = {**rewrite, "at": "2026-12-04T09:00:00-05:00"}
+    assert ttl.own_device_slot("send_text", later, mcp=False, step_id="d", seen=seen) != slot
+    # Someone else, or a number, is a card of its own.
+    assert ttl.own_device_slot("send_text", {"conversation_id": "c2", "text": "x"}, mcp=False, step_id="c") != slot
+    assert ttl.own_device_slot("send_text", {"to": "+1 (555) 010-0100"}, mcp=False, step_id="d") == (
+        ttl.own_device_slot("send_text", {"to": "+15550100100"}, mcp=False, step_id="e"))
+    # Numbers that only share their last ten digits are different people.
+    assert ttl.own_device_slot("send_text", {"to": "+44 20 7946 0958"}, mcp=False, step_id="d") != (
+        ttl.own_device_slot("send_text", {"to": "+1 207 946 0958"}, mcp=False, step_id="e"))
+    assert ttl.own_device_slot("send_text", {"text": "x"}, mcp=False, step_id="f") == "step:f"
+    # Only punctuation changed: the same text written twice.
+    short: dict[str, list[tuple[str, str]]] = {}
+    sure = ttl.own_device_slot("send_text", {"conversation_id": "c9", "text": "Sure"}, mcp=False, step_id="g", seen=short)
+    assert ttl.own_device_slot(
+        "send_text", {"conversation_id": "c9", "text": "Sure!"}, mcp=False, step_id="h", seen=short,
+    ) == sure
+    # Only the last one goes on the card; any other tool keeps every step.
+    assert ttl.latest_text_only("send_text", [first, rewrite], mcp=False) == [rewrite]
+    assert ttl.latest_text_only("rename_file", [first, rewrite], mcp=False) == [first, rewrite]
+    assert ttl.own_device_slot("rename_file", first, mcp=False, step_id="a") == ""
+
+
+def test_a_replaced_text_says_it_did_not_go_and_names_the_card() -> None:
+    result = json.loads(ttl.replaced_text_result(json.dumps({"decision_instance_id": 42, "status": "waiting"})))
+    assert result["status"] == "replaced" and "card 42" in result["note"] and "did not go" in result["note"]
+    for failed in ("not json", json.dumps({"error": "send_text was not done"})):
+        result = json.loads(ttl.replaced_text_result(failed))
+        assert result["status"] == "replaced" and "on the card" not in result["note"]
+
+
+async def test_a_click_held_on_a_teammates_own_follow_up_is_theirs_and_runs_in_their_browser(
+    owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follow-up Sam set for himself ("check the dining times every 3
+    hours") clicks in his browser when it runs. A click its gate holds, or
+    the browser holds on a site that sends, is Sam's card, and his tap does
+    it in his browser's own window, only on the page the run was on."""
+    from types import SimpleNamespace
+
+    from openexecutive.browser import relay as browser_relay
+    from openexecutive.browser import tools as browser_tools
+    from openexecutive.orchestrator import extensions, levels
+
+    from .test_browser_tools import _extension
+
+    sam = people_store.upsert_person(full_name="Sam Team", email=SAM)
+    people_registry.invalidate()
+    seen: list[Any] = []
+    original = extensions.register_tool
+    extensions.register_tool = seen.append  # type: ignore[assignment]
+    try:
+        browser_tools.register()
+    finally:
+        extensions.register_tool = original  # type: ignore[assignment]
+    monkeypatch.setattr(extensions, "_tools", {**extensions._tools, **{t.name: t for t in seen}})
+    browser_relay._reset_for_tests()
+    run = SimpleNamespace(
+        unattended=True, set_by_person_id=sam, message_for_person_id=sam, run_for_person_id=sam,
+        caller_person_id=None, session_id="run-1", from_web_chat=False, from_host=False, from_mcp_client=False,
+    )
+    page = "https://disneyworld.disney.go.com/dine-res"
+    token = schedule_tools.current_session.set(run)
+    try:
+        await browser_relay.next_step(sam, wait=0)
+        look = asyncio.create_task(browser_tools._handler("browser_look")({}))
+        await _extension(sam, {
+            "ok": True, "url": page, "text": "Dining times",
+            "elements": '[3] link "Cancel reservation" -> https://x.example/\n[4] button "Check \\"all\\" times"',
+        })
+        await look
+        # Held by the run's gate (Careful): the model's own "_" keys are dropped.
+        gated = ttl.hold(
+            "browser_click", {"ref": 4, "_at": "https://elsewhere.example/"},
+            ttl.Hit("level", "Approvals is on Careful"), source="scheduled", mcp=False,
+        )
+        # The next run (every 3 hours) holding the same click on the same
+        # page is the card still waiting, not a new one.
+        later = schedule_tools.current_session.set(SimpleNamespace(**{**vars(run), "session_id": "run-2"}))
+        try:
+            browser_tools._RUN_PAGES["run-2"] = page
+            browser_tools._RUN_ELEMENTS["run-2"] = dict(browser_tools._RUN_ELEMENTS["run-1"])
+            assert ttl.hold(
+                "browser_click", {"ref": 4}, ttl.Hit("level", "Approvals is on Careful"), source="scheduled", mcp=False,
+            ) == gated
+        finally:
+            schedule_tools.current_session.reset(later)
+        # Held by a round's check before it reached the page (an outside
+        # read on Careful): the model's input, marked as the gate's is.
+        checked = json.loads(levels.hold(
+            "browser_click", {"ref": 4, "_at": "https://elsewhere.example/"},
+            mcp=False, reason=levels.OUTSIDE_READ,
+        ))["decision_instance_id"]
+        # A Waits rule or In training is the owner's say-so, and money goes
+        # to whoever holds that approval range: never the setter's card.
+        monkeypatch.setattr(ttl, "_approver_for", lambda kind, text, reason: 99 if kind == ttl.MONEY else owner.id)
+        for hit, whose in (
+            (ttl.Hit("rule", "Your rule: always wait", rule_id=3), owner.id),
+            (ttl.Hit(ttl.TRAINING, "new kind"), owner.id),
+            (ttl.Hit(ttl.MONEY, "it's about money"), 99),
+        ):
+            assert ttl.card_of("browser_type", {"ref": 4, "text": "Pay $12,000"}, hit, source="scheduled") == whose
+        # Held by the browser on a site that sends.
+        sent = json.loads(levels.hold(
+            "browser_click", {"ref": 5, "_own": True, "_at": page, "_chat": "run-1"},
+            mcp=False, reason=levels.SEND_SITE,
+        ))["decision_instance_id"]
+    finally:
+        schedule_tools.current_session.reset(token)
+    button = 'button "Check \\"all\\" times"'
+    for decision_id, held in (
+        (gated, {"ref": 4, "_element": button}),
+        (checked, {"ref": 4, "_element": button}),
+        (sent, {"ref": 5}),
+    ):
+        row = ledger.get_decision_instance(decision_id)
+        assert row is not None and row.approver_person_id == sam
+        payload = json.loads(row.proposed_payload_json)
+        assert payload["requested_by_person_id"] == sam
+        # Only on that page, and on the element its number named there.
+        assert payload["input"] == {**held, "_own": True, "_chat": "run-1", "_at": page}
+        # Sam's tap on his own card does it in his browser, on that page.
+        await browser_relay.next_step(sam, wait=0)
+        await browser_relay.next_step(owner.id, wait=0)
+        go = asyncio.create_task(ttl.carry_out({**payload, "tapped_by": sam}, by_principal=False, own_card=True))
+        # First asked which page is open (named only), then done there.
+        asked = await _extension(sam, {"ok": False, "held": True, "url": page})
+        assert asked["args"]["hold"] is True
+        step = await _extension(sam, {"ok": True})
+        assert json.loads(await go) == {"done": True}
+        assert step["args"]["window"] == browser_tools.OWN_WINDOW
+        assert step["args"]["at"] == page and step["args"]["chat"] == "run-1"
+        assert step["args"].get("element") == held.get("_element")
+    browser_relay._reset_for_tests()
+
+
+async def test_a_step_its_gate_lets_go_on_an_own_follow_up_logs_no_row_per_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A click the run's gate lets go in someone's own browser is one of the
+    run's many steps: no Done for you row for it, and something they allowed
+    counts as used only when the click worked."""
+    from openexecutive.orchestrator import extensions
+
+    allowed = ttl.Allowed(
+        id=11, key="k", label="Clicking on dining sites", feature="lead", example="", uses=0,
+        last_used_at=None, created_at="2026-12-05T00:00:00Z",
+    )
+    used: list[int] = []
+    rows: list[dict[str, Any]] = []
+    monkeypatch.setattr(extensions, "acts_unattended", lambda name: name == "browser_click")
+    monkeypatch.setattr(ttl, "_hit", lambda name, tool_input, *, mcp: (None, allowed))
+    monkeypatch.setattr(ttl, "_used", lambda allowed_id, **_: used.append(allowed_id))
+    monkeypatch.setattr(ttl, "record", lambda **kw: rows.append(kw) or 1)
+    answers = iter(['{"done": true}', '{"error": "That didn\'t work in the browser."}'])
+
+    async def click(_: dict[str, Any]) -> str:
+        return next(answers)
+
+    assert json.loads(await ttl._gated("browser_click", click, {"ref": 4}, source="scheduled", mcp=False)) == {"done": True}
+    assert used == [11] and rows == []
+    assert "error" in json.loads(await ttl._gated("browser_click", click, {"ref": 4}, source="scheduled", mcp=False))
+    assert used == [11] and rows == []

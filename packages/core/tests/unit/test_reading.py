@@ -26,6 +26,8 @@ from openexecutive.orchestrator.reading import (
     _TOOL_NAME_MARKER_MAX,
     _TURN_BUDGET_FLOOR,
     OLDER_LOOK,
+    PRESS_REPEAT_LIMIT,
+    REPEAT_LIMIT,
     TurnReadingBudget,
     _cap_tool_result,
     _turn_result_limit,
@@ -916,3 +918,48 @@ def test_thinking_signed_over_a_dropped_look_is_not_sent_back() -> None:
     last = [m for m in third["messages"] if m["role"] == "assistant"][-1]
     assert [b["type"] for b in last["content"]] == ["tool_use"]
     assert _signatures(provider.calls[3]) == ["s1"]
+
+
+def test_pressing_the_same_key_on_a_picker_is_not_a_repeat() -> None:
+    """A time slider moves one press at a time: eleven presses that each went
+    through must not end the turn as "the same call came back the same"."""
+    budget = TurnReadingBudget(ReadingLimits(per_read=5_000, per_turn=1_000_000))
+    press = {"key": "ArrowRight", "doing": "Setting dinner start time"}
+    for _ in range(11):
+        budget.came_back("browser_key", press, '{"done": true, "browser": "yours"}')
+        budget.came_back("browser_click", {"ref": 8}, '{"done": true, "clicked": "Next month"}')
+    assert not budget.repeating
+
+
+def test_a_blind_loop_of_presses_or_scrolls_still_ends() -> None:
+    """A press answers "done" even when nothing moved (a disabled button), so
+    pressing it blind still ends at its own limit; a scroll at the page's
+    bottom ends at the usual one."""
+    budget = TurnReadingBudget(ReadingLimits(per_read=5_000, per_turn=1_000_000))
+    for _ in range(PRESS_REPEAT_LIMIT - 1):
+        budget.came_back("browser_click", {"ref": 12}, '{"done": true, "clicked": "Next"}')
+    assert not budget.repeating
+    budget.came_back("browser_click", {"ref": 12}, '{"done": true, "clicked": "Next"}')
+    assert budget.repeating
+
+    budget = TurnReadingBudget(ReadingLimits(per_read=5_000, per_turn=1_000_000))
+    for _ in range(REPEAT_LIMIT):
+        budget.came_back("browser_scroll", {"direction": "down"}, '{"done": true}')
+    assert budget.repeating
+
+
+def test_a_page_step_that_fails_or_a_look_that_never_changes_still_repeats() -> None:
+    budget = TurnReadingBudget(ReadingLimits(per_read=5_000, per_turn=1_000_000))
+    for _ in range(REPEAT_LIMIT):
+        budget.came_back("browser_click", {"ref": 3}, '{"error": "That element is gone. Look again."}')
+    assert budget.repeating
+
+    budget = TurnReadingBudget(ReadingLimits(per_read=5_000, per_turn=1_000_000))
+    for _ in range(REPEAT_LIMIT):
+        budget.came_back("browser_look", {}, '{"url": "https://example.com/", "text": "Pick a time"}')
+    assert budget.repeating
+
+    budget = TurnReadingBudget(ReadingLimits(per_read=5_000, per_turn=1_000_000))
+    for _ in range(REPEAT_LIMIT):
+        budget.came_back("send_mail", {"to": "a@example.com"}, '{"done": true}')
+    assert budget.repeating

@@ -2,7 +2,7 @@
 
 Slack, Discord, Telegram and Google Chat each used to put a turn together by
 hand: build the session, load the
-conversation so far, look up knowledge and the active projects, add the
+conversation so far, look up knowledge, add the
 briefing block and any context of a message the Executive sent this person
 earlier, run the Executive, then keep the exchange. The copies drifted (one
 had no history, some capped knowledge and some did not, some blocked the event
@@ -102,11 +102,11 @@ async def reads(
     person: Any | None,
     is_dm: bool,
     store: Any | None = None,
-) -> tuple[str, str, str]:
+) -> tuple[str, str]:
     """What a conversation's turn reads before the Executive runs: knowledge
-    matched to ``query`` (none for a ``None`` query), the active projects, and
-    the person's open cards (in their own direct conversation only, which
-    also records on ``session`` which cards the turn may answer).
+    matched to ``query`` (none for a ``None`` query), and the person's open
+    cards (in their own direct conversation only, which also records on
+    ``session`` which cards the turn may answer).
 
     Every step blocks (a vector search, SQLite reads), so none runs on the
     event loop every other conversation shares. Knowledge is capped the same
@@ -115,7 +115,6 @@ async def reads(
     from openexecutive.config import get_settings
     from openexecutive.integrations.channel_context import attach_briefing_context
     from openexecutive.knowledge.retriever import chat_builtin_results, retrieve
-    from openexecutive.memory.episodic import format_for_prompt
 
     async def knowledge() -> str:
         if query is None:
@@ -129,12 +128,9 @@ async def reads(
             kwargs["store"] = store
         return await asyncio.to_thread(retrieve, **kwargs)
 
-    retrieved, projects = await asyncio.gather(
-        knowledge(),
-        asyncio.to_thread(format_for_prompt, session_id=session.session_id),
-    )
+    retrieved = await knowledge()
     board = await asyncio.to_thread(attach_briefing_context, session, is_dm=is_dm, person=person)
-    return retrieved, projects, board
+    return retrieved, board
 
 
 async def run(turn: ChannelTurn) -> TurnResult:
@@ -171,7 +167,7 @@ async def run(turn: ChannelTurn) -> TurnResult:
     if history:
         session.conversation_history = history
 
-    retrieved_context, episodic_context, briefing_context = await reads(
+    retrieved_context, briefing_context = await reads(
         session, query=turn.own_text, person=turn.person, is_dm=turn.is_dm, store=turn.store
     )
 
@@ -196,7 +192,6 @@ async def run(turn: ChannelTurn) -> TurnResult:
             user_message=user_message,
             session=session,
             retrieved_context=retrieved_context,
-            episodic_context=episodic_context,
             attachment_blocks=turn.image_blocks or None,
             briefing_context=briefing_context,
             channel_context_block=build_channel_context_block(

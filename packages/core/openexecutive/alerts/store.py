@@ -215,6 +215,93 @@ def _names_not_ids(text: str) -> str:
     return _PERSON_ID.sub(name, text)
 
 
+# A web address in a card's title: the text carries it whole. The title
+# drops it ("a Google Sheet", not the sheet's address), but keeps a short
+# form when it ends in a number ("github.com/…/41"), so two cards about
+# different issues or runs still read as two.
+_TITLE_LINK = re.compile(r"\s*(?:\(\s*<?(https?://[^\s)>]+)>?\s*\)|<?(https?://[^\s)>]+)>?)")
+
+
+_LINK_VERBS = frozenset({"edit", "view", "preview", "open", "copy", "comments", "share", "details", "overview"})
+
+
+def _short_link(match: re.Match[str]) -> str:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(match.group(1) or match.group(2))
+    steps = [p for p in parts.path.split("/") if p]
+    # The page's own id, not what is done with it ("/d/1AbC/edit").
+    while steps and steps[-1].lower() in _LINK_VERBS:
+        steps.pop()
+    last = steps[-1] if steps else ""
+    # Kept when it names one thing (an issue number, a doc id, a page
+    # slug with an id): two cards about different things stay two.
+    if not re.fullmatch(r"[\w-]{1,200}", last) or not re.search(r"\d", last):
+        return " "
+    tail = last if len(last) <= 12 else f"…{last[-8:]}"
+    short = f"{parts.netloc.lower().removeprefix('www.')}/…/{tail}"
+    return f" ({short})" if match.group(1) else f" {short}"
+
+
+def _first_name(person_id: int | None) -> str:
+    if person_id is None:
+        return ""
+    try:
+        from openexecutive.people.registry import get_person
+
+        person = get_person(int(person_id), include_contacts=True)
+    except Exception:
+        return ""
+    return ((person.full_name or "").split() or [""])[0] if person is not None else ""
+
+
+def card_title(headline: str, *, reader_id: int | None = None) -> str:
+    """A card's title as a title: no web address in it (the text keeps
+    it; a numbered one stays in short form), and not opening on its reader's name ("Rufus, Alex wants…" reads
+    "Alex wants…"): the card is already theirs. Never empty when
+    ``headline`` isn't."""
+    title = str(headline or "")
+    if not title.strip():
+        return title
+    if _TITLE_LINK.search(title):
+        bare = " ".join(_TITLE_LINK.sub(_short_link, title).split())
+        bare = re.sub(r"\s+([.,;:!?)])", r"\1", bare)
+        if bare:
+            title = bare
+    name = _first_name(reader_id)
+    if name and title.lstrip().lower().startswith(name.lower() + ","):
+        rest = title.lstrip()[len(name) + 1:].strip()
+        # "Rufus, Alex and Sam: …" lists the reader first: keep it whole.
+        if rest and not _LIST_AFTER.match(rest):
+            title = rest[:1].upper() + rest[1:]
+    return title
+
+
+_LIST_AFTER = re.compile(r"[A-Z][\w'.-]*(?:\s*,|\s+(?:and|or|&)\s)")
+
+
+def body_after_title(body: str, headline: str) -> str:
+    """A card's text without its title said again at the top: "What
+    happened" says only what the title doesn't. The whole text when it
+    says nothing more, or doesn't start with the title."""
+    text = str(body or "")
+    head = " ".join(str(headline or "").split()).rstrip("….")
+    if len(head) < 20:
+        return text
+    flat = " ".join(text.split())
+    if not flat.lower().startswith(head.lower()):
+        return text
+    # Cut where the title's words end in the original text.
+    words, cut = head.split(), 0
+    for word in words:
+        cut = text.lower().find(word.lower(), cut) + len(word)
+    # A title cut short mid-word ("the Q3 bud…") keeps the whole text.
+    if cut < len(text) and text[cut].isalnum():
+        return text
+    rest = text[cut:].lstrip(" .,:;—-…\n")
+    return rest if len(rest.split()) >= 3 else text
+
+
 def insert_alert(
     *,
     source: str,
@@ -245,6 +332,16 @@ def insert_alert(
     # Only the words the card shows. Its plan (``suggested_action``) is what
     # Approve carries out, and keeps the id that says exactly who.
     headline, body, question = _names_not_ids(headline), _names_not_ids(body), _names_not_ids(question)
+    # A title reads as a title, and the text doesn't say it twice.
+    shown = card_title(headline, reader_id=routed_to_person_id)
+    body = body_after_title(body, headline) if shown == headline else body
+    # A link taken out of the title stays on the card: in the text, unless
+    # the card already carries it.
+    kept = " ".join(str(x or "") for x in (body, suggested_action, artifact_url))
+    moved = [u for u in re.findall(r"https?://[^\s)>]+", str(headline or "")) if u not in kept and u not in shown]
+    if moved:
+        body = (str(body or "").rstrip() + "\n\n" + "\n".join(dict.fromkeys(moved))).strip()
+    headline = shown
     # Made on a person's own turn: the card keeps whose ask it was, so it can
     # say why it's there (alerts.origin).
     from openexecutive.alerts.origin import from_turn
@@ -368,6 +465,7 @@ def search_alerts(
     limit: int = 10,
     db_path: Path | None = None,
     exclude_source: str | None = None,
+    offset: int = 0,
 ) -> list[Alert]:
     """Alerts of any status whose headline or body contains every word of
     ``query`` (case-insensitive, any order), newest first. A card titled
@@ -376,7 +474,8 @@ def search_alerts(
 
     The match runs in SQL so an old row is as findable as a new one; the
     words are LIKE-escaped, so ``%`` and ``_`` in a query match literally.
-    An empty query returns nothing rather than the whole store.
+    An empty query returns nothing rather than the whole store. ``offset``
+    skips that many matches, for paging.
     """
     words = query.split()
     if not words or not _resolve_db_path(db_path).exists():
@@ -401,11 +500,11 @@ def search_alerts(
     if exclude_source:
         clauses.append("source != ?")
         params.append(exclude_source)
-    params.append(limit)
+    params.extend([limit, max(0, offset)])
     with _get_conn(db_path) as conn:
         rows = conn.execute(
             f"SELECT * FROM alerts WHERE {' AND '.join(clauses)} "
-            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             params,
         ).fetchall()
     return [_row_to_alert(r) for r in rows]
@@ -492,6 +591,19 @@ def set_status_if_open(alert_id: int, status: str, db_path: Path | None = None) 
         cursor = conn.execute(
             "UPDATE alerts SET status = ? WHERE id = ? AND status IN ('unread', 'read')",
             (status, alert_id),
+        )
+        return cursor.rowcount > 0
+
+
+def unclear_read(alert_id: int, reason: str, db_path: Path | None = None) -> bool:
+    """Put back a card that left Needs you only because its reader opened it
+    (``resolved``, tidied up for ``reason``): open and ``read`` again, as it
+    was a moment before. False when it is missing or closed any other way."""
+    with _get_conn(db_path) as conn:
+        cursor = conn.execute(
+            "UPDATE alerts SET status = 'read', tidied_at = NULL, tidied_reason = '' "
+            "WHERE id = ? AND status = 'resolved' AND tidied_reason = ?",
+            (alert_id, reason),
         )
         return cursor.rowcount > 0
 
@@ -962,6 +1074,27 @@ def has_open_alert(source: str, dedup_key: str, db_path: Path | None = None) -> 
             (source, dedup_key),
         ).fetchone()
     return row is not None
+
+
+def open_cards_by_chat(person_id: int, db_path: Path | None = None) -> dict[str, int]:
+    """How many open cards each of this person's own web chats left them
+    (``origin_session_id``): what their asks there are waiting on them for.
+    Only cards they answer: one routed to someone else waits on that person.
+    Read-only, for the Working now list (``GET /sessions/working``)."""
+    if not _resolve_db_path(db_path).exists():
+        return {}
+    with _get_conn(db_path) as conn:
+        rows = conn.execute(
+            "SELECT origin_session_id AS sid, COUNT(*) AS n FROM alerts "
+            "WHERE origin_person_id = ? AND origin_session_id != '' "
+            "AND (routed_to_person_id IS NULL OR routed_to_person_id = ?) "
+            "AND status IN ('unread', 'read') AND archived_at IS NULL "
+            # One they put off till later isn't waiting on them now.
+            "AND (snoozed_until IS NULL OR snoozed_until = '' OR snoozed_until <= ?) "
+            "GROUP BY origin_session_id",
+            (person_id, person_id, datetime.now(UTC).isoformat()),
+        ).fetchall()
+    return {str(r["sid"]): int(r["n"]) for r in rows}
 
 
 def set_status_by_external(

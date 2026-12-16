@@ -1,8 +1,9 @@
 "use client";
 
 // The part a held step's card shares (Take the lead, a teammate's held send):
-// the options (the first is the Executive's pick), what was said on the card,
-// "Or tell me…" and Skip, a real button beside the first option. What the person says goes to POST
+// the choices, each a sentence saying what it does (the first is the
+// Executive's pick), the no-choice last ("Don't email Leo Park"), what was
+// said on the card and "Or tell me…". What the person says goes to POST
 // /decisions/{id}/say, which rewrites the step's fields from it (Approve then
 // sends them as the edit) and, on a go, approves it the same as a tap.
 
@@ -15,6 +16,8 @@ import { SayBox, Turns } from "./CardTalk";
 
 // The key Skip runs under (an option's key is its label).
 const SKIP = "\u0000skip";
+// The key Undo runs under.
+const UNDO = "\u0000undo";
 // How long "Done" shows on the button before the card goes.
 const DONE_SHOWN_MS = 1200;
 
@@ -23,6 +26,9 @@ export interface StepOption {
   // What it does beyond the step itself ("From now on: …").
   detail?: string;
   run: () => Promise<unknown>;
+  // It only opens something on the card (change the words first): the
+  // card stays, with no "Working on it".
+  opens?: boolean;
 }
 
 export default function StepTalk({
@@ -35,7 +41,11 @@ export default function StepTalk({
   onSaid,
   onResolved,
   onSkip,
+  noLabel = "Skip",
   onBusy,
+  suggestions = [],
+  placeholder,
+  undo = null,
 }: {
   decisionId: number;
   options: StepOption[];
@@ -48,9 +58,16 @@ export default function StepTalk({
   onSaid: (fields: LeadCardField[]) => void;
   onResolved: () => void;
   onSkip: () => Promise<unknown>;
+  // What not doing it means, as its choice says it ("Don't email Leo Park").
+  noLabel?: string;
   // Something on the card is running or was said, so the card's swipe stays
   // off until it's over.
   onBusy?: (busy: boolean) => void;
+  // Things to say, one tap each, above "Or tell me…" (a text's tones).
+  suggestions?: string[];
+  placeholder?: string;
+  // Puts the fields back as they read before the last change said here.
+  undo?: (() => Promise<unknown>) | null;
 }) {
   const [turns, setTurns] = useState(saved);
   const [sending, setSending] = useState<string | null>(null);
@@ -88,17 +105,17 @@ export default function StepTalk({
   const working = busy || sending !== null || tried;
   useEffect(() => onBusy?.(working), [onBusy, working]);
 
-  function optionButton(o: StepOption, i: number, width: string) {
+  function optionButton(o: StepOption, i: number) {
     return (
       <button
-        key={o.label}
+        key={i}
         type="button"
         disabled={off}
-        onClick={() => void run(o.label, o.run)}
-        aria-busy={running === o.label}
-        className={`${buttonClass(i === 0 ? "primary" : "secondary", "md")} h-auto min-h-11 min-w-0 ${width} flex-col ${o.detail ? "items-start text-left" : "items-center text-center"} justify-center whitespace-normal py-2 ${running === o.label ? "disabled:cursor-wait disabled:opacity-100" : ""}`}
+        onClick={() => (o.opens ? void o.run() : void run(`option-${i}`, o.run))}
+        aria-busy={running === `option-${i}`}
+        className={`${buttonClass(i === 0 ? "primary" : "secondary", "md")} h-auto min-h-11 w-full min-w-0 flex-col items-start justify-center whitespace-normal py-2 text-left ${running === `option-${i}` ? "disabled:cursor-wait disabled:opacity-100" : ""}`}
       >
-        {running === o.label ? (
+        {running === `option-${i}` ? (
           <span className="inline-flex items-center gap-2">
             {done ? (
               <span aria-hidden="true">✓</span>
@@ -115,16 +132,21 @@ export default function StepTalk({
     );
   }
 
-  function skipButton(width: string) {
+  // The no-choice, last and quiet, saying what not doing it means.
+  function skipButton() {
     return (
       <button
         type="button"
         disabled={off}
         onClick={() => void run(SKIP, onSkip)}
         aria-busy={running === SKIP}
-        className={buttonClass("secondary", "md", `min-h-11 ${width}`)}
+        className={buttonClass(
+          "ghost",
+          "md",
+          "h-auto min-h-11 w-full justify-start whitespace-normal border border-line py-2 text-left text-fg-muted",
+        )}
       >
-        {running === SKIP ? "Skipping…" : "Skip"}
+        {running === SKIP ? "Skipping…" : noLabel}
       </button>
     );
   }
@@ -132,15 +154,28 @@ export default function StepTalk({
   return (
     <div>
       <Turns turns={turns} sending={sending} />
+      {undo && !off && (
+        <button
+          type="button"
+          onClick={() => {
+            // The card's buttons wait while it puts the words back.
+            setRunning(UNDO);
+            void undo()
+              .then(() => setTurns((t) => [...t, { who: "me", text: "Put it back the way it was." }]))
+              .catch((err) => setError(err instanceof Error ? err.message : "Couldn't undo that."))
+              .finally(() => setRunning(null));
+          }}
+          className="mt-1 text-sm text-accent hover:underline"
+        >
+          Undo
+        </button>
+      )}
       {options.length > 0 && (
-        <div className="mt-3 flex flex-col gap-2" role="group" aria-label="Options">
-          {/* Skip sits beside the first option, as big as a button, so a
-              thumb can't miss it or hit Do it instead. */}
-          <div className="flex gap-3">
-            {skipButton("flex-1")}
-            {optionButton(options[0], 0, "flex-[2]")}
-          </div>
-          {options.slice(1).map((o, i) => optionButton(o, i + 1, "w-full"))}
+        <div className="mt-3 flex flex-col gap-2" role="group" aria-label="Choices">
+          {/* One choice a row, each saying what it does, the no-choice
+              last: nothing to guess, and nothing small to miss. */}
+          {options.map((o, i) => optionButton(o, i))}
+          {skipButton()}
         </div>
       )}
       {tried && (
@@ -156,6 +191,8 @@ export default function StepTalk({
           disabled={off}
           onSending={setSending}
           onFailed={() => setSending(null)}
+          suggestions={suggestions}
+          {...(placeholder ? { placeholder } : {})}
           say={async (text) => {
             const r: StepSayResult = await sayOnStep(decisionId, text, seen);
             setTurns((t) => [...t, { who: "you", text }, { who: "me", text: r.reply }]);
@@ -166,7 +203,7 @@ export default function StepTalk({
           }}
         />
       )}
-      {options.length === 0 && <div className="mt-3 flex">{skipButton("w-full")}</div>}
+      {options.length === 0 && <div className="mt-3 flex">{skipButton()}</div>}
       <p aria-live="polite" className="sr-only">{done ? "Done" : busy ? "Working on it" : ""}</p>
       {error && <p role="alert" className="mt-2 text-sm text-red-500">{error}</p>}
     </div>

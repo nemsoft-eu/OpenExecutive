@@ -44,7 +44,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, str, bool]]:
 
 def test_a_high_alert_goes_to_the_principals_chat_app(sent: list[Any]) -> None:
     assert asyncio.run(dispatcher.dispatch_slack_dm(_alert())) is True
-    assert sent == [(OWNER, "Vendor outage\n\nAcme is down.\n\nSuggested action: Call Acme", True)]
+    assert sent == [(OWNER, "Vendor outage\n\nAcme is down.\n\nCall Acme", True)]
 
 
 def test_a_routed_alert_goes_to_its_person_unless_private(sent: list[Any]) -> None:

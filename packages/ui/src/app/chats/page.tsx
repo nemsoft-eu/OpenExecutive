@@ -8,6 +8,7 @@ import { buttonClass } from "@/components/ui/Button";
 import ChatHistory, { ChatRow, type ChatsView } from "@/components/sessions/ChatHistory";
 import { ChannelLogo } from "@/components/sessions/ChannelLogo";
 import FocusAreaList from "@/components/sessions/FocusAreaList";
+import WorkingNowSection from "@/components/sessions/WorkingNow";
 import { useSessions } from "@/components/sessions/SessionsContext";
 import {
   listChatTopics,
@@ -241,6 +242,7 @@ export default function ChatsPage() {
             </Link>
           </div>
 
+          {!searching && <WorkingNowSection />}
           {!searching && <FocusAreaList version={topicsVersion} />}
 
           <div className="relative mb-3">

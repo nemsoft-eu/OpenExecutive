@@ -25,7 +25,7 @@ import { PageSpinner } from "@/components/ui/Spinner";
 // lists what makes it look. It has no switch of its own: Pause everything
 // (the same switch as Settings) stops it with everything else, and Approvals
 // decides each step. In training is the last check: everything it would do
-// comes to you as a card on Home, with "Do this on its own next time"; its
+// comes to you as a card on Home once, and approving it allows that kind; its
 // switch and what you allowed are on Delegate → Approvals, and this tab
 // shows its state (TrainingLine). What you approved three times unchanged is
 // offered on Delegate → Approvals (Could go on its own) and on its next

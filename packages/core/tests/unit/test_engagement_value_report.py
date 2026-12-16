@@ -114,6 +114,26 @@ def test_gatherer_scopes_to_period_and_excludes_self(tmp_path: Path) -> None:
     assert activity.is_empty() is False
 
 
+def test_gatherer_leaves_out_an_initiative_private_to_one_person(tmp_path: Path) -> None:
+    db = _make_db(tmp_path)
+    _seed_activity(db)
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(
+            "INSERT INTO initiatives (title, status, created_at, updated_at, summary, department, "
+            "private_to_person_id) VALUES ('Project Falcon', 'active', '2026-04-01T00:00:00', "
+            "'2026-05-02T00:00:00', 'quiet talks', '', 7)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    activity = gather_engagement_activity(db, "2026-03-01", "2026-06-01T23:59:59")
+
+    assert [i.title for i in activity.initiatives] == ["Margin program"]
+    assert activity.initiatives_total == 1
+
+
 def test_gatherer_degrades_on_missing_tables_and_missing_db(tmp_path: Path) -> None:
     bare = tmp_path / "bare.db"
     sqlite3.connect(str(bare)).close()  # empty DB, zero tables

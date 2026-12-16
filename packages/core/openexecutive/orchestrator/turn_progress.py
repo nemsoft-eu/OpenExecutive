@@ -163,6 +163,7 @@ _READ_KINDS: dict[str, str] = {
     "run_executive_research": "web search",
     "search_past_chats": "earlier chat",
     "look_up": "lookup",
+    "recall": "memory check",
     "recall_history": "note",
     "read_user_guide": "guide page",
     "call_tool": "connected app",

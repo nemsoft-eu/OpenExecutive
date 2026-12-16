@@ -1,10 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { CouncilMark } from "./BrandMark";
-import CommitteePhaseIndicator from "./CommitteePhaseIndicator";
-import type { CommitteePhase } from "@/lib/api";
-import type { TurnStatus } from "@/lib/turnStatus";
+import WorkingLine from "./WorkingLine";
+import { THINKING_LABEL, type TurnStatus } from "@/lib/turnStatus";
 
 // Re-renders once a second while a turn runs and tracks when it started and
 // when its last stream event arrived, for `turnStatus`. Call `start` in the
@@ -41,29 +39,13 @@ export function useTurnClock(isLoading: boolean) {
 }
 
 // `showMark` is off where the Executive's avatar beside the row already plays
-// the Consult animation, so the turn doesn't show it twice.
+// the working pulse, so the turn doesn't show it twice.
 export default function TurnStatusRow({
   status,
-  committeePhase,
   showMark = true,
 }: {
   status: TurnStatus;
-  committeePhase: CommitteePhase | null;
   showMark?: boolean;
 }) {
-  return (
-    <div className="flex items-center gap-2 flex-wrap" aria-label="Thinking">
-      {showMark && <CouncilMark consulting className="w-5 h-5 text-accent" />}
-      {committeePhase ? (
-        <CommitteePhaseIndicator phase={committeePhase} />
-      ) : status.label ? (
-        <span className="text-xs text-fg-muted italic" aria-live="polite">
-          {status.label}
-        </span>
-      ) : null}
-      {status.elapsed && (
-        <span className="text-xs text-fg-muted/70 tabular-nums">· {status.elapsed}</span>
-      )}
-    </div>
-  );
+  return <WorkingLine label={status.label ?? THINKING_LABEL} elapsed={status.elapsed} showMark={showMark} />;
 }

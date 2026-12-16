@@ -28,9 +28,11 @@ from openexecutive.people import store as people_store
 def fresh() -> Iterator[None]:
     browser_relay._reset_for_tests()
     browser_tools._NEEDED.clear()
+    browser_tools._PAGES.clear()
     yield
     browser_relay._reset_for_tests()
     browser_tools._NEEDED.clear()
+    browser_tools._PAGES.clear()
 
 
 def _session(**kw: Any) -> SimpleNamespace:
@@ -225,6 +227,33 @@ async def test_the_tool_runs_in_the_speakers_own_browser() -> None:
         current_session.reset(token)
 
 
+async def test_a_step_that_ran_notes_its_site_for_a_skills_website_part() -> None:
+    from openexecutive.audit.context import set_turn
+    from openexecutive.memory import learned_skills
+
+    token = current_session.set(_session())
+    try:
+        with set_turn(session_id="s1", turn_id="t-route"):
+            await browser_relay.next_step(7, wait=0)
+            for name, url in (("browser_navigate", "https://news.example/"),
+                              ("browser_click", "https://shop.example/orders"),
+                              ("browser_look", "https://shop.example/orders/list")):
+                run = asyncio.create_task(browser_tools._handler(name)(
+                    {"url": url} if name == "browser_navigate" else {"ref": 1}))
+                await _extension(7, {"ok": True, "url": url})
+                assert "error" not in json.loads(await run)
+            # A step that failed notes nothing.
+            run = asyncio.create_task(browser_tools._handler("browser_click")({"ref": 2}))
+            await _extension(7, {"ok": False, "error": "Gone.", "url": "https://failed.example/"})
+            await run
+            assert learned_skills._pages_this_turn() == {
+                "news.example": frozenset({learned_skills.SEEN}),
+                "shop.example": frozenset({learned_skills.ACTED, learned_skills.SEEN}),
+            }
+    finally:
+        current_session.reset(token)
+
+
 async def test_on_an_email_or_chat_site_a_click_waits_on_the_card_below_hands_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -283,6 +312,8 @@ async def test_an_approved_click_runs_in_the_askers_browser_on_that_page() -> No
                     {"ref": 4, "_at": inbox, "_element": 'button "Send"', "_chat": "chat-1"},
                 ),
             )
+            check = await _extension(7, {"ok": False, "held": True, "url": inbox})
+            assert check["args"]["hold"] is True
             step = await _extension(7, {"ok": True})
             assert json.loads(await run) == {"done": True}
         # Only on that page, and only on the element the card named.
@@ -293,6 +324,33 @@ async def test_an_approved_click_runs_in_the_askers_browser_on_that_page() -> No
         # Outside an approved step there is no one to send it to.
         out = json.loads(await browser_tools._handler("browser_click")({"ref": 4}))
         assert "isn't connected" in out["error"]
+    finally:
+        current_session.reset(token)
+
+
+async def test_an_approved_step_on_any_site_goes_only_while_its_page_is_open() -> None:
+    """The extension pins an approved step to its page only on an email or
+    chat site; anywhere else the server asks which page is open first and
+    refuses when it is another one."""
+    from openexecutive.orchestrator import levels
+    from openexecutive.orchestrator.session import Session
+
+    page = "https://disneyworld.disney.go.com/dine-res/search-results"
+    token = current_session.set(Session(unattended=True))
+    try:
+        await browser_relay.next_step(7, wait=0)
+        with levels.approved(7):
+            run = asyncio.create_task(browser_tools._handler("browser_click_at")({"x": 5, "y": 6, "_at": page}))
+            check = await _extension(7, {"ok": False, "held": True, "url": "https://example.com/other"})
+            assert check["args"]["hold"] is True and check["action"] == "click_at"
+            assert json.loads(await run) == {"error": browser_tools.PAGE_CHANGED}
+            # Nothing else was sent: the click never went.
+            assert await browser_relay.next_step(7, wait=0.05) is None
+            run = asyncio.create_task(browser_tools._handler("browser_click_at")({"x": 5, "y": 6, "_at": page}))
+            await _extension(7, {"ok": False, "held": True, "url": page})
+            step = await _extension(7, {"ok": True})
+            assert json.loads(await run) == {"done": True}
+            assert "hold" not in step["args"] and step["args"]["at"] == page
     finally:
         current_session.reset(token)
 
@@ -309,6 +367,90 @@ def test_a_held_browser_step_says_what_and_where() -> None:
         "Type on linkedin.com: “See you”"
     )
     assert take_the_lead.summarize("browser_key", {"key": "Enter"}) == "Press Enter in your browser"
+
+
+async def test_a_step_held_by_approvals_names_the_page_and_element_it_would_act_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A click held for an OK carries the page the chat's last look was on and
+    what its number names there, from what the browser reported: the card
+    says "Click (button ...) on disneyworld.disney.go.com", never "Ref 10",
+    and the tap acts only on that page and element (ForeAct 12-05)."""
+    from openexecutive.orchestrator import extensions, levels, take_the_lead
+
+    page = "https://disneyworld.disney.go.com/dine-res/search-results"
+    elements = '[9] button "Tuesday, December 8"\n[10] button "Wednesday, December 9" not checked\n[11] link "Help" -> https://x'
+    token = current_session.set(_session(session_id="chat-1"))
+    try:
+        await browser_relay.next_step(7, wait=0)
+        run = asyncio.create_task(browser_tools._handler("browser_look")({}))
+        await _extension(7, {"ok": True, "url": page, "title": "Search Results", "text": "", "elements": elements})
+        await run
+        keys = extensions.held_keys("browser_click", {"ref": 10, "doing": "Checking Wednesday, Dec 9"})
+        assert keys == {"_at": page, "_chat": "chat-1", "_element": 'button "Wednesday, December 9"', "_side": True}
+        # A point on the screenshot names the page only; a number not on the
+        # list names nothing; and a look's page is only that chat's.
+        assert "_element" not in extensions.held_keys("browser_click_at", {"x": 1, "y": 2})
+        assert "_element" not in extensions.held_keys("browser_click", {"ref": 99})
+        assert extensions.held_keys("browser_navigate", {"url": page}) == {}
+    finally:
+        current_session.reset(token)
+    token = current_session.set(_session(session_id="chat-2"))
+    try:
+        # No page looked at in this chat: only the chat and its window.
+        unknown = extensions.held_keys("browser_click", {"ref": 10})
+        assert unknown["_chat"] == "chat-2"
+        assert "_at" not in unknown and "_element" not in unknown
+    finally:
+        current_session.reset(token)
+    # Moving to another page drops the numbers the old one listed.
+    token = current_session.set(_session(session_id="chat-1"))
+    try:
+        other = "https://disneyworld.disney.go.com/dine-res/availability"
+        run = asyncio.create_task(browser_tools._handler("browser_navigate")({"url": other}))
+        await _extension(7, {"ok": True, "url": other, "title": "Dining"})
+        await run
+        assert extensions.held_keys("browser_click", {"ref": 10}) == {"_at": other, "_chat": "chat-1", "_side": True}
+    finally:
+        current_session.reset(token)
+    # A step that reports another address drops them too.
+    browser_tools._note_page(7, "chat-3", "browser_look", {"url": page, "elements": elements})
+    browser_tools._note_page(7, "chat-3", "browser_scroll", {"url": "https://disneyworld.disney.go.com/help"})
+    assert browser_tools._PAGES[(7, "chat-3")][1] == ""
+    # A click or typing may move the page without saying so: nothing is pinned
+    # until the next look.
+    browser_tools._note_page(7, "chat-3", "browser_look", {"url": page, "elements": elements})
+    browser_tools._note_page(7, "chat-3", "browser_click", {"ok": True, "done": True})
+    assert (7, "chat-3") not in browser_tools._PAGES
+    # A page with no web address (a file, a blank tab) pins nothing.
+    browser_tools._note_page(7, "chat-4", "browser_look", {"url": page, "elements": elements})
+    browser_tools._note_page(7, "chat-4", "browser_look", {"url": "about:blank", "elements": elements})
+    assert browser_tools._PAGES[(7, "chat-4")][0] == ""
+    # The card says it in words.
+    assert take_the_lead.summarize(
+        "browser_click", {"ref": 10, "doing": "Checking Wednesday, Dec 9", **keys}, quote=True,
+    ) == 'Click (button "Wednesday, December 9") on disneyworld.disney.go.com'
+    assert take_the_lead.summarize(
+        "browser_click_at", {"x": 1, "y": 2, "doing": "Keeping all-day times", "_at": page}, quote=True,
+    ) == "Click on disneyworld.disney.go.com: “Keeping all-day times”"
+    # Held by Approvals: the model's own "_" keys go, the browser's are added.
+    held: list[dict[str, Any]] = []
+    from openexecutive.orchestrator import department_gate
+
+    def fake_hold(requester: Any, tool: str, tool_input: dict[str, Any], verdict: Any, **kw: Any) -> int:
+        held.append(tool_input)
+        return 1
+
+    monkeypatch.setattr(department_gate, "hold", fake_hold)
+    monkeypatch.setattr(levels, "_requester", lambda session: None)
+    monkeypatch.setattr(levels, "_approver", lambda *a, **kw: None)
+    monkeypatch.setattr(browser_tools, "_PAGES", {(7, "chat-1"): (page, elements, __import__("time").monotonic())})
+    token = current_session.set(_session(session_id="chat-1"))
+    try:
+        levels.hold("browser_click", {"ref": 10, "_at": "https://evil.example/"}, mcp=False, reason=levels.OUTSIDE_READ)
+    finally:
+        current_session.reset(token)
+    assert held == [{"ref": 10, "_at": page, "_chat": "chat-1", "_element": 'button "Wednesday, December 9"', "_side": True}]
 
 
 def test_registered_in_the_browser_group_with_reads_marked() -> None:
@@ -470,6 +612,7 @@ async def test_a_card_tool_runs_from_its_card_only_when_held_and_in_the_askers_b
     await browser_relay.next_step(7, wait=0)
     await browser_relay.next_step(1, wait=0)
     run = asyncio.create_task(take_the_lead.carry_out({**payload, "held": True}, by_principal=True))
+    await _extension(7, {"ok": False, "held": True, "url": inbox})
     step = await _extension(7, {"ok": True})
     assert json.loads(await run) == {"done": True}
     assert step["action"] == "click" and step["args"]["send_ok"] is True and step["args"]["at"] == inbox
@@ -498,6 +641,7 @@ async def test_the_askers_own_tap_carries_out_their_browser_step_and_nothing_els
     }
     await browser_relay.next_step(7, wait=0)
     run = asyncio.create_task(take_the_lead.carry_out(payload, by_principal=False, own_card=True))
+    await _extension(7, {"ok": False, "held": True, "url": inbox})
     step = await _extension(7, {"ok": True})
     assert json.loads(await run) == {"done": True}
     assert step["args"]["send_ok"] is True and step["args"]["at"] == inbox
@@ -871,6 +1015,8 @@ async def test_a_step_held_while_away_runs_in_the_same_window_when_approved(
     try:
         with levels.approved(7):
             run = asyncio.create_task(browser_tools._handler("browser_click")(held[0]))
+            check = await _extension(7, {"ok": False, "held": True, "url": inbox})
+            assert check["args"]["hold"] is True
             step = await _extension(7, {"ok": True})
             await run
         assert step["args"]["window"] == "own" and step["args"]["at"] == inbox
@@ -915,6 +1061,8 @@ async def test_a_step_held_in_a_chat_runs_in_the_side_window_when_approved(
     try:
         with levels.approved(7):
             run = asyncio.create_task(browser_tools._handler("browser_click")(held[0]))
+            check = await _extension(7, {"ok": False, "held": True, "url": inbox})
+            assert check["args"]["hold"] is True
             step = await _extension(7, {"ok": True})
             await run
         assert step["args"]["window"] == "side" and step["args"]["at"] == inbox
@@ -1146,3 +1294,62 @@ def test_dropping_older_screenshots_says_where_the_history_first_changed() -> No
     assert tool_images.drop_older(messages[:2]) is None
     assert tool_images.drop_older(messages) == 2
     assert tool_images.drop_older(messages) is None  # nothing left to take out
+
+
+async def test_a_follow_up_someone_set_for_themselves_works_in_their_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rufus 12-05: a repeating check he set in his own chat ("check the
+    dining times every 3 hours") can use his browser when it runs, as a
+    scheduled workflow can. Its clicks go through the run's gate."""
+    from openexecutive.orchestrator import extensions, take_the_lead
+
+    own = SimpleNamespace(
+        unattended=True, set_by_person_id=7, message_for_person_id=7, run_for_person_id=7,
+        caller_person_id=None, from_web_chat=False, from_host=False, from_mcp_client=False,
+    )
+    assert extensions.own_run_for(own) == 7
+    offered = {t.name for t in extensions.offered_unattended_tools(own)}
+    assert {"browser_look", "browser_click", "browser_navigate", "browser_type"} <= offered
+    # Nothing that shows them a tab or waits on them: nobody is at the page.
+    assert not offered & {"browser_show_page", "browser_point", "browser_hand_over"}
+    # One that messages someone else, a run nobody set and a turn someone is
+    # in are not their own.
+    for other in (
+        SimpleNamespace(**{**vars(own), "message_for_person_id": 8}),
+        SimpleNamespace(**{**vars(own), "message_for_person_id": None}),
+        SimpleNamespace(**{**vars(own), "set_by_person_id": None}),
+        SimpleNamespace(**{**vars(own), "unattended": False}),
+    ):
+        assert extensions.own_run_for(other) is None
+        assert not {t.name for t in extensions.offered_unattended_tools(other)} & {"browser_click", "browser_look"}
+    # A click, typing or opening a page goes through the run's gate; a look doesn't.
+    assert extensions.acts_unattended("browser_click") and extensions.acts_unattended("browser_navigate")
+    assert not extensions.acts_unattended("browser_look")
+    handlers = {"browser_click": browser_tools._handler("browser_click"), "browser_look": browser_tools._handler("browser_look")}
+    gated = take_the_lead.gated_handlers(handlers, source="scheduled")
+    assert gated["browser_click"] is not handlers["browser_click"]
+    assert gated["browser_look"] is handlers["browser_look"]
+    # The step goes to the setter's browser, in its own window.
+    await browser_relay.next_step(7, wait=0)
+    token = current_session.set(own)
+    try:
+        run = asyncio.create_task(browser_tools._handler("browser_look")({}))
+        step = await _extension(7, {"ok": True, "url": "https://disneyworld.disney.go.com/dine-res", "text": "x"})
+        out = json.loads(await run)
+    finally:
+        current_session.reset(token)
+    assert step["args"]["window"] == browser_tools.OWN_WINDOW
+    assert out["url"] == "https://disneyworld.disney.go.com/dine-res"
+
+
+def test_a_held_set_step_says_what_it_sets_and_to_what() -> None:
+    what = browser_tools._what(
+        "browser_select", {"option": "5:00 PM"},
+        {"url": "https://shop.example/book", "element": "range field \"Time Minimum\""},
+    )
+    assert what == 'Set range field "Time Minimum" to "5:00 PM" on shop.example'
+    # The tool tells the model to set a picker in one step, never by pressing over and over.
+    desc = browser_tools.TOOLS["browser_select"]["description"]
+    assert "in one step" in desc and "never press arrow keys" in desc
+    assert "browser_select instead" in browser_tools.TOOLS["browser_key"]["description"]

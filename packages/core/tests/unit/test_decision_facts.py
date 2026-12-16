@@ -110,24 +110,23 @@ def test_old_decisions_are_copied_in_once(db: Path) -> None:
 
     facts.ensure_ready(db)
     facts.ensure_ready(db)
-    # The one from mail waits for the principal's OK.
-    [waiting] = [f for f in facts.list_facts(include_inactive=True) if f.status == "proposed"]
-    assert [f.department for f in facts.decision_rows()] == ["people"]
-    facts.approve_fact(waiting.id)
+    # The one from mail is set aside, kept in history and never rendered.
+    [set_aside] = [f for f in facts.list_facts(include_inactive=True) if f.status == "declined"]
+    assert set_aside.statement.startswith("Slow hiring through Q3") and set_aside.source_channel == "decisions:email"
     rows = facts.decision_rows()
-    assert len(rows) == 2, "copied once, and neither replaces the other"
-    newest, oldest = rows
+    assert [f.department for f in rows] == ["people"], "copied once"
+    [oldest] = rows
     assert oldest.department == "people" and oldest.outcome == "Held to plan."
     assert oldest.statement == "Slow hiring through Q3. Runway first.", "the reason is kept"
     assert oldest.created_at[:10] == (datetime.now(UTC) - timedelta(days=45)).date().isoformat()
     rendered = facts.render_facts_for_prompt()
-    assert "(decided) (via email)" in rendered
+    assert "(via email)" not in rendered
     assert f"(decided; outcome: Held to plan.) — {oldest.created_at[:10]}" in rendered
 
     # Rows the table gets later are not copied again.
     _old_decision(db, "Late row", days_ago=1)
     facts.ensure_ready(db)
-    assert len(facts.decision_rows()) == 2
+    assert len(facts.decision_rows()) == 1
 
 
 def test_the_readers_see_decision_facts(db: Path) -> None:

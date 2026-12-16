@@ -93,6 +93,7 @@ def hold(
     held: bool = False,
     more: list[dict[str, Any]] | None = None,
     offers: list[dict[str, str]] | None = None,
+    own_ask: bool = False,
 ) -> int:
     """Make a held action a decision for its approver, with a card on Today.
     The same action still waiting is that card, not a new one. ``held``: the
@@ -118,9 +119,15 @@ def hold(
     base = "department_action:" + hashlib.sha256(
         # Someone on no People entry is told apart by their chat.
         json.dumps(
-            [person.id if person.id is not None else f"session:{session_id}", tool, tool_input, mcp]
+            [
+                person.id if person.id is not None else f"session:{session_id}", tool,
+                take_the_lead.same_step(tool, tool_input, mcp=mcp), mcp,
+            ]
             + (["held"] if held else [])
-            + ([more] if more else []),
+            + ([[take_the_lead.same_step(tool, step, mcp=mcp) for step in more]] if more else [])
+            # A card the asker's tap carries out approved is never merged
+            # with one held on a turn that wasn't sure they asked.
+            + (["own_ask"] if own_ask else []),
             sort_keys=True, default=str,
         ).encode()
     ).hexdigest()[:32]
@@ -176,6 +183,9 @@ def hold(
         # can be approved, since the summary keeps only the start.
         "details": card_details.plain_steps(tool, steps),
         **({"held": True} if held else {}),
+        # The turn was sure its asker asked (``levels._their_own_ask``):
+        # their tap on their own card is the OK for it (``carry_out``).
+        **({"own_ask": True} if own_ask else {}),
         **({"steps": steps} if more else {}),
         **({"offers": offers} if offers and not more else {}),
     }

@@ -17,6 +17,7 @@ wrapper here.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import contextvars
@@ -483,8 +484,10 @@ SCHEDULE_FOLLOWUP_TOOL: dict[str, Any] = {
         "scheduled action, never to defer a normal reply. It runs once, unless "
         "they want it again and again (\"from now on\", \"every Monday\", \"each "
         "morning\"): then give repeat, and it comes back at each time until it is "
-        "cancelled; run_at is its first time. Never set a one-time follow-up that "
-        "promises to set up the next one. A recurring piece of work with several "
+        "cancelled; run_at is its first time. One that repeats for a while (\"every "
+        "hour for the rest of today\", \"each morning this week\", \"until 5pm\") is "
+        "ONE follow-up with repeat and until, never a string of one-time ones. Never "
+        "set a one-time follow-up that promises to set up the next one. A recurring piece of work with several "
         "steps (a recap built from mail and the calendar) is a workflow with a "
         "schedule instead. Give run_at in the "
         "company's time zone, as the person said it (\"tomorrow 9am\" is 09:00 "
@@ -499,13 +502,19 @@ SCHEDULE_FOLLOWUP_TOOL: dict[str, Any] = {
             },
             "channel": {
                 "type": "string",
-                "enum": ["email", "telegram", "slack_dm"],
-                "description": "Channel to deliver via.",
+                "enum": ["chat", "email", "telegram", "slack_dm"],
+                "description": (
+                    "Channel to deliver via. 'chat' is back into this same chat in the app, "
+                    "for the person asking here: use it when they asked in the app's chat to "
+                    "hear back here (\"tell me here\", \"ping me in chat\"), or named no "
+                    "channel. Use their email or chat app when they asked for that."
+                ),
             },
             "channel_ref": {
                 "type": "string",
                 "description": (
                     "Who the follow-up reaches: the person who asked, or someone else. "
+                    "For chat: leave it empty (it is this chat). "
                     "For telegram: the numeric chat_id as a string. "
                     "For email: the email address (optionally with thread_id appended as "
                     "'address|thread_id'). For slack_dm: the Slack user id."
@@ -515,7 +524,10 @@ SCHEDULE_FOLLOWUP_TOOL: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "1-3 sentences on what to do at run_at, with the context it needs "
-                    "(topic, decision, key facts): that run will not see this conversation."
+                    "(topic, decision, key facts). Say only what is true now: never that "
+                    "data is already pulled, compiled or ready unless this turn did it. "
+                    "Put the key facts here: only a follow-up back into a chat that is "
+                    "the asker's alone also sees that chat's latest replies."
                 ),
             },
             "title": {
@@ -533,6 +545,15 @@ SCHEDULE_FOLLOWUP_TOOL: dict[str, Any] = {
                     "(mon..sun), in the company's time zone ('every Monday 9am' is "
                     "'weekly@mon@09:00'), or 'every@Nm' / 'every@Nh' for any interval "
                     "('hourly' is 'every@1h', 'every 15 minutes' is 'every@15m')."
+                ),
+            },
+            "until": {
+                "type": "string",
+                "description": (
+                    "Only with repeat, when it should stop: its last time, in the company's "
+                    "time zone like run_at ('for the rest of today' is 23:59 today, 'until "
+                    "close' or 'until 5pm' is that time today, 'this week' is Sunday 23:59). "
+                    "Leave it out and it repeats until cancelled."
                 ),
             },
             "department": {
@@ -559,6 +580,24 @@ SCHEDULE_FOLLOWUP_TOOL: dict[str, Any] = {
         "required": ["run_at", "channel", "channel_ref", "intent", "title"],
     },
 }
+
+
+# What ``chat_follow_ups_notify`` adds to the ``chat`` channel's text.
+CHAT_NOTIFIES_WORDS = (
+    " A follow-up in 'chat' also notifies them (their phone or browser), so use it too "
+    "when they asked here to be notified (\"notify me\", \"send me a notification\"), "
+    "and never make a card just to notify them."
+)
+
+
+def chat_follow_ups_notify() -> None:
+    """Say in ``schedule_followup``'s ``chat`` channel that a follow-up posted
+    there notifies the person. Called once at startup by a deployment that
+    sends that notification (``runner.on_posted_in_chat``), before any turn:
+    the tool block is cached, so its text must not change between turns."""
+    channel = SCHEDULE_FOLLOWUP_TOOL["input_schema"]["properties"]["channel"]
+    if not channel["description"].endswith(CHAT_NOTIFIES_WORDS):
+        channel["description"] += CHAT_NOTIFIES_WORDS
 
 
 SEND_TELEGRAM_MESSAGE_TOOL: dict[str, Any] = {
@@ -697,9 +736,12 @@ FIND_ALERTS_TOOL: dict[str, Any] = {
         "have already opened (status 'read'), one they snoozed, or one older than "
         "the board shows. Searches headline and body across every status and "
         "returns each match's alert_id, headline, status and can_ack.\n"
-        "Works only in the principal's own conversation with you (the web app, "
-        "or their direct messages) — anywhere else it returns an error, and you "
-        "should point them at the briefing page.\n"
+        "Works wherever someone on the team asks: they see only the items "
+        "that are theirs to see, and where others can read the conversation "
+        "what it finds is sent to the person asking privately (the result "
+        "says sent_privately; then say only that). Items can be cleared (can_ack) only in the "
+        "principal's own conversation with you (the web app, or their direct "
+        "messages).\n"
         "When the principal asks you to approve or dismiss such an item, call this "
         "first rather than telling them you cannot. A match with can_ack=true "
         "becomes a valid ack_alert argument for the rest of this turn — the server "
@@ -831,6 +873,22 @@ _FOLLOWUP_CHANNEL_FIELD: dict[str, str] = {
 }
 
 
+def _own_private_chat(person_id: int | None, session_id: str) -> bool:
+    """Whether ``session_id`` is ``person_id``'s own app chat that nobody
+    else reads (``runner.own_private_chat``). Unreadable answers False."""
+    if person_id is None:
+        return False
+    try:
+        from openexecutive.people.store import get_person
+        from openexecutive.scheduler.runner import own_private_chat
+
+        person = get_person(person_id)
+        return person is not None and own_private_chat(person, session_id)
+    except Exception:
+        logger.warning("schedule_followup: couldn't read chat %s", session_id, exc_info=True)
+        return False
+
+
 def _turn_speaker_id(session: Any) -> int | None:
     """The person whose turn this is (``Session.caller_person_id``), kept on
     a row the turn queues so the scheduler can run it as them."""
@@ -839,10 +897,12 @@ def _turn_speaker_id(session: Any) -> int | None:
 
 
 def _is_principal_recipient(
-    channel: str, channel_ref: str, assigned_to_person_id: int | None
+    channel: str, channel_ref: str, assigned_to_person_id: int | None,
+    speaker_id: int | None = None,
 ) -> bool:
     """Whether a follow-up is addressed to the principal: ``channel_ref`` is
-    the principal's own ref on ``channel``, and it is not assigned to anyone
+    the principal's own ref on ``channel`` (for ``chat``, the principal is
+    the one asking there, ``speaker_id``), and it is not assigned to anyone
     else. Fails closed — an unreadable roster answers False, which leaves the
     follow-up to the authority gate as before."""
     try:
@@ -856,6 +916,8 @@ def _is_principal_recipient(
         return False
     if assigned_to_person_id is not None and assigned_to_person_id != principal.id:
         return False
+    if channel == "chat":
+        return speaker_id is not None and speaker_id == principal.id
     field = _FOLLOWUP_CHANNEL_FIELD.get(channel)
     own_ref = str(getattr(principal, field, "") or "").strip() if field else ""
     if not own_ref:
@@ -907,8 +969,34 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
             "error": f"intent must be {_MAX_INTENT_CHARS} characters or fewer",
         })
 
-    if channel not in {"email", "telegram", "slack_dm"}:
+    if channel not in {"chat", "email", "telegram", "slack_dm"}:
         return json.dumps({"error": f"unknown channel {channel!r}"})
+    if channel == "chat":
+        # Back into the chat it was asked in, to the person asking there:
+        # the row keeps that chat as its address.
+        chat_session = current_session.get()
+        chat_id = getattr(chat_session, "session_id", None) if chat_session is not None else None
+        if (
+            chat_session is None or not getattr(chat_session, "from_web_chat", False)
+            or not chat_id or _turn_speaker_id(chat_session) is None
+        ):
+            return json.dumps({"error": (
+                "channel 'chat' is only for someone asking in the app's chat; "
+                "here, use their email or chat app"
+            )})
+        if assigned_to_person_id is not None and assigned_to_person_id != _turn_speaker_id(chat_session):
+            return json.dumps({"error": (
+                "channel 'chat' is back to the person asking here; for someone else, "
+                "use their email or chat app"
+            )})
+        if not await asyncio.to_thread(_own_private_chat, _turn_speaker_id(chat_session), str(chat_id)):
+            # A chat shared with teammates (or someone else's) would show
+            # them a follow-up meant for the asker alone.
+            return json.dumps({"error": (
+                "this chat isn't theirs alone here (others read it, or it is read in a "
+                "chat app), so channel 'chat' won't reach just them; use their email or chat app"
+            )})
+        channel_ref = str(chat_id)
 
     parsed = company_time(run_at_raw)
     if parsed is None:
@@ -922,6 +1010,15 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
                 "error": f"repeat {repeat!r} can't be read: use 'daily@HH:MM', 'weekly@DOW@HH:MM' or 'every@Nm' / 'every@Nh' (hourly is 'every@1h').",
             })
     parsed_utc = parsed.astimezone(UTC)
+    until_utc: datetime | None = None
+    until_raw = str(tool_input.get("until") or "").strip()
+    if until_raw and repeat is not None:
+        until = company_time(until_raw)
+        if until is None:
+            return json.dumps({"error": f"until {until_raw!r} can't be read. {COMPANY_TIME_HINT}"})
+        until_utc = until.astimezone(UTC)
+        if until_utc < parsed_utc:
+            return json.dumps({"error": "until must be at or after run_at, its first time"})
 
     now = datetime.now(UTC)
     if parsed_utc <= now:
@@ -941,7 +1038,10 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
     pending = count_pending_for_channel_ref(channel, channel_ref)
     if pending >= settings.max_pending_per_channel_ref:
         return json.dumps({
-            "error": f"too many pending scheduled actions for this recipient (max {settings.max_pending_per_channel_ref})",
+            "error": (
+                f"too many pending scheduled actions for this recipient (max {settings.max_pending_per_channel_ref}). "
+                "One that comes back again and again is one follow-up with repeat (and until), not one per time."
+            ),
         })
     if count_pending_global() >= settings.max_pending_global:
         return json.dumps({
@@ -958,7 +1058,7 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
         from openexecutive.memory.workspace_settings import effective_workspace_mode
 
         if effective_workspace_mode(session) == "solo" and _is_principal_recipient(
-            channel, channel_ref, assigned_to_person_id
+            channel, channel_ref, assigned_to_person_id, _turn_speaker_id(session),
         ):
             department = ""
             required_scope = None
@@ -976,6 +1076,7 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
             created_by_person_id=_turn_speaker_id(session),
             repeat=repeat,
             title=title,
+            repeat_until=until_utc.isoformat() if until_utc is not None else None,
         )
     except Exception as exc:
         logger.exception("schedule_followup: insert failed")
@@ -1020,6 +1121,8 @@ async def handle_schedule_followup(tool_input: dict[str, Any]) -> str:
         "run_at": parsed_utc.isoformat(),
         "channel": channel,
         **({"repeat": repeat} if repeat else {"repeat": "none: it runs once"}),
+        **({"until": until_utc.isoformat()} if until_utc is not None
+           else {"until": "until cancelled"} if repeat else {}),
     })
 
 
@@ -1681,9 +1784,10 @@ async def message_person(tool_input: dict[str, Any], *, alert_fallback: bool = T
         return json.dumps({"error": "text must not be empty"})
 
     artifact_id = str(tool_input.get("artifact_id") or "").strip()
+    share_first: str | None = None
     if artifact_id:
         try:
-            link_line = _artifact_link_line(artifact_id, get_settings().ui_base_url, person_id)
+            link_line, share_first = _artifact_link_line(artifact_id, get_settings().ui_base_url, person_id)
         except LookupError as exc:
             return json.dumps({"error": f"artifact_id: {exc}"})
         text = f"{text.rstrip()}\n\n{link_line}"
@@ -1754,7 +1858,7 @@ async def message_person(tool_input: dict[str, Any], *, alert_fallback: bool = T
         if parsed.get("status") in ("sent", "held"):
             # Held: saved for when they asked to hear (quiet hours, their
             # brief) — trying the next channel would hold it twice.
-            return result
+            return _share_once_sent(result, share_first, person_id)
         last_error = parsed.get("error") or last_error
 
     if is_contact:
@@ -1777,11 +1881,41 @@ async def message_person(tool_input: dict[str, Any], *, alert_fallback: bool = T
     # No channel delivered (none usable, or every attempt failed). Don't drop
     # the finding — surface it as a briefing alert routed to that person so it
     # still reaches their / the principal's "Needs you" queue.
-    return await _alert_undeliverable_person(person, person_id, text, last_error)
+    return _share_once_sent(
+        await _alert_undeliverable_person(person, person_id, text, last_error), share_first, person_id,
+    )
 
 
-def _artifact_link_line(artifact_id: str, ui_base_url: str, recipient_id: int) -> str:
-    """`📄 <title> — <UI_BASE_URL>/artifacts/<id>` for a real artifact.
+def _share_once_sent(result: str, artifact_id: str | None, person_id: int) -> str:
+    """Sending a teammate one of your documents shares it with them, so its
+    link opens for them: only once the message is on its way (sent, held, or
+    on their Home), never for one that didn't go. ``result`` as it was."""
+    if artifact_id is None:
+        return result
+    try:
+        parsed = json.loads(result)
+    except (ValueError, TypeError):
+        return result
+    if not isinstance(parsed, dict) or "error" in parsed or parsed.get("status") == "suppressed":
+        return result
+    from openexecutive.orchestrator.artifact_records import current_viewer
+    from openexecutive.orchestrator.artifact_shares import ShareRefused, share_with
+
+    try:
+        share_with(artifact_id, person_id, viewer=current_viewer())
+    except (ShareRefused, LookupError) as exc:
+        logger.warning("message_person: couldn't share %s with person %s: %s", artifact_id, person_id, exc)
+    except Exception:
+        # The message already went: a failed share (a locked database) must
+        # not read as a failed send, or it is sent again.
+        logger.exception("message_person: sharing %s with person %s failed", artifact_id, person_id)
+    return result
+
+
+def _artifact_link_line(artifact_id: str, ui_base_url: str, recipient_id: int) -> tuple[str, str | None]:
+    """`📄 <title> — <UI_BASE_URL>/artifacts/<id>` for a real artifact, and
+    the id to share with the recipient first when it doesn't open for them
+    yet but the speaker may share it with them (None: it already opens).
 
     Resolved through `artifact_records`, so only artifact rows (never an
     arbitrary alert) can be shared this way, and only one the speaker may see
@@ -1797,23 +1931,27 @@ def _artifact_link_line(artifact_id: str, ui_base_url: str, recipient_id: int) -
         load_artifact,
         viewer_for_person,
     )
+    from openexecutive.orchestrator.artifact_shares import may_share, open_for, teammate
 
     try:
         # Only one the speaker may see themselves.
         rec = load_artifact(artifact_id, viewer=current_viewer())
     except (MalformedArtifactId, ArtifactNotFound) as exc:
         raise LookupError(str(exc)) from exc
+    share_first: str | None = None
     try:
-        load_artifact(artifact_id, viewer=viewer_for_person(recipient_id))
+        open_for(artifact_id, viewer=viewer_for_person(recipient_id))
     except ArtifactNotFound as exc:
-        raise LookupError(
-            "its link would not open for this person: a document opens only "
-            "for its owner, so attach it to an email or put what they need in "
-            "the message instead"
-        ) from exc
+        if not (may_share(rec, current_viewer()) and rec.archived_at is None and teammate(recipient_id)):
+            raise LookupError(
+                "its link would not open for this person: a document opens for "
+                "its owner and the teammates they share it with, so attach it "
+                "to an email or put what they need in the message instead"
+            ) from exc
+        share_first = rec.id
     title = " ".join(rec.title.split())
     base = ui_base_url.rstrip("/")
-    return f"📄 {title} — {base}/artifacts/{quote(rec.id, safe=':')}"
+    return f"📄 {title} — {base}/artifacts/{quote(rec.id, safe=':')}", share_first
 
 
 async def _alert_undeliverable_person(
@@ -2016,6 +2154,13 @@ SOLO_UNATTENDED_WITHHELD_TOOLS: frozenset[str] = frozenset({
 })
 
 
+# What the Executive's own passes (reflection, research) never get, though
+# other unattended runs (a scheduled run, a workflow step) do: Python jobs.
+# Those passes build from the full list and read mail with nobody's run
+# behind them, as before jobs left chat.
+PASS_WITHHELD_TOOLS: frozenset[str] = frozenset({"run_python_job"})
+
+
 # What NO unattended run gets, in either mode: the scheduler's proactive
 # trigger (a chat-loop run on a Session with `unattended=True`), reflection and
 # research. These are the principal's own decisions, and those runs have
@@ -2026,13 +2171,10 @@ SOLO_UNATTENDED_WITHHELD_TOOLS: frozenset[str] = frozenset({
 # person's own request, never something stored text talks an unattended run
 # into (its handler refuses an unattended session too).
 UNATTENDED_WITHHELD_TOOLS: frozenset[str] = frozenset({
-    # Library work on files (workflows/python_job.py): the principal's own
-    # turns only; research synthesis and reflection build from the full list.
-    "run_python_job",
     # Saving files into the company's Drive (orchestrator/file_tools.py): the
     # principal asks for it, never stored text.
     "save_file",
-    # Its sibling, for the reason this whole set exists: an unattended run's
+    # run_script, for the reason this whole set exists: an unattended run's
     # context is stored or inbound text with nobody watching, and run_script
     # turns one instruction in it into a program spending the run's own tool
     # budget (CHAT_SCRIPT_MAX_CALLS, default 200). A workflow's own action step
@@ -2054,6 +2196,8 @@ UNATTENDED_WITHHELD_TOOLS: frozenset[str] = frozenset({
     # A figure kept for the person (orchestrator/figure_tools.py): their own
     # turn only, never stored text with nobody watching.
     "keep_figure",
+    "keep_skill",
+    "open_skill",
     # Answers a Needs you card as the person (orchestrator/card_answers.py).
     "answer_card",
     # App control (orchestrator/app_control.py) acts as the person asking, and
@@ -2132,6 +2276,8 @@ PRIVATE_TURN_WITHHELD_TOOLS: frozenset[str] = frozenset({
     "draft_artifact",
     "forget_fact",
     "keep_figure",
+    "keep_skill",
+    "open_skill",
     "load_mcp_server",
     "read_document",
     "remember_fact",
@@ -2515,7 +2661,7 @@ def unattended_toolkit(
 
     leading = take_the_lead.executive_on()
     tools = filter_tools_for_workspace_mode(tools, mode)
-    tools = [t for t in tools if t.get("name", "") not in UNATTENDED_WITHHELD_TOOLS]
+    tools = [t for t in tools if t.get("name", "") not in UNATTENDED_WITHHELD_TOOLS | PASS_WITHHELD_TOOLS]
     if mode == "solo" and not leading:
         tools = [t for t in tools if t.get("name", "") not in SOLO_UNATTENDED_WITHHELD_TOOLS]
     offered = handlers_for_offered_tools(tools, handlers)
@@ -2803,6 +2949,9 @@ _FIND_ALERTS_MAX_LIMIT = 25
 # ackable in a single turn.
 _FIND_ALERTS_MAX_PER_TURN = 25
 _FIND_ALERTS_MIN_WORD = 3
+# How a look-up pages through matches until it has enough the asker may see.
+_FIND_ALERTS_PAGE = 100
+_FIND_ALERTS_MAX_PAGES = 20
 
 
 def _may_search_alerts(session: Any) -> bool:
@@ -2841,12 +2990,14 @@ async def handle_find_alerts(tool_input: dict[str, Any]) -> str:
 
     The bounds, each shown refusing in tests/unit/test_find_alerts.py:
 
-    - Only where the principal's own board was shown this turn
-      (`_may_search_alerts`). Everywhere else it answers nothing: the board is
-      company-wide and is kept out of shared channels, Google Chat and other
-      people's DMs, and an empty `trusted_alert_ids` is how those turns refuse
-      every ack — every `Session` starts with one, so "widen if a set exists"
-      would have let any of them find-then-ack anything.
+    - Made ackable only where the principal's own board was shown this turn
+      (`_may_search_alerts`). Everywhere else it is a look-up only: someone on
+      the team sees what `visible_alert` shows them (sent to them alone
+      where others read the conversation), a turn with no one on the team
+      asking, or an unattended run, sees nothing, and an empty `trusted_alert_ids` is how
+      those turns refuse every ack — every `Session` starts with one, so
+      "widen if a set exists" would have let any of them find-then-ack
+      anything.
     - Only ids this function's SQL returned, never anything from the model's
       arguments. `query` steers WHICH rows come back; it cannot name an id.
     - Only open rows (`_FIND_ALERTS_ACKABLE_STATUSES`), never roster-request
@@ -2865,12 +3016,10 @@ async def handle_find_alerts(tool_input: dict[str, Any]) -> str:
     from openexecutive.people.roster_requests import ALERT_SOURCE as _ROSTER_SOURCE
 
     session = current_session.get()
-    if not _may_search_alerts(session):
-        return json.dumps({"error": (
-            "Briefing items can only be looked up in the principal's own "
-            "conversation with me — the web app or their direct messages. "
-            "Point them at the briefing page."
-        )})
+    # A look-up runs for anyone on the team, wherever they ask: privacy
+    # decides what they see (``visible_alert`` for the person asking), and
+    # only a turn that was shown the board can clear what it finds.
+    board = _may_search_alerts(session)
 
     query = str(tool_input.get("query") or "").strip()
     if not any(len(w) >= _FIND_ALERTS_MIN_WORD for w in query.split()):
@@ -2884,28 +3033,73 @@ async def handle_find_alerts(tool_input: dict[str, Any]) -> str:
         limit = _FIND_ALERTS_DEFAULT_LIMIT
     limit = max(1, min(limit, _FIND_ALERTS_MAX_LIMIT))
 
-    try:
-        matches = alert_store.search_alerts(
-            query, limit=limit, exclude_source=_ROSTER_SOURCE,
-        )
-    except Exception:
-        logger.exception("find_alerts: search_alerts failed")
-        return json.dumps({"error": "could not read the alerts store"})
-
     # A teammate's drafted artifact is theirs alone, the principal's search
     # included.
     from openexecutive.alerts import own_chat
-    from openexecutive.alerts.models import visible_alert
+    from openexecutive.alerts.models import is_private_alert, visible_alert
     from openexecutive.orchestrator.artifact_records import current_viewer
 
     viewer = current_viewer()
-    own = own_chat.readers(matches)  # once for the list, not once per card
-    matches = [a for a in matches if visible_alert(a, viewer, own_chat_readers=own)]
+    asker = getattr(viewer, "person_id", None)
+    asking = board or (
+        asker is not None
+        and getattr(session, "unattended", False) is not True
+        and _asker_proven(session, viewer)
+    )
+    # The principal's private items are theirs alone.
+    hide_private = not board and not getattr(viewer, "is_principal", False)
 
-    found: set[int] = session.found_alert_ids
-    trusted: set[int] = session.trusted_alert_ids
+    def _theirs(page: list[Any]) -> list[Any]:
+        if hide_private:
+            page = [a for a in page if not is_private_alert(a)]
+        own = own_chat.readers(page)  # once for the page, not once per card
+        return [a for a in page if visible_alert(a, viewer, own_chat_readers=own)]
+
+    def _pages() -> list[Any]:
+        found: list[Any] = []
+        seen: set[Any] = set()
+        for page_no in range(_FIND_ALERTS_MAX_PAGES):
+            page = alert_store.search_alerts(
+                query, limit=_FIND_ALERTS_PAGE, offset=page_no * _FIND_ALERTS_PAGE,
+                exclude_source=_ROSTER_SOURCE,
+            )
+            # A row written or removed between pages shifts the next page by
+            # one: never the same item twice.
+            for a in _theirs(page):
+                if a.id not in seen:
+                    seen.add(a.id)
+                    found.append(a)
+            if len(found) >= limit or len(page) < _FIND_ALERTS_PAGE:
+                break
+        return found
+
+    matches: list[Any] = []
+    if asking:
+        # Paged: what this person may not see is filtered out, and must not
+        # push out older items they may. Bounded by _FIND_ALERTS_MAX_PAGES,
+        # and off the event loop (the reads are synchronous).
+        try:
+            matches = await asyncio.to_thread(_pages)
+        except Exception:
+            logger.exception("find_alerts: search_alerts failed")
+            return json.dumps({"error": "could not read the alerts store"})
+    # Otherwise no one on the team is asking (an outside sender, a From line
+    # or name nobody proved, a scheduled or workflow run whose output may go
+    # to someone else): there is no one whose items these are, so privacy
+    # hides them all.
+    matches = matches[:limit]
+
+    if asking and asker is not None and not board and not _conversation_is_theirs(session):
+        # Others read this conversation (a shared thread or chat, a call, an
+        # email with more people on it): what was found goes to the person
+        # asking alone, and the reply here only says so, whether or not
+        # anything matched (the reply would otherwise tell the room).
+        return await _send_found_privately(int(asker), query, matches)
+
+    found: set[int] = session.found_alert_ids if board else set()
+    trusted: set[int] = session.trusted_alert_ids if board else set()
     capped = False
-    for a in matches:
+    for a in matches if board else ():
         if a.id is None or a.status not in _FIND_ALERTS_ACKABLE_STATUSES:
             continue
         aid = int(a.id)
@@ -2931,6 +3125,13 @@ async def handle_find_alerts(tool_input: dict[str, Any]) -> str:
             for a in matches
         ],
     }
+    if not asking:
+        # Not "nothing matches": no one it could answer for was proven here.
+        result["note"] = (
+            "It isn't known who is asking here, so no briefing items can be "
+            "shown. Suggest they ask in their own chat with you, or look at "
+            "their briefing page."
+        )
     if capped:
         result["note"] = (
             f"Only {_FIND_ALERTS_MAX_PER_TURN} items can be made clearable per "
@@ -2938,6 +3139,104 @@ async def handle_find_alerts(tool_input: dict[str, Any]) -> str:
             "their next message, or to use the briefing page."
         )
     return json.dumps(result)
+
+
+def _asker_proven(session: Any, viewer: Any) -> bool:
+    """Whether the surface proved the person asking is ``viewer``: the
+    principal on a verified surface, or that teammate on one
+    (``people_tools``). Fails closed."""
+    from openexecutive.orchestrator.people_tools import (
+        is_principal_on_verified_surface,
+        teammate_on_verified_surface,
+    )
+
+    try:
+        if getattr(viewer, "is_principal", False):
+            return is_principal_on_verified_surface(session)
+        teammate = teammate_on_verified_surface(session)
+        return teammate is not None and getattr(teammate, "id", None) == getattr(viewer, "person_id", None)
+    except Exception:
+        logger.warning("find_alerts: could not tell who is asking", exc_info=True)
+        return False
+
+
+def _conversation_is_theirs(session: Any) -> bool:
+    """Whether only the person asking reads this conversation
+    (``delegation.settings.private_conversation``). Fails closed: shared."""
+    try:
+        from openexecutive.delegation.settings import private_conversation
+
+        if session is None:
+            return False
+        return getattr(session, "from_cli", False) is True or private_conversation(session)
+    except Exception:
+        logger.warning("find_alerts: could not tell who reads this conversation", exc_info=True)
+        return False
+
+
+async def _send_found_privately(person_id: int, query: str, matches: list[Any]) -> str:
+    """Send what ``find_alerts`` found to ``person_id`` alone
+    (``message_person``), and tell the model only that it went."""
+    # The query is the model's, which others in the conversation may have
+    # steered: only a short echo of it goes into a message in our voice.
+    asked = " ".join(query.split())
+    asked = asked if len(asked) <= 60 else asked[:59].rstrip() + "…"
+    if not matches:
+        lines = [f"Nothing on your briefing list matches \"{asked}\"."]
+    else:
+        lines = [f"What I found on your briefing list for \"{asked}\":"]
+    for a in matches:
+        status = "" if a.status in ("unread", "read") else f" ({a.status})"
+        lines.append(f"- {' '.join(str(a.headline or '').split())}{status}")
+    from openexecutive.audit.context import private_rows, rows_for_person
+    from openexecutive.orchestrator.artifact_records import viewer_for_person
+
+    # The send's audit row is theirs alone (a teammate's own, the principal's
+    # private), which also keeps it off the activity rail others read.
+    theirs = private_rows() if viewer_for_person(person_id).is_principal else rows_for_person(person_id)
+    with theirs:
+        # Never the card fallback: a card is read by more people than them.
+        result = await message_person({"person_id": person_id, "text": "\n".join(lines)}, alert_fallback=False)
+    try:
+        outcome = json.loads(result)
+        sent = outcome.get("status")
+        why = str(outcome.get("reason") or "")
+    except (ValueError, TypeError, AttributeError):
+        sent, why = None, ""
+    if sent == "held":
+        # Saved for later (their quiet hours): say when, never what it holds.
+        return json.dumps({
+            "query": query,
+            "matches": [],
+            "sent_privately": True,
+            "note": (
+                "Others can read this conversation, so the answer goes to the "
+                f"person asking privately. It was held: {why} Tell them that, "
+                "and don't name any of it here."
+            ),
+        })
+    if sent == "sent":
+        # No count: everyone here would read it.
+        return json.dumps({
+            "query": query,
+            "matches": [],
+            "sent_privately": True,
+            "note": (
+                "Others can read this conversation, so what was found was sent "
+                "to the person asking privately. Tell them you sent it to them "
+                "privately, and don't name any of it here."
+            ),
+        })
+    return json.dumps({
+        "query": query,
+        "matches": [],
+        "sent_privately": False,
+        "note": (
+            "Others can read this conversation, and it could not be sent to the "
+            "person asking privately. Don't name any of it here; tell them "
+            "to ask you in their own chat with you."
+        ),
+    })
 
 
 async def handle_ack_alert(tool_input: dict[str, Any]) -> str:

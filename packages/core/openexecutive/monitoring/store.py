@@ -1254,7 +1254,7 @@ def update_signal_enrichment(
 
     Best-effort, called from the scan pipeline after a successful enrich. The
     payload is the serialized ``SignalEnrichment`` (relevance_score,
-    why_it_matters, matched_initiative).
+    why_it_matters, skip).
     """
     with _get_conn(db_path) as conn:
         conn.execute(

@@ -72,7 +72,6 @@ def _capture_user_message(from_addr: str, raw_email_body: str, *, proven: bool |
             return_value=_cp.CompanyProfile(),
         ),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch.object(poller, "get_settings", return_value=_settings()),
     ):
         asyncio.run(

@@ -70,6 +70,11 @@ _DEFAULT_OPENROUTER_CATALOG_PROVIDERS: tuple[str, ...] = (
     "meta-llama",
     "deepseek",
     "x-ai",
+    "qwen",
+    "moonshotai",
+    "z-ai",
+    "minimax",
+    "mistralai",
 )
 # Six hours: OpenRouter adds models a few times a month, so anything tighter
 # is wasted requests; a restart also refreshes.
@@ -1558,7 +1563,7 @@ class Settings(BaseSettings):
     )
 
     # Proactive nudge engine — heartbeat that scans for stalled workflows,
-    # stale commitments, and idle initiatives and emits per-channel nudges
+    # and stale commitments and emits per-channel nudges
     # routed via Person.preferred_channel + availability windows.
     nudge_scan_enabled: bool = Field(True, alias="NUDGE_SCAN_ENABLED")
     nudge_scan_interval_minutes: int = Field(15, alias="NUDGE_SCAN_INTERVAL_MINUTES")
@@ -1567,8 +1572,6 @@ class Settings(BaseSettings):
     nudge_stalled_cooldown_hours: int = Field(24, alias="NUDGE_STALLED_COOLDOWN_HOURS")
     nudge_commitment_stale_days: int = Field(3, alias="NUDGE_COMMITMENT_STALE_DAYS")
     nudge_commitment_cooldown_hours: int = Field(48, alias="NUDGE_COMMITMENT_COOLDOWN_HOURS")
-    nudge_initiative_idle_days: int = Field(7, alias="NUDGE_INITIATIVE_IDLE_DAYS")
-    nudge_initiative_cooldown_days: int = Field(7, alias="NUDGE_INITIATIVE_COOLDOWN_DAYS")
     nudge_max_defer_days: int = Field(3, alias="NUDGE_MAX_DEFER_DAYS")
     nudge_max_per_scan: int = Field(10, alias="NUDGE_MAX_PER_SCAN")
     nudge_max_per_person_per_scan: int = Field(2, alias="NUDGE_MAX_PER_PERSON_PER_SCAN")
@@ -1597,6 +1600,12 @@ class Settings(BaseSettings):
     # What it worked out (memory.worked_out): figures the Executive worked
     # out, kept with their source for that person's later turns.
     worked_out_enabled: bool = Field(True, alias="WORKED_OUT_ENABLED")
+    # Learned skills (memory.learned_skills): how the Executive did a job that
+    # took several steps, kept for that person so the next time starts from it.
+    learned_skills_enabled: bool = Field(True, alias="LEARNED_SKILLS_ENABLED")
+    # Topic pages (memory.topics): one page per topic a person works on with
+    # the Executive, kept by the look-back after a chat goes quiet.
+    topic_pages_enabled: bool = Field(True, alias="TOPIC_PAGES_ENABLED")
     # Replay of the misses (memory.replay): nightly, the turns the review
     # graded a miss run again with today's lessons and facts, in a dry run,
     # and a judge says whether they would now go right. At most MAX_CASES a
@@ -1728,8 +1737,8 @@ class Settings(BaseSettings):
         True, alias="EXTERNAL_MONITOR_QUERY_ENABLED"
     )
     # Capture-time relevance enrichment: one cheap LLM call per NEW (post-dedup,
-    # pre-promotion) signal that scores it against the company profile +
-    # initiatives and writes a one-line "why this matters" into the alert.
+    # pre-promotion) signal that scores it against the company profile
+    # and writes a one-line "why this matters" into the alert.
     external_monitor_enrichment_enabled: bool = Field(
         True, alias="EXTERNAL_MONITOR_ENRICHMENT_ENABLED"
     )
@@ -1756,7 +1765,7 @@ class Settings(BaseSettings):
     # Watchlist research workflow — periodic cron that re-runs the
     # 7-specialist research fan-out. The skip-if-unchanged pre-check
     # keeps the cost ~zero on quiet days; first tick after a profile /
-    # initiative / watchlist change runs immediately.
+    # watchlist change runs immediately.
     watchlist_research_enabled: bool = Field(
         True, alias="WATCHLIST_RESEARCH_ENABLED"
     )

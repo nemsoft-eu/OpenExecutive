@@ -38,6 +38,8 @@ Endpoints:
 - DELETE /artifacts/{composite_id}           Permanently delete the underlying row
 - POST   /artifacts/{composite_id}/share     Share by link (answers the link's path)
 - DELETE /artifacts/{composite_id}/share     Stop sharing: the link stops at once
+- POST   /artifacts/{composite_id}/people    Share with someone on the team
+- DELETE /artifacts/{composite_id}/people/{person_id}  Stop sharing with them
 - GET    /shared-documents/{key}             What a share link opens (public page)
 
 `GET /artifacts?q=` searches titles, sources and the documents' text within
@@ -48,6 +50,11 @@ or the principal for the team's, gets an unguessable link to a read-only
 page of that one version. `GET /shared-documents/{key}` is what the UI's
 public `/shared/<key>` page reads, server to server: the title, the kind
 and the text, nothing else, and not found for anything but a live link.
+
+Share with a person: the same owner can share a document with someone on
+the team. It then lists for them under "Shared with you" and opens for them
+read only (`artifact_shares.open_for`); archive, restore and delete stay its
+owner's.
 """
 from __future__ import annotations
 
@@ -96,10 +103,16 @@ _OFF_THE_PAGE: frozenset[str] = frozenset({"executive_reflection", "executive_re
 _BRIEFS: frozenset[str] = frozenset({"morning_brief", "end_of_day_digest"})
 _BRIEFS_LABEL = "Briefs and wrap-ups"
 _CHATS_LABEL = "From chats"
+_SHARED_LABEL = "Shared with you"
 
 # Chars of body shown as a card preview. Unrelated to _DEFAULT_LIMIT despite
 # the shared value — keep them as separate named knobs.
 _PREVIEW_CHARS = 200
+
+
+class SharedPerson(BaseModel):
+    person_id: int
+    name: str
 
 
 class ArtifactSummary(BaseModel):
@@ -136,6 +149,10 @@ class ArtifactSummary(BaseModel):
     # (on the app's own address) while it is shared.
     can_share: bool = False
     share_path: str | None = None
+    # Shared with a person: on a document shared with the caller, who shared
+    # it; on the caller's own, who it is shared with.
+    shared_by: str | None = None
+    shared_with: list[SharedPerson] = []
 
 
 class ArtifactDetail(ArtifactSummary):
@@ -173,15 +190,36 @@ async def list_artifacts(
     )
     labels: dict[str, str] = {}
     shared = artifact_shares.share_keys(r.id for r in records)
-    return {"artifacts": [_summary(r, labels, viewer, shared) for r in records]}
+    people = artifact_shares.people_shared_with(r.id for r in records)
+    names: dict[int, str] = {}
+    summaries = [_summary(r, labels, viewer, shared, people, names) for r in records]
+    if not archived:
+        # Shared with the caller: read only, in a group of their own.
+        words = clean_search(q).lower().split()
+        own = {r.id for r in records}
+        # Off the loop: each one loads its stored document (a sheet can be tens of MB).
+        for rec, sharer in await asyncio.to_thread(artifact_shares.shared_with_me, viewer):
+            if rec.id in own:
+                continue
+            haystack = f"{rec.title} {rec.source_label} {rec.stored or ''}".lower()
+            if all(w in haystack for w in words):
+                summaries.append(_summary(rec, labels, viewer, shared_by=_name(sharer, names)))
+        summaries.sort(key=lambda a: a.created_at, reverse=True)
+    return {"artifacts": summaries[:limit]}
 
 
 @router.get("/artifacts/{composite_id}")
 async def get_artifact(composite_id: str, request: Request) -> ArtifactDetail:
     """One artifact with its displayable body, addressed by composite id."""
     viewer = _viewer(request)
-    rec = _load(composite_id, request)
-    summary = _summary(rec, {}, viewer, artifact_shares.share_keys([rec.id]))
+    rec = _read(composite_id, request)
+    names: dict[int, str] = {}
+    sharer = None if _own(rec, viewer) else _sharer_of(rec.id, viewer)
+    summary = _summary(
+        rec, {}, viewer, artifact_shares.share_keys([rec.id]),
+        artifact_shares.people_shared_with([rec.id]), names,
+        shared_by=None if sharer is None else _name(sharer, names),
+    )
     return ArtifactDetail(**summary.model_dump(), body=_body(rec), rationale=rec.rationale)
 
 
@@ -192,7 +230,7 @@ async def download_artifact(
     as_: Annotated[str | None, Query(alias="as")] = None,
 ) -> Response:
     """The artifact as a file. `?as=docx` exports a Markdown artifact to Word."""
-    rec = _load(composite_id, request)
+    rec = _read(composite_id, request)
     try:
         # Off the event loop: a big sheet or document takes seconds to render.
         file = await asyncio.to_thread(render_artifact_file, rec, as_)
@@ -234,7 +272,7 @@ async def artifact_opened(composite_id: str, request: Request) -> dict[str, str]
     its Needs you card leaves the board (``_opened``). Sent by the page, not
     by a read, so a lookup elsewhere settles nothing."""
     viewer = _viewer(request)
-    rec = _load(composite_id, request)
+    rec = _read(composite_id, request)
     await asyncio.to_thread(_opened, rec, viewer)
     return {"status": "seen", "id": composite_id}
 
@@ -291,6 +329,41 @@ async def stop_sharing_artifact(composite_id: str, request: Request) -> dict[str
     viewer = _viewer(request)
     _mutate(lambda: _stop_share(composite_id, viewer))
     logger.info("artifact %s link stopped by person %s", composite_id, viewer.person_id)
+    return {"status": "stopped", "id": composite_id}
+
+
+class ShareWith(BaseModel):
+    person_id: int
+
+
+@router.post("/artifacts/{composite_id}/people")
+async def share_with_person(composite_id: str, body: ShareWith, request: Request) -> dict[str, str]:
+    """Share a document with someone on the team: it opens for them, read
+    only. Asking again changes nothing."""
+    viewer = _viewer(request)
+    try:
+        artifact_shares.share_with(composite_id, body.person_id, viewer=viewer)
+    except artifact_shares.ShareRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MalformedArtifactId as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ArtifactNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    logger.info("artifact %s shared with person %s by person %s", composite_id, body.person_id, viewer.person_id)
+    return {"status": "shared", "id": composite_id}
+
+
+@router.delete("/artifacts/{composite_id}/people/{person_id}")
+async def stop_sharing_with_person(composite_id: str, person_id: int, request: Request) -> dict[str, str]:
+    """Stop sharing a document with someone: it stops opening for them at once."""
+    viewer = _viewer(request)
+
+    def stop() -> ArtifactRecord:
+        artifact_shares.stop_sharing_with(composite_id, person_id, viewer=viewer)
+        return load_artifact(composite_id, viewer=viewer)
+
+    _mutate(stop)
+    logger.info("artifact %s stopped for person %s by person %s", composite_id, person_id, viewer.person_id)
     return {"status": "stopped", "id": composite_id}
 
 
@@ -358,7 +431,9 @@ def _viewer(request: Request) -> Viewer:
 
 def _load(composite_id: str, request: Request) -> ArtifactRecord:
     try:
-        return load_artifact(composite_id, viewer=_viewer(request))
+        # The caller's own Documents page: a private brief opens as its text
+        # for the principal.
+        return load_artifact(composite_id, viewer=_viewer(request), private_text=True)
     except MalformedArtifactId as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ArtifactNotFound as exc:
@@ -395,6 +470,45 @@ def _body(rec: ArtifactRecord) -> str:
     for every other format."""
     stored = rec.stored or ""
     return stored if rec.format == "html" else get_format(rec.format).display(stored)
+
+
+def _read(composite_id: str, request: Request) -> ArtifactRecord:
+    """One the caller may read: their own (as ``_load``), or one shared with
+    them. Never for a change: those go through ``_load``."""
+    try:
+        return artifact_shares.open_for(composite_id, viewer=_viewer(request), private_text=True)
+    except MalformedArtifactId as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ArtifactNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _own(rec: ArtifactRecord, viewer: Viewer) -> bool:
+    """Whether ``viewer`` opens ``rec`` as theirs (not only shared with them)."""
+    try:
+        load_artifact(rec.id, viewer=viewer)
+    except ArtifactNotFound:
+        return False
+    return True
+
+
+def _sharer_of(artifact_id: str, viewer: Viewer) -> int | None:
+    if viewer.person_id is None:
+        return None
+    return artifact_shares.sharer_of(artifact_id, viewer.person_id)
+
+
+def _name(person_id: int, names: dict[int, str]) -> str:
+    """A teammate's name for the page, read once per request (``names``)."""
+    if person_id not in names:
+        from openexecutive.people.store import get_person
+
+        try:
+            person = get_person(person_id)
+        except Exception:
+            person = None
+        names[person_id] = person.full_name if person is not None else "a teammate"
+    return names[person_id]
 
 
 def _mutate(action: Callable[[], ArtifactRecord]) -> ArtifactRecord:
@@ -438,14 +552,25 @@ def _summary(
     labels: dict[str, str],
     viewer: Viewer | None = None,
     shared: dict[str, str] | None = None,
+    people: dict[str, list[int]] | None = None,
+    names: dict[int, str] | None = None,
+    *,
+    shared_by: str | None = None,
 ) -> ArtifactSummary:
     fmt = get_format(rec.format)
     collection = get_collection(rec.collection)
     preview = fmt.text(rec.stored)[:_PREVIEW_CHARS] if rec.stored else ""
     collection_label = collection.label if collection is not None else None
     group, group_label = _group(rec, collection_label, labels)
-    can_share = viewer is not None and artifact_shares.may_share(rec, viewer)
+    if shared_by is not None:
+        group, group_label = "shared", _SHARED_LABEL
+    can_share = shared_by is None and viewer is not None and artifact_shares.may_share(rec, viewer)
     key = (shared or {}).get(rec.id)
+    names = {} if names is None else names
+    shared_with = [
+        SharedPerson(person_id=pid, name=_name(pid, names))
+        for pid in ((people or {}).get(rec.id, []) if can_share else [])
+    ]
     return ArtifactSummary(
         id=rec.id,
         kind=rec.kind,
@@ -468,4 +593,6 @@ def _summary(
         group_label=group_label,
         can_share=can_share,
         share_path=artifact_shares.public_path(key) if can_share and key else None,
+        shared_by=shared_by,
+        shared_with=shared_with,
     )

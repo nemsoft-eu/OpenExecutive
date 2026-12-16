@@ -72,14 +72,14 @@ def _decision(db: Path, *, days_ago: float, summary: str, outcome: str = "") -> 
     return fact.id
 
 
-def _initiative(db: Path, *, title: str, status: str, days_ago: float) -> int:
-    ts = (datetime.now(UTC) - timedelta(days=days_ago)).isoformat()
-    with sqlite3.connect(str(db)) as conn:
-        cur = conn.execute(
-            "INSERT INTO initiatives (title, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (title, status, ts, ts),
-        )
-        return int(cur.lastrowid or 0)
+def _project_pages(monkeypatch: pytest.MonkeyPatch, pages: list[tuple[str, float]]) -> list[int]:
+    """The principal's project topic pages, as ``topics.own_projects`` gives
+    them: ``(title, days since it changed)``."""
+    now = datetime.now(UTC)
+    rows = [{"id": i + 1, "title": title, "updated_at": (now - timedelta(days=days)).isoformat()}
+            for i, (title, days) in enumerate(pages)]
+    monkeypatch.setattr("openexecutive.memory.topics.own_projects", lambda reader, **kw: rows)
+    return [r["id"] for r in rows]
 
 
 # --------------------------------------------------------------------------- #
@@ -92,7 +92,7 @@ def test_registered_as_a_background_workflow_with_defaulted_inputs() -> None:
     assert isinstance(wf, WeeklyReviewWorkflow)
     meta = wf.meta()
     assert meta.background is True
-    assert meta.playbooks == ["weekly-review"]
+    assert wf.guides == ("weekly-review",)
     assert [s.id for s in meta.steps] == [
         "goals", "commitments", "projects", "decisions", "revisit", "assemble",
     ]
@@ -100,11 +100,11 @@ def test_registered_as_a_background_workflow_with_defaulted_inputs() -> None:
     assert not meta.input_schema.get("required")
 
 
-def test_prompts_and_playbook_are_role_neutral() -> None:
-    from openexecutive.knowledge import skills_index
+def test_prompts_and_guide_are_role_neutral() -> None:
+    from openexecutive.workflows.guides import load_guide
 
-    playbook = next(skills_index.BUILTIN_SKILLS_PATH.rglob("weekly-review.md")).read_text()
-    for text in (WEEKLY_TOP_THREE_SYSTEM, playbook):
+    guide = load_guide("weekly-review")
+    for text in (WEEKLY_TOP_THREE_SYSTEM, guide):
         assert "founder" not in text.lower()
         assert "lead a function inside a larger organisation" in text
 
@@ -272,9 +272,7 @@ def test_review_lists_due_quiet_week_and_revisit(
              "due_date": "2026-09-28", "state": "soon"},
         ],
     )
-    quiet_id = _initiative(_isolated, title="Template kit launch", status="active", days_ago=12)
-    _initiative(_isolated, title="Fresh project", status="active", days_ago=2)
-    _initiative(_isolated, title="Paused project", status="paused", days_ago=30)
+    quiet_id, _ = _project_pages(monkeypatch, [("Template kit launch", 12), ("Fresh project", 2)])
     _decision(_isolated, days_ago=2, summary="Raise the sprint price")
     revisit_id = _decision(_isolated, days_ago=40, summary="Drop hourly billing")
 
@@ -284,11 +282,13 @@ def test_review_lists_due_quiet_week_and_revisit(
     assert "- OVERDUE (was due 2026-09-23): Send the revised invoice" in artifact
     assert "- due 2026-09-28: Draft the proposal" in artifact
     assert "**Template kit launch** — no update in 12 days" in artifact
-    assert "Fresh project" not in artifact and "Paused project" not in artifact
+    assert "Fresh project" not in artifact
     assert "Raise the sprint price" in artifact
     assert f"[decision {revisit_id}]" in artifact and "Drop hourly billing" in artifact
     result = next(e for e in events if e.type == "result").data
     assert result["quiet_projects"] == [quiet_id]
+    # Quiet projects are the principal's own topic pages: the run stays private.
+    assert result["private_to_principal"] is True
     assert result["revisit_decision_ids"] == [revisit_id]
 
 
@@ -296,7 +296,9 @@ def test_review_with_nothing_keeps_its_shape(
     _isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _stub_models(monkeypatch, top_three="")
-    artifact = _artifact(_run())
+    events = _run()
+    artifact = _artifact(events)
+    assert next(e for e in events if e.type == "result").data["private_to_principal"] is False
     assert "_No goals tracked yet._" in artifact
     assert "_Nothing overdue or due in the next week._" in artifact
     assert "_No decisions logged this week._" in artifact
@@ -501,12 +503,13 @@ def test_chain_never_lands_within_half_a_week() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _fake_review(artifact: str = "REVIEW") -> Any:
+def _fake_review(artifact: str = "REVIEW", *, private: bool = False) -> Any:
     from openexecutive.workflows.base import WorkflowEvent
 
     class _Fake(WeeklyReviewWorkflow):
         async def run(self, inputs: Any, store: Any):  # type: ignore[override]
             yield WorkflowEvent(type="artifact", content=artifact)
+            yield WorkflowEvent(type="result", data={"private_to_principal": private})
             yield WorkflowEvent(type="done")
 
     return _Fake()
@@ -514,14 +517,14 @@ def _fake_review(artifact: str = "REVIEW") -> Any:
 
 def _fire(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, deliver_ok: bool = True,
-    real_chain: bool = False,
+    real_chain: bool = False, private: bool = False,
 ) -> tuple[int, list[tuple[str, str]], list[str]]:
     from openexecutive.briefing import narrative_cache
     from openexecutive.workflows import persistence as wf_persistence
 
     monkeypatch.setattr(narrative_cache, "DB_PATH", tmp_path / "cache.db")
     monkeypatch.setattr(wf_persistence, "DB_PATH", episodic.DB_PATH)
-    monkeypatch.setitem(WORKFLOW_REGISTRY, "weekly_review", _fake_review())
+    monkeypatch.setitem(WORKFLOW_REGISTRY, "weekly_review", _fake_review(private=private))
     sent: list[tuple[str, str]] = []
 
     # One principal, so the review runs as private and fans out to exactly
@@ -563,7 +566,7 @@ def test_runner_runs_stores_delivers_and_chains_in_solo(
 
     _solo()
     action_id, sent, chained = _fire(tmp_path, monkeypatch)
-    assert sent == [("REVIEW", "Weekly Review")]
+    assert sent == [("Your weekly review is ready.\n\nREVIEW", "Weekly Review")]
     assert chained == [KIND]
     row = episodic.get_scheduled_action(action_id)
     assert row is not None and row.status == "done"
@@ -574,6 +577,19 @@ def test_runner_runs_stores_delivers_and_chains_in_solo(
     assert outcome is not None
     assert (outcome.kind, outcome.reason, outcome.channel) == (KIND, "delivered", "telegram")
     assert brief_state.brief_name(KIND) == "weekly review"
+
+
+def test_a_review_that_lists_project_pages_stays_out_of_the_shared_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openexecutive.workflows.persistence import PRIVATE_RUN_ARTIFACT, get_run, list_runs
+
+    _solo()
+    _action_id, sent, _ = _fire(tmp_path, monkeypatch, private=True)
+    assert sent == [("Your weekly review is ready.\n\nREVIEW", "Weekly Review")]  # the principal still gets it
+    (run,) = list_runs(workflow_name="weekly_review")
+    stored = get_run(run["run_id"])
+    assert stored is not None and stored["artifact"] == PRIVATE_RUN_ARTIFACT
 
 
 def test_runner_records_a_review_that_was_not_sent(
@@ -614,7 +630,7 @@ def test_a_failed_mode_read_neither_retires_the_review_nor_breaks_the_chain(
     assert ws.get_workspace().mode == "team"  # the lenient read's fallback
     assert ws.read_stored_mode() is None
     action_id, sent, chained = _fire(tmp_path, monkeypatch)
-    assert sent == [("REVIEW", "Weekly Review")] and chained == [KIND]
+    assert sent == [("Your weekly review is ready.\n\nREVIEW", "Weekly Review")] and chained == [KIND]
     row = episodic.get_scheduled_action(action_id)
     assert row is not None and row.status == "done"
 
@@ -712,3 +728,21 @@ def test_every_review_grades_goals_without_a_number_and_closes_finished_ones() -
         '{"verdicts": [{"goal_id": 2, "status": "done", "rationale": "Stripe is finished."}], "narrative": ""}'
     )
     assert verdicts == [{"goal_id": 2, "status": "done", "rationale": "Stripe is finished."}]
+
+
+def test_quiet_projects_read_the_principals_pages_only_when_the_review_is_theirs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from openexecutive.people import registry as people_registry
+    from openexecutive.workflows import morning_brief, weekly_review
+
+    readers: list[object] = []
+    monkeypatch.setattr("openexecutive.memory.topics.own_projects",
+                        lambda reader, **kw: readers.append(reader) or [])
+    monkeypatch.setattr(people_registry, "get_principal", lambda: SimpleNamespace(id=7))
+    for theirs in (True, False):
+        monkeypatch.setattr(morning_brief, "_private_ok", lambda theirs=theirs: theirs)
+        weekly_review.quiet_projects(datetime.now(UTC))
+    assert readers == [7, None]

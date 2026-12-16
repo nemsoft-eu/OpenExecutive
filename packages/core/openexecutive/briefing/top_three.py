@@ -6,7 +6,8 @@ is stable and testable, from what the principal owns:
 1. their commitments that are overdue, then due today,
 2. goals that are off track, then at risk,
 3. commitments due later this week,
-4. active projects (initiatives), the longest-untouched first.
+4. their own projects still in play (project topic pages, ``memory.topics``),
+   the longest-untouched first.
 
 When the Executive can read a calendar (the MCP gateway is up and the Google
 Workspace server is one it runs), one ``get_events`` call lists today's events
@@ -163,9 +164,16 @@ def pick_top_three(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return picked
 
 
-def gather_goals_and_projects() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Goals at risk (by area) and active projects from the stores. A read
-    failure is logged and reads as empty."""
+_BRIEF_READER: Any = object()
+
+
+def gather_goals_and_projects(
+    reader: Any = _BRIEF_READER,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Goals at risk (by area) and ``reader``'s own projects in play (their
+    project topic pages). ``reader`` is the person id whose pages to read;
+    left out, it is the brief's reader (the principal on a delivery to them
+    alone, else nobody). A read failure is logged and reads as empty."""
     goals: list[dict[str, Any]] = []
     projects: list[dict[str, Any]] = []
     try:
@@ -181,11 +189,14 @@ def gather_goals_and_projects() -> tuple[list[dict[str, Any]], list[dict[str, An
     except Exception:
         logger.warning("top_three: goals unreadable", exc_info=True)
     try:
-        from openexecutive.memory.episodic import _resolve_db_path, get_active_initiatives
+        from openexecutive.memory import topics
+        from openexecutive.memory.facts import brief_reader
 
-        for i in get_active_initiatives(db_path=_resolve_db_path(None)):
-            if i.status == "active":
-                projects.append({"id": i.id, "title": i.title, "updated_at": i.updated_at})
+        # Topic pages are their person's alone: a brief reads them only when
+        # it goes to the principal alone (brief_reader is None otherwise); the
+        # Briefing card passes the signed-in principal's own id.
+        person = brief_reader() if reader is _BRIEF_READER else reader
+        projects = topics.own_projects(person)
     except Exception:
         logger.warning("top_three: projects unreadable", exc_info=True)
     return goals, projects
@@ -263,7 +274,7 @@ _EMPTY_RE = re.compile(r"^\s*No events found", re.IGNORECASE | re.MULTILINE)
 _LISTED_RE = re.compile(r"^\s*Successfully retrieved \d+ events?", re.IGNORECASE | re.MULTILINE)
 
 
-def parse_events(text: str, tz: tzinfo) -> list[CalendarEvent] | None:
+def parse_events(text: str, tz: tzinfo, *, limit: int = _MAX_EVENTS) -> list[CalendarEvent] | None:
     """Events from a ``get_events`` reply, [] for an empty day, or None when
     the reply is an error or a shape this does not know — read as "no
     calendar", never as a free day. An event whose times cannot be read is
@@ -282,7 +293,7 @@ def parse_events(text: str, tz: tzinfo) -> list[CalendarEvent] | None:
             return None
         listed = [
             _event(i.get("summary") or i.get("title"), i.get("start"), i.get("end"), tz)
-            for i in items[:_MAX_EVENTS]
+            for i in items[:limit]
             if isinstance(i, dict)
         ]
     else:
@@ -295,7 +306,7 @@ def parse_events(text: str, tz: tzinfo) -> list[CalendarEvent] | None:
             return None
         listed = [
             _event(m["title"], m["start"].strip(), m["end"].strip(), tz)
-            for m in matches[:_MAX_EVENTS]
+            for m in matches[:limit]
         ]
     events = [ev for ev in listed if ev is not None]
     return None if listed and not events else events
@@ -314,7 +325,7 @@ def _calendar_id(principal_email: str) -> str:
 
 
 async def read_todays_calendar(
-    now: datetime, tz: tzinfo, *, include_own: bool = True
+    now: datetime, tz: tzinfo, *, include_own: bool = True, days: int = 1
 ) -> list[CalendarEvent] | None:
     """Today's events on the principal's calendars, or None when there is no
     calendar to read: the one the Executive reads with its own account
@@ -323,10 +334,11 @@ async def read_todays_calendar(
     (:func:`_read_own_calendar`). The two are read at once, each with a short
     timeout, and merged: an event on both (a calendar shared with the
     Executive is the same calendar) is listed once. None only when neither
-    could be read. Never raises."""
-    reads = [_read_executive_calendar(now, tz)]
+    could be read. ``days`` reads that many days from the start of today
+    (the week-ahead brief reads seven). Never raises."""
+    reads = [_read_executive_calendar(now, tz, days=days)]
     if include_own:
-        reads.append(_read_own_calendar(now, tz))
+        reads.append(_read_own_calendar(now, tz, days=days))
     found = await asyncio.gather(*reads)
     if all(events is None for events in found):
         return None
@@ -348,7 +360,7 @@ def merge_events(*sources: list[CalendarEvent]) -> list[CalendarEvent]:
     return merged
 
 
-async def _read_own_calendar(now: datetime, tz: tzinfo) -> list[CalendarEvent] | None:
+async def _read_own_calendar(now: datetime, tz: tzinfo, *, days: int = 1) -> list[CalendarEvent] | None:
     """Today's events on the principal's own calendar, read through their
     own sign-in (``delegation.calendar``, Gmail or Outlook), or None unless
     they have Act as me and Read my calendar on and their mailbox opens as
@@ -372,7 +384,7 @@ async def _read_own_calendar(now: datetime, tz: tzinfo) -> list[CalendarEvent] |
         local_day = now.astimezone(tz).date()
         start = datetime(local_day.year, local_day.month, local_day.day, tzinfo=tz)
         raw = await asyncio.wait_for(
-            calendar.events_for(mailbox, start, start + timedelta(days=1), max_results=_MAX_EVENTS * 2),
+            calendar.events_for(mailbox, start, start + timedelta(days=days), max_results=_max_events(days) * 2),
             timeout=CALENDAR_TIMEOUT_SECONDS,
         )
     except Exception as exc:
@@ -390,10 +402,21 @@ async def _read_own_calendar(now: datetime, tz: tzinfo) -> list[CalendarEvent] |
         event = _event(getattr(item, "title", ""), getattr(item, "start", ""), getattr(item, "end", ""), tz)
         if event is not None:
             events.append(event)
-    return events[:_MAX_EVENTS]
+    return events[:_max_events(days)]
 
 
-async def _read_executive_calendar(now: datetime, tz: tzinfo) -> list[CalendarEvent] | None:
+def week_read_cap() -> int:
+    """How many events a seven-day read keeps (the week-ahead brief)."""
+    return _max_events(7)
+
+
+def _max_events(days: int) -> int:
+    """How many events a read of ``days`` days keeps: a day's worth, and
+    three times that for a longer read."""
+    return _MAX_EVENTS if days <= 1 else _MAX_EVENTS * 3
+
+
+async def _read_executive_calendar(now: datetime, tz: tzinfo, *, days: int = 1) -> list[CalendarEvent] | None:
     """Today's events on the principal's calendar as the Executive's own
     account reads it, or None when there is none to read. One tool call
     with a short timeout; never raises."""
@@ -415,7 +438,7 @@ async def _read_executive_calendar(now: datetime, tz: tzinfo) -> list[CalendarEv
             return None
         local_day = now.astimezone(tz).date()
         start = datetime(local_day.year, local_day.month, local_day.day, tzinfo=tz)
-        end = start + timedelta(days=1)
+        end = start + timedelta(days=days)
         raw = await asyncio.wait_for(
             gateway.call_tool({
                 "name": CALENDAR_TOOL,
@@ -424,7 +447,7 @@ async def _read_executive_calendar(now: datetime, tz: tzinfo) -> list[CalendarEv
                     "calendar_id": _calendar_id(email),
                     "time_min": start.astimezone(UTC).isoformat(),
                     "time_max": end.astimezone(UTC).isoformat(),
-                    "max_results": _MAX_EVENTS,
+                    "max_results": _max_events(days),
                 },
             }),
             timeout=CALENDAR_TIMEOUT_SECONDS,
@@ -434,7 +457,7 @@ async def _read_executive_calendar(now: datetime, tz: tzinfo) -> list[CalendarEv
         # The type only — a calendar error can carry event text or addresses.
         logger.info("top_three: calendar unavailable for the brief (%s)", type(exc).__name__)
         return None
-    events = parse_events(raw, tz)
+    events = parse_events(raw, tz, limit=_max_events(days))
     if events is None:
         # Never the reply itself: it holds the principal's event titles.
         logger.info("top_three: calendar reply not readable (%d chars)", len(str(raw)))
@@ -570,7 +593,11 @@ def render_events(events: list[CalendarEvent], tz: tzinfo) -> list[dict[str, str
 
 
 async def build_top_three(
-    due_soon: list[dict[str, Any]], *, now: datetime | None = None, include_own: bool = True
+    due_soon: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    include_own: bool = True,
+    reader: Any = _BRIEF_READER,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """``(items, calendar)`` for the solo morning brief. Never raises.
 
@@ -579,14 +606,15 @@ async def build_top_three(
     ``{"events": [...], "hash": str}`` when one was read (at the weekend
     too), else None. The calendar is read only when there is something to
     place. ``include_own`` adds the principal's own calendar (Read my
-    calendar) to the read: only on a delivery to them alone.
+    calendar) to the read: only on a delivery to them alone. ``reader`` is
+    whose project pages to read (see ``gather_goals_and_projects``).
     """
     try:
         from openexecutive.memory.workspace_settings import get_user_timezone
 
         now = now or datetime.now(UTC)
         tz = get_user_timezone()
-        goals, projects = gather_goals_and_projects()
+        goals, projects = gather_goals_and_projects(reader)
         items = pick_top_three(
             focus_candidates(due_soon=due_soon, goals=goals, projects=projects, now=now)
         )

@@ -508,6 +508,20 @@ async def departments_state() -> str:
     return _json([_department_view(d, names) for d in depts])
 
 
+async def _memory_reader(who: McpCaller) -> int | None:
+    """Whose private rows a memory resource may include: the caller's own.
+
+    The principal reached without a roster id (no caller header) reads as the
+    principal's person id, so their own private rows still show.
+    """
+    reader: int | None = who.person_id
+    if reader is None and who.is_principal:
+        from openexecutive.api.routes.today import principal_id
+
+        reader = await asyncio.to_thread(principal_id)
+    return reader
+
+
 @mcp.resource(
     "oe://memory/decisions",
     name="Decisions",
@@ -518,12 +532,7 @@ async def memory_decisions() -> str:
     from openexecutive.memory.episodic import list_decisions
 
     # The team's, and the caller's own private ones.
-    who = await _require_person()
-    reader = who.person_id
-    if reader is None and who.is_principal:
-        from openexecutive.api.routes.today import principal_id
-
-        reader = await asyncio.to_thread(principal_id)
+    reader = await _memory_reader(await _require_person())
     rows = await asyncio.to_thread(list_decisions, reader=reader)
     return _json([r.model_dump(mode="json") for r in rows])
 
@@ -537,8 +546,9 @@ async def memory_decisions() -> str:
 async def memory_initiatives() -> str:
     from openexecutive.memory.episodic import list_initiatives
 
-    await _require_person()
-    rows = await asyncio.to_thread(list_initiatives)
+    # The team's, and the caller's own private ones.
+    reader = await _memory_reader(await _require_person())
+    rows = await asyncio.to_thread(lambda: list_initiatives(reader=reader))
     return _json([r.model_dump(mode="json") for r in rows])
 
 

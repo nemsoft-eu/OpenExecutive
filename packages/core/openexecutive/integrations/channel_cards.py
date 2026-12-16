@@ -50,6 +50,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from openexecutive.memory.decision_ledger import HELD_STEP_CLASSES
+
 logger = logging.getLogger(__name__)
 
 # A button's data (Telegram callback_data, a Slack button value, a Discord
@@ -71,6 +73,8 @@ _VERSION = re.compile(r"^[0-9a-f]{8}$")
 HAPPENED = "What happened"
 WILL_DO = "What I'll do"
 WHY_IT_WAITS = "Why it waits"
+# The card's part headings: never its one fact (``card_notice``).
+_PARTS = frozenset({HAPPENED, WILL_DO, WHY_IT_WAITS, "Why"})
 # A reply leaves at most this many cards (action_cards.CARDS_PER_TURN plus a meeting).
 MAX_CARDS = 4
 
@@ -99,7 +103,7 @@ _DONE_TEXT = {"delegation_reply": "Sent.", "delegation_invite": "Accepted."}
 # is stored, so a card cut short would approve what it never showed. This fits
 # every chat app's message (Discord's 2000 is the smallest).
 CARD_MAX = 1800
-_WHOLE_CLASSES = frozenset({"delegation_actions", "delegation_reply", "take_the_lead_action", "department_action"})
+_WHOLE_CLASSES = frozenset({"delegation_actions", "delegation_reply", *HELD_STEP_CLASSES})
 
 
 def telegram_proves_taps() -> bool:
@@ -176,6 +180,9 @@ def version(decision_id: int, text: str, instance: Any = None) -> str:
     except ValueError:
         payload = {}
     whole = {k: payload.get(k) for k in _SHOWN_IN_PART} if isinstance(payload, dict) else {}
+    # The "Approving lets me…" line is part of it: a tap or a go teaches
+    # only from a card that said so, so a card that gains or loses the line
+    # (the allowed list filled or freed up) is a changed card.
     step = _without_quote(text)
     return hashlib.sha256(json.dumps([step, whole], sort_keys=True, default=str).encode()).hexdigest()[:8]
 
@@ -268,6 +275,7 @@ def card_text(decision_id: int, instance: Any = None) -> str | None:
     # Where each quote block is (start, count, whether it is Since then):
     # cut first when the card is long.
     quoted: list[tuple[int, int, bool]] = []
+    learns: str | None = None
     if instance.decision_class == "meeting_scheduling":
         title = str(payload.get("title") or "Meeting").strip()[:200]
         lines.append(title)
@@ -307,7 +315,7 @@ def card_text(decision_id: int, instance: Any = None) -> str | None:
             lines.append(f"From {sender}")
         if payload.get("clashes"):
             lines.append("It clashes with something on your calendar.")
-    elif instance.decision_class in ("take_the_lead_action", "department_action"):
+    elif instance.decision_class in HELD_STEP_CLASSES:
         # Everything the call says, as the web card shows it before Approve
         # (``card_details.served``: the file by name, rows as lines), with
         # what was said on it put in: what a tap here carries out.
@@ -341,6 +349,9 @@ def card_text(decision_id: int, instance: Any = None) -> str | None:
             if detail.get("href"):
                 value = f"{value} ({detail['href']})"
             lines.append(f"{detail['field']}: {value}")
+        # Added after the length checks below: it follows the allowed list's
+        # room, so it never changes what is cut or whether the card shows.
+        learns = _learns_line(instance, payload)
     elif instance.decision_class == "app_action":
         # Written by the server from the change itself (workflow_change.card_text).
         # Never cut: workflow_change stages only a card that fits.
@@ -377,7 +388,61 @@ def card_text(decision_id: int, instance: Any = None) -> str | None:
     if instance.decision_class in _WHOLE_CLASSES and len(text) > CARD_MAX:
         # Too long to show whole: it waits in the app instead.
         return None
-    return text
+    return f"{text}\n\n{learns}" if learns else text
+
+
+def _learns_line(instance: Any, payload: dict[str, Any]) -> str | None:
+    """The line an Executive's In training card ends with when its Approve
+    will also allow that kind of step (its Approve carries ``ALLOW``): it
+    goes to the owner, with room on the allowed list. As the web cards
+    say it, so a tap here never teaches it without saying so. Never raises."""
+    line = _learns_text(instance, payload)
+    if line is None:
+        return None
+    try:
+        from openexecutive.orchestrator import take_the_lead
+
+        return line if take_the_lead.room_for(str(payload["allow"]["key"])) else None
+    except Exception:
+        return None
+
+
+def _learns_text(instance: Any, payload: dict[str, Any]) -> str | None:
+    """``_learns_line``'s words whether or not the list has room: an In
+    training card with a grant, waiting on the owner. Never raises."""
+    if getattr(instance, "decision_class", None) != "take_the_lead_action" or not isinstance(payload, dict):
+        return None
+    try:
+        from openexecutive.orchestrator import take_the_lead
+        from openexecutive.people.store import find_principal_person
+
+        grant = payload.get("allow")
+        if payload.get("kind") != take_the_lead.TRAINING or not isinstance(grant, dict) or not grant.get("key"):
+            return None
+        principal = find_principal_person()
+        if principal is None or principal.id != instance.approver_person_id:
+            return None
+        label = str(grant.get("label") or "this")
+        if len(label) > LEARNS_LABEL_MAX:
+            label = label[: LEARNS_LABEL_MAX - 1].rstrip() + "…"
+        return f"{LEARNS} {label}."
+    except Exception:
+        return None
+
+
+def _payload_of(instance: Any) -> dict[str, Any]:
+    try:
+        payload = json.loads(instance.proposed_payload_json or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+# How an Executive In training card's last line opens (``_learns_line``).
+LEARNS = "Approving lets me do this on my own from now on:"
+# The line goes on after the CARD_MAX cut, so it is kept short enough that a
+# card never runs past what the chat apps show (Discord: 1900 characters).
+LEARNS_LABEL_MAX = 45
 
 
 # A button's label is cut to this (Slack's limit for a button's text).
@@ -400,7 +465,7 @@ def card_options(decision_id: int, shown: str) -> tuple[tuple[str, str], ...]:
     instance = get_decision_instance(decision_id)
     kind = instance.decision_class if instance is not None else ""
     label = _APPROVE_LABEL.get(kind, card_details.YES)
-    if instance is not None and kind in ("take_the_lead_action", "department_action"):
+    if instance is not None and kind in HELD_STEP_CLASSES:
         # The step's own verb, as on the app's card ("Send", "Call").
         try:
             payload = json.loads(instance.proposed_payload_json or "{}")
@@ -428,8 +493,13 @@ def card_options(decision_id: int, shown: str) -> tuple[tuple[str, str], ...]:
         # A follow-up goes from them alone, as on the app's card.
         if card_payload(instance).get("source") != "follow_up":
             other = (me if from_executive else executive, SWITCH)
-    options = [(label, APPROVE)]
-    if instance is not None and allow_label(instance):
+    # The Executive's In training card asks once: when it says its Approve
+    # allows the kind (``_learns_line``), that Approve carries ALLOW, so a tap
+    # teaches only from a card that said so. No second button.
+    line = _learns_line(instance, _payload_of(instance)) if instance is not None else None
+    learns = bool(line) and shown.endswith(f"\n\n{line}")
+    options = [(label, ALLOW if learns else APPROVE)]
+    if instance is not None and kind != "take_the_lead_action" and allow_label(instance):
         options.append((f"{label}, and do this on its own next time", ALLOW))
     if other is not None:
         options.append(other)
@@ -566,6 +636,11 @@ async def tap(tapped: Choice, person: Any) -> Tapped:
         # It showed the card as it was read.
         shown_at=read_at if shown else None, shown=tapped.version if shown else None,
     )
+    if choice != SKIP and await asyncio.to_thread(_waits, decision_id):
+        # Approved, but the step went nowhere and the card waits again
+        # (``decisions._back_on_card``): shown again with its buttons, so
+        # it can be tried again or skipped right here.
+        return await asyncio.to_thread(_shown_again, decision_id, line)
     return Tapped(line)
 
 
@@ -596,7 +671,7 @@ def _look(tapped: Choice, person: Any) -> tuple[Tapped | None, bool, bool | None
 
 # Under a card that takes words, where a chat app shows it: how to say them.
 TELL_ME = "Or tell me what to change: reply to this card."
-_TALKS = frozenset({"delegation_reply", "take_the_lead_action", "department_action"})
+_TALKS = frozenset({"delegation_reply", *HELD_STEP_CLASSES})
 
 
 def takes_words(decision_id: int) -> bool:
@@ -908,11 +983,16 @@ def shown_at(decision_id: int, db_path: Path | None = None) -> str:
     """When card ``decision_id`` was posted to its person's chat app (an ISO
     time), so a tap on it is checked against what it showed
     (``card_drafts.asks_again``). "" when it wasn't, or can't be read."""
+    from openexecutive.scheduler.notices import DEVICES
+
     try:
         conn = _connect(db_path)
         try:
             row = conn.execute(
-                "SELECT pushed_at FROM chat_card_pushes WHERE decision_id = ? AND state = 'sent'", (decision_id,),
+                # A card only shown on their phone or browser was never
+                # posted to the chat app: no copy there to check a tap against.
+                "SELECT pushed_at FROM chat_card_pushes WHERE decision_id = ? AND state = 'sent' AND channel != ?",
+                (decision_id, DEVICES),
             ).fetchone()
         finally:
             conn.close()
@@ -1002,6 +1082,7 @@ async def push_waiting(now: datetime | None = None, *, db_path: Path | None = No
     from openexecutive.audit import log_event
     from openexecutive.people.channel import is_within_availability
     from openexecutive.people.store import find_principal_person, get_person
+    from openexecutive.scheduler import notices
 
     now = now or datetime.now(UTC)
     sent = 0
@@ -1025,10 +1106,20 @@ async def push_waiting(now: datetime | None = None, *, db_path: Path | None = No
         if channel is None or not is_within_availability(person, now=now, quiet_hours=True):
             continue
         text = card_text(card.id)
-        if not text or not _mark_pushed(card.id, person.id, channel, now, db_path):
+        if not text:
+            continue
+        note = card_notice(card.id, text)
+        if await notices.reached(person, note):
+            # Their phone or browser already showed it: one copy. Marked, so
+            # it isn't looked at again.
+            if _mark_pushed(card.id, person.id, notices.DEVICES, now, db_path):
+                _settle(card.id, True, db_path)
+            continue
+        if not _mark_pushed(card.id, person.id, channel, now, db_path):
             continue
         try:
-            await _send(channel, person, card.id, text, card_options(card.id, text))
+            shown = await _opened(person, note, text)
+            await _send(channel, person, card.id, shown, card_options(card.id, text))
         except Exception:
             logger.warning("channel_cards: couldn't send card %d to %s", card.id, channel, exc_info=True)
             _settle(card.id, False, db_path)
@@ -1045,6 +1136,32 @@ async def push_waiting(now: datetime | None = None, *, db_path: Path | None = No
         except Exception:
             logger.warning("channel_cards: couldn't audit card %d", card.id, exc_info=True)
     return sent
+
+
+# The longest message a card may go as: the smallest a chat app sends a
+# card whole (Discord cuts a card at 1900, discord_bot._MAX_CARD_TEXT). A
+# card whose opening line would push it past this goes without the line.
+MESSAGE_MAX = 1900
+
+
+def card_notice(decision_id: int, text: str) -> Any:
+    """A card as ``scheduler.notices`` takes it: its heading and first line
+    are the facts, the card itself goes under the line."""
+    from openexecutive.scheduler import notices
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    title = lines[0] if lines else ""
+    body = next((line for line in lines[1:] if line not in _PARTS), "")
+    return notices.Notice(notices.CARD, title, body, detail=text, ref={"decision_id": decision_id})
+
+
+async def _opened(person: Any, note: Any, text: str) -> str:
+    """The card's message, opened with its line (``scheduler.notices``),
+    or the card alone when that would make it too long."""
+    from openexecutive.scheduler import notices
+
+    _, shown = await notices.words(person, note)
+    return shown if len(shown) <= MESSAGE_MAX else text
 
 
 def _settle(decision_id: int, sent: bool, db_path: Path | None) -> None:

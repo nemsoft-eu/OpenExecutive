@@ -908,7 +908,6 @@ def _poller_turn(
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile",
               return_value=company_profile.CompanyProfile()),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch.object(poller, "get_settings", return_value=settings),
     ):
         asyncio.run(poller._run_executive(
@@ -1955,7 +1954,6 @@ def test_a_private_turn_writes_nothing_to_peer_or_department_memory(
                         lambda text, *_a, **_k: person_syncs.append(text))
     monkeypatch.setattr(executive_module, "_sync_consulted_departments_to_honcho",
                         lambda _c, text, *_a, **_k: dept_syncs.append(text))
-    monkeypatch.setattr("openexecutive.memory.episodic.schedule_extraction", lambda *_a, **_k: None)
     monkeypatch.setattr("openexecutive.attunement.open_loops.schedule_open_loop_pass",
                         lambda *_a, **_k: None)
     session = Session(session_id="email:t1", caller_person_id=roster.principal,

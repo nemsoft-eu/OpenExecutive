@@ -92,7 +92,7 @@ export interface ChatDraftState {
 // `FALLBACK_LABEL` in orchestrator/activity_labels.py: both mean "something is
 // running that we can't name". Nothing enforces that across the language
 // boundary, so change the two together.
-export const FALLBACK_ACTIVITY_LABEL = "Working…";
+export const FALLBACK_ACTIVITY_LABEL = "Thinking it through";
 
 export interface Activity {
   type: "activity";
@@ -112,6 +112,10 @@ export interface ChatChunk {
     // The reply is written again whole (a check found it said something
     // untrue): drop what streamed so far; the next chunks replace it.
     | "rewrite"
+    // Sent just before the `rewrite` of a reply the check sent round again:
+    // the page keeps the first reply up with a note, and puts the new one in
+    // place, its changes marked, when the turn ends.
+    | "second_look"
     | "done"
     | "error"
     | "thinking"
@@ -124,6 +128,8 @@ export interface ChatChunk {
   session_id?: string;
   // On `done`: row id of the persisted assistant reply, used to attach 👍/👎.
   message_id?: number;
+  // On `done`: the turn broke, and what was sent last is the reply kept.
+  failed?: boolean;
   message?: string;
   // committee fields (when type === "phase" or "committee_critique")
   phase?: CommitteePhase;
@@ -331,11 +337,19 @@ export interface StreamChatOptions {
   memoryText?: string;
   // A card under a reply in this chat that was tapped Approve: the server
   // approves it as its own button does, and this turn carries on from there
-  // (`input`: the card's changed fields). JSON route only.
-  approveCard?: { id: number; input?: Record<string, string> };
+  // (`input`: the card's changed fields; `allow`: an In training card's
+  // "on its own next time"). JSON route only.
+  approveCard?: { id: number; input?: Record<string, string>; allow?: boolean };
   // A new chat started inside one of the caller's focus areas: the server
   // files it there, so its first turn already reads the area.
   focusAreaId?: number;
+  // The caller tapped "Make it a focus area" on the offer under a reply
+  // (FocusOfferCard): this turn reads that topic so the Executive makes it
+  // one. JSON route only.
+  focusOfferTopicId?: number;
+  // The message is a button's words ("Go ahead"), not the person's own, so a
+  // chat started alongside never carries it as their ask. JSON route only.
+  tapped?: boolean;
   // Safety net only. The normal stop path leaves the stream open and lets the
   // server wind down and send `stopped` + `done`; this aborts the fetch
   // outright if that never arrives.
@@ -377,7 +391,10 @@ export async function* streamChat(
         memory_text: opts?.memoryText ?? undefined,
         approve_card: opts?.approveCard?.id ?? undefined,
         approve_input: opts?.approveCard?.input ?? undefined,
+        approve_allow: opts?.approveCard?.allow ? true : undefined,
         focus_area_id: opts?.focusAreaId ?? undefined,
+        focus_offer_topic_id: opts?.focusOfferTopicId ?? undefined,
+        tapped: opts?.tapped ? true : undefined,
       }),
       signal: opts?.signal,
     });
@@ -510,6 +527,19 @@ export async function stopChat(clientTurnId: string): Promise<boolean> {
   }
 }
 
+/** The person left the chat a turn of theirs is still answering, while the
+ * page keeps its stream: the reply that finishes stays new (the Chats badge).
+ * `away: false` when they came back to it before it finished. `keepalive`
+ * lets it go out while the page is leaving. Best effort. */
+export function leaveRunningChat(clientTurnId: string, away = true): void {
+  void fetch(`${API_BASE}/chat/away`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_turn_id: clientTurnId, away }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
 // Done or Stop on the chat's ask (lib/handOverAsk.ts). The turn waiting on it
 // carries on or stops; false when it had already finished.
 export async function answerHandOver(id: string, outcome: "done" | "stop"): Promise<boolean> {
@@ -522,6 +552,21 @@ export async function answerHandOver(id: string, outcome: "done" | "stop"): Prom
     return res.ok;
   } catch {
     return false;
+  }
+}
+
+// "Open it in my browser" on the chat's ask: the page handed over in the chat
+// (left where it is in their browser) brought up in front of them.
+export async function showHandOver(id: string): Promise<{ ok: boolean; error?: string }> {
+  const failed = { ok: false, error: "Your browser didn't answer. Open the page there to do it." };
+  try {
+    const res = await fetch(`${API_BASE}/browser/hand-over/${encodeURIComponent(id)}/show`, { method: "POST" });
+    if (res.status === 404) return { ok: false, error: "It isn't open in your browser right now." };
+    if (!res.ok) return failed;
+    const body = await res.json().catch(() => ({}));
+    return body.ok === true ? { ok: true } : { ok: false, error: typeof body.error === "string" ? body.error : failed.error };
+  } catch {
+    return failed;
   }
 }
 
@@ -826,6 +871,52 @@ export async function uploadDocument(
     throw new Error(detail || `Failed to upload ${file.name}`);
   }
   return res.json();
+}
+
+/** A file in a work folder (api/routes/work_folder.py). */
+export interface WorkFile {
+  name: string;
+  bytes: number;
+  made_at: string;
+  made_by: string;
+  made_in: string;
+  used_at: string | null;
+  used_by: string | null;
+  used_in: string | null;
+}
+
+export type WorkFolderScope = "yours" | "company";
+
+export async function listWorkFolder(): Promise<Record<WorkFolderScope, WorkFile[]>> {
+  const res = await fetch(`${API_BASE}/work-folder`);
+  if (!res.ok) throw new Error("Couldn't load the work folder");
+  return res.json();
+}
+
+export function workFileUrl(scope: WorkFolderScope, name: string): string {
+  return `${API_BASE}/work-folder/${scope}/${encodeURIComponent(name)}`;
+}
+
+export async function removeWorkFile(scope: WorkFolderScope, name: string): Promise<void> {
+  const res = await fetch(workFileUrl(scope, name), { method: "DELETE" });
+  if (!res.ok && res.status !== 404) throw new Error(`Couldn't remove ${name}`);
+}
+
+export async function addWorkFiles(files: File[], scope: WorkFolderScope = "yours"): Promise<string[]> {
+  const form = new FormData();
+  for (const f of files) form.append("files", f);
+  const res = await fetch(`${API_BASE}/work-folder/${scope}`, { method: "POST", body: form });
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const data = await res.json();
+      if (typeof data?.detail === "string") detail = data.detail;
+    } catch {
+      // not JSON
+    }
+    throw new Error(detail || "Couldn't add the files");
+  }
+  return (await res.json()).kept;
 }
 
 export interface CompanyDoc {
@@ -1225,76 +1316,6 @@ export async function peekExternalSource(
   return res.json();
 }
 
-export interface SkillMeta {
-  name: string;
-  category: string;
-  description: string;
-  when_to_use: string;
-  source: "builtin" | "company";
-  filename: string;
-  /** A company skill that replaces a built-in of the same name. */
-  customized: boolean;
-  /** A built-in hidden for this company (only listed with includeHidden). */
-  hidden: boolean;
-  /** Workflows whose steps follow this playbook (switched-off custom ones too). */
-  used_by: { name: string; title: string; is_custom: boolean }[];
-}
-
-export interface SkillDetail extends SkillMeta {
-  body: string;
-}
-
-export interface SkillInput {
-  name: string;
-  category: string;
-  description: string;
-  when_to_use: string;
-  body: string;
-}
-
-/** What DELETE did: removed, reverted a customization, or hid a built-in. */
-export type SkillDeleteOutcome = "deleted" | "reverted" | "hidden";
-
-async function skillError(res: Response, fallback: string): Promise<Error> {
-  const err = await res.json().catch(() => ({}));
-  const detail = (err as { detail?: unknown }).detail;
-  return new Error(typeof detail === "string" ? detail : fallback);
-}
-
-export async function listSkills(includeHidden = false): Promise<SkillMeta[]> {
-  const qs = includeHidden ? "?include_hidden=true" : "";
-  const res = await fetch(`${API_BASE}/skills${qs}`);
-  if (!res.ok) throw new Error("Failed to list playbooks");
-  const data = await res.json();
-  return data.skills;
-}
-
-export async function getSkill(name: string): Promise<SkillDetail> {
-  const res = await fetch(`${API_BASE}/skills/${encodeURIComponent(name)}`);
-  if (!res.ok) throw await skillError(res, "Failed to load playbook");
-  return res.json();
-}
-
-/** Full replace. On a built-in this saves a customized copy. */
-export async function updateSkill(input: SkillInput): Promise<SkillDetail> {
-  const res = await fetch(`${API_BASE}/skills/${encodeURIComponent(input.name)}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  if (!res.ok) throw await skillError(res, "Failed to save playbook");
-  return res.json();
-}
-
-export async function deleteSkill(name: string): Promise<SkillDeleteOutcome> {
-  const res = await fetch(`${API_BASE}/skills/${encodeURIComponent(name)}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) throw await skillError(res, "Failed to delete playbook");
-  const data = (await res.json()) as { outcome: SkillDeleteOutcome };
-  return data.outcome;
-}
-
 export interface SessionSummary {
   session_id: string;
   title: string;
@@ -1325,6 +1346,8 @@ export interface SessionSummary {
   /** Read by id: where this chat came from, and where its messages went. */
   carried_from?: CarriedFrom;
   moved_out?: MovedOut[];
+  /** Read by id only: the chat this one was started alongside. */
+  alongside_of?: AlongsideOf;
 }
 
 /** One of the caller's chat topics (the Topic view on Chats). */
@@ -1470,6 +1493,29 @@ export async function getUnreadChats(): Promise<number> {
 /** Fired after a chat is opened, so the Chats badge reads again now. */
 export const CHATS_READ_EVENT = "oe:chats-read";
 
+/** One of the person's chats on Working now: `working` (`doing` is its
+ *  latest step), `waiting` (it starts when one of theirs finishes),
+ *  `needs_you` (it left them `cards` to answer) or `done` (not opened yet). */
+export interface WorkingChat {
+  session_id: string;
+  title: string;
+  state: "working" | "waiting" | "needs_you" | "done";
+  doing?: string;
+  cards?: number;
+  updated_at?: string;
+}
+
+/** The person's Working now list (GET /sessions/working). */
+export async function getWorkingNow(): Promise<WorkingChat[]> {
+  const res = await fetch(`${API_BASE}/sessions/working`);
+  if (!res.ok) throw new Error("Failed to load what is working");
+  const body = (await res.json()) as { chats?: WorkingChat[] };
+  return Array.isArray(body.chats) ? body.chats : [];
+}
+
+/** Fired when something starts alongside, so Working now reads again now. */
+export const WORKING_CHANGED_EVENT = "oe:working-changed";
+
 /** The caller's own chats whose title or messages contain `query`. */
 export async function searchSessions(query: string, signal?: AbortSignal): Promise<SessionSummary[]> {
   const res = await fetch(`${API_BASE}/sessions?q=${encodeURIComponent(query)}`, { signal });
@@ -1480,12 +1526,20 @@ export async function searchSessions(query: string, signal?: AbortSignal): Promi
 /** Ask the Executive in a chat answered on the server, to the end, whether or
  * not anyone stays to watch (POST /chat/background). `sessionId` carries on in
  * that chat of the caller's (an answer to what it asked); the chat it runs in
- * comes back. */
-export async function startBackgroundChat(message: string, sessionId?: string): Promise<string> {
+ * comes back, and `waits` when it waits for one of theirs to end (nothing to
+ * open yet). */
+export async function startBackgroundChat(
+  message: string,
+  sessionId?: string,
+  { alongsideOf }: { alongsideOf?: string } = {},
+): Promise<{ sessionId: string; waits: boolean }> {
+  const payload: Record<string, string> = { message };
+  if (sessionId) payload.session_id = sessionId;
+  else if (alongsideOf) payload.alongside_of = alongsideOf;
   const res = await fetch(`${API_BASE}/chat/background`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(sessionId ? { message, session_id: sessionId } : { message }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     let detail = "";
@@ -1499,7 +1553,7 @@ export async function startBackgroundChat(message: string, sessionId?: string): 
   }
   const body = await res.json();
   if (typeof body?.session_id !== "string") throw new Error("Couldn't start that. Try again.");
-  return body.session_id;
+  return { sessionId: body.session_id, waits: body.waits === true };
 }
 
 /** A chat's messages. Reading them marks the chat read for the caller (the
@@ -1610,6 +1664,11 @@ export interface LiveTurnSnapshot {
   content: string;
   reply: string;
   actions: ActionTaken[];
+  /** The reply is being written again: the next chunk replaces it. */
+  rewriting?: boolean;
+  /** The reply shown is being looked at again: it stays as it is, and the
+   * saved one (its changes marked) comes when the turn ends. */
+  second_look?: boolean;
 }
 
 /** What GET /sessions/{id}/live sends (`api/chat_live.py`). */
@@ -1624,6 +1683,7 @@ export type LiveChatEvent =
     }
   | { type: "chunk"; turn_key: string; content: string }
   | { type: "rewrite"; turn_key: string }
+  | { type: "second_look"; turn_key: string }
   | { type: "thinking"; turn_key: string }
   | { type: "activity"; turn_key: string; label: string }
   | ({ turn_key: string } & ActionTaken)
@@ -1719,6 +1779,50 @@ export async function getSuggestedPrompts(
   return res.json();
 }
 
+export interface FocusOffer {
+  topic_id: number;
+  name: string;
+  chats: number;
+  since: string;
+  reply_id: number;
+}
+
+/** The offer under the latest reply to make this chat's busy topic a focus
+ *  area (the owner's own chats only). Null when there is none or on a
+ *  non-OK response; rejects on abort. */
+export async function getFocusOffer(
+  sessionId: string,
+  replyId: number,
+  signal?: AbortSignal,
+): Promise<FocusOffer | null> {
+  const res = await fetch(
+    `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/focus-offer?reply_id=${replyId}`,
+    { signal },
+  );
+  if (!res.ok) return null;
+  const body = (await res.json()) as FocusOffer | null;
+  return body && typeof body.topic_id === "number" ? body : null;
+}
+
+/** The chat showed the offer: from now on it counts, and carrying on past
+ *  it ends it. */
+export async function seeFocusOffer(sessionId: string, topicId: number, replyId: number): Promise<void> {
+  await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/focus-offer/seen`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic_id: topicId, reply_id: replyId }),
+  });
+}
+
+/** "Not now": the offer on that topic doesn't come back. */
+export async function declineFocusOffer(sessionId: string, topicId: number): Promise<void> {
+  await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/focus-offer/not-now`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic_id: topicId }),
+  });
+}
+
 // One suggested next message for the chat composer, grounded in the tail of
 // the session. Resolves to null on any non-OK response — the composer then
 // keeps its static placeholder — but rejects on abort so callers can tell a
@@ -1750,6 +1854,9 @@ export interface ChatMessage {
   // `chat_messages.stopped`, so the marker survives a reload rather than
   // letting a truncated reply read as a complete one.
   stopped?: boolean;
+  // Assistant rows only: what the reply said before a second look wrote it
+  // again (`chat_messages.edited_from`). The chat marks the changes in it.
+  edited_from?: string;
   // Assistant rows only: what the reply looked at and which part of the
   // analysis it left out — from the stream's `sources` event, and persisted
   // to `chat_messages.sources` so a reloaded chat still shows it.
@@ -1797,6 +1904,10 @@ export interface Initiative {
   created_at: string;
   updated_at: string;
   summary: string;
+  // Only you read it: it came up in your own chat and isn't shared yet.
+  private?: boolean;
+  can_share?: boolean;
+  can_make_private?: boolean;
 }
 
 export interface Advice {
@@ -1881,8 +1992,6 @@ export interface StandingFactsPage {
   can_retire: boolean;
   /** The facts this caller may retire (a teammate: their own). */
   retirable_ids: number[];
-  /** The principal: approves teammates' proposals and sets who needs approval. */
-  can_review: boolean;
   /** Your own private decisions: you can share them with the team. */
   shareable_ids?: number[];
   /** Shared decisions you recorded: you can make them private again. */
@@ -1945,19 +2054,6 @@ export async function removeOwnDecision(id: number): Promise<void> {
   if (!res.ok) throw new Error("Failed to remove the decision");
 }
 
-export async function reviewStandingFact(
-  id: number,
-  decision: "approve" | "decline",
-): Promise<StandingFact> {
-  const res = await fetch(`${API_BASE}/memories/facts/${id}/${decision}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({}),
-  });
-  if (!res.ok) throw new Error(`Failed to ${decision} standing fact`);
-  return res.json();
-}
-
 export async function listInitiatives(): Promise<Initiative[]> {
   const res = await fetch(`${API_BASE}/memories/initiatives`);
   if (!res.ok) throw new Error("Failed to list initiatives");
@@ -1972,6 +2068,17 @@ export async function updateInitiative(id: number, patch: Partial<Omit<Initiativ
   });
   if (!res.ok) throw new Error("Failed to update initiative");
   return res.json();
+}
+
+// Share your own private initiative with the team, or make one you shared
+// private again.
+export async function shareInitiative(id: number, shared: boolean): Promise<void> {
+  const res = await fetch(`${API_BASE}/memories/initiatives/${id}/share`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ shared }),
+  });
+  if (!res.ok) throw new Error("Couldn't change who sees it");
 }
 
 export async function deleteInitiative(id: number): Promise<void> {
@@ -2361,6 +2468,8 @@ export interface InboxWatch {
   checking: boolean;
   // Also save each reply in your mailbox's Drafts (off: on its card alone).
   mailbox_drafts?: boolean;
+  // Also follow up on your own email nobody answered (off until you turn it on).
+  follow_ups?: boolean;
 }
 
 // Something Act as me learned, yours alone (DELETE /delegation/learned/{id}):
@@ -2899,15 +3008,6 @@ export async function getReflection(signal?: AbortSignal): Promise<ReflectionSta
 }
 
 /** `keepalive` lets the request finish while the page is closing. */
-export async function forgetReflectionMiss(id: number, opts: { keepalive?: boolean } = {}): Promise<void> {
-  const res = await fetch(`${API_BASE}/memories/reflection/misses/${id}`, {
-    method: "DELETE",
-    keepalive: opts.keepalive,
-  });
-  if (!res.ok) throw await delegationError(res, "Couldn't forget it.");
-}
-
-/** `keepalive` lets the request finish while the page is closing. */
 export async function forgetReflectionLesson(id: number, opts: { keepalive?: boolean } = {}): Promise<void> {
   const res = await fetch(`${API_BASE}/memories/reflection/lessons/${id}`, {
     method: "DELETE",
@@ -2928,7 +3028,7 @@ export async function setDelegationEnabled(enabled: boolean): Promise<Delegation
 }
 
 export async function setInboxWatch(
-  update: { enabled?: boolean; mailbox_drafts?: boolean },
+  update: { enabled?: boolean; mailbox_drafts?: boolean; follow_ups?: boolean },
 ): Promise<DelegationSettings> {
   const res = await fetch(`${API_BASE}/delegation/inbox`, {
     method: "PUT",
@@ -2936,6 +3036,55 @@ export async function setInboxWatch(
     body: JSON.stringify(update),
   });
   if (!res.ok) throw await delegationError(res, "Couldn't change Draft replies to your inbox.");
+  delegationChanged();
+  return res.json();
+}
+
+// Your mailboxes (Handled › Your email): your first one, then each you
+// added, each with its own name and Check for replies.
+export interface OwnMailbox {
+  id: string;
+  address: string;
+  provider: string;
+  name: string;
+  default: boolean;
+  first: boolean;
+  checking?: boolean;
+  status?: string | null;
+  status_message?: string | null;
+}
+
+export interface OwnMailboxes {
+  mailboxes: OwnMailbox[];
+  add_command: string;
+  outlook_add_command: string;
+}
+
+// null when the backend predates the list (404) or this viewer can't have it.
+export async function getMailboxes(signal?: AbortSignal): Promise<OwnMailboxes | null> {
+  const res = await fetch(`${API_BASE}/delegation/mailboxes`, { signal });
+  if (res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw await delegationError(res, "Couldn't load your mailboxes.");
+  return res.json();
+}
+
+export async function updateMailbox(
+  id: string,
+  update: { name?: string; default?: true; checking?: boolean },
+): Promise<OwnMailboxes> {
+  const res = await fetch(`${API_BASE}/delegation/mailboxes/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(update),
+  });
+  if (!res.ok) throw await delegationError(res, "Couldn't change that mailbox.");
+  delegationChanged();
+  return res.json();
+}
+
+export async function removeMailbox(id: string): Promise<OwnMailboxes> {
+  const res = await fetch(`${API_BASE}/delegation/mailboxes/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw await delegationError(res, "Couldn't remove that mailbox.");
   delegationChanged();
   return res.json();
 }
@@ -3552,10 +3701,6 @@ export interface WorkflowMeta {
   // Run by the system itself (scheduler, onboarding, reflection); the catalog
   // files these under "System".
   background?: boolean;
-  /** Playbooks (skills) this workflow's steps follow: its "How it's done". */
-  playbooks?: string[];
-  /** One field, one document drafted by following a playbook nothing else follows. */
-  quick?: boolean;
 }
 
 // ---- User-created (dynamic) workflows ----
@@ -3577,7 +3722,8 @@ export type DynamicStep =
       specialist: string;
       goal: string;
       rag_query?: string;
-      /** Name of a playbook (skill) the step follows. */
+      /** Only on a definition saved before playbooks were retired: kept as
+       * saved, and followed when it names a guide in the knowledge library. */
       playbook?: string;
     }
   | {
@@ -4098,6 +4244,10 @@ export interface ArtifactSummary {
   // app's address while it is shared.
   can_share?: boolean;
   share_path?: string | null;
+  // Shared with a person: on one shared with you, who shared it; on your
+  // own, who you shared it with.
+  shared_by?: string | null;
+  shared_with?: { person_id: number; name: string }[];
 }
 
 export type ArtifactFormat = "docx" | "html" | "link" | "markdown" | "xlsx";
@@ -4208,6 +4358,31 @@ export async function stopSharingArtifact(id: string): Promise<void> {
     method: "DELETE",
   });
   if (!res.ok) throw new Error("The link couldn't be stopped. Try again.");
+}
+
+// Share a document with someone on the team: it opens for them, read only.
+export async function shareArtifactWith(id: string, personId: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/artifacts/${encodeURIComponent(id)}/people`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ person_id: personId }),
+  });
+  if (!res.ok) {
+    const detail = await res.json().catch(() => null);
+    throw new Error(
+      typeof detail?.detail === "string" && res.status === 409
+        ? detail.detail
+        : "That couldn't be shared. Try again."
+    );
+  }
+}
+
+export async function stopSharingArtifactWith(id: string, personId: number): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/artifacts/${encodeURIComponent(id)}/people/${personId}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) throw new Error("That couldn't be stopped. Try again.");
 }
 
 // The full link to give someone, on this app's own address.
@@ -5213,6 +5388,8 @@ export interface DepartmentConfig {
   slack_channel_id: string | null;
   discord_channel_id: string | null;
   telegram_chat_id: string | null;
+  /** A topic of that group (forum groups): its posts go there instead of General. */
+  telegram_topic_id?: number | null;
   // A Google Chat space the Chat app is in ("spaces/…").
   google_chat_space?: string | null;
   // Named external entities this department wants monitored. The research
@@ -5283,6 +5460,8 @@ export interface DepartmentPatch {
   slack_channel_id?: string | null;
   discord_channel_id?: string | null;
   telegram_chat_id?: string | null;
+  /** A topic of that group (forum groups): its posts go there. */
+  telegram_topic_id?: number | null;
   google_chat_space?: string | null;
   watched_entities?: string[];
 }
@@ -7941,6 +8120,11 @@ export interface HeldCardTop {
   quick: boolean;
   // The yes button's words ("Send"), the same on a row as on the open card.
   yes: string;
+  // The card's choices spelled out: what yes does ("Email Leo Park") and
+  // what no means ("Don't email Leo Park"); the verb and "Skip" when the
+  // step has no short line.
+  yesLine: string;
+  noLine: string;
 }
 
 export function heldCardTop(raw: unknown): HeldCardTop | null {
@@ -7955,6 +8139,8 @@ export function heldCardTop(raw: unknown): HeldCardTop | null {
     says: String(t.says ?? ""),
     quick: t.quick === "yes",
     yes: yesWord(t.yes),
+    yesLine: String(t.yes_line ?? "") || yesWord(t.yes),
+    noLine: String(t.no_line ?? "") || "Skip",
   };
 }
 
@@ -7985,6 +8171,8 @@ export interface LeadCardPayload {
   offers: unknown;
   // What its yes button says ("Send", "Call", "Do it").
   yes: string;
+  // The step it holds ("send_text": a text card reads like a draft).
+  tool: string;
 }
 
 function saidInput(payload: { said_input?: unknown }): Record<string, string> {
@@ -8035,11 +8223,16 @@ export async function getLeadCard(id: number, signal?: AbortSignal): Promise<Lea
     reason: String(payload.reason ?? ""),
     kind: String(payload.kind ?? ""),
     fields: Array.isArray(payload.fields) ? payload.fields : [],
-    allow: payload.allow && typeof payload.allow.key === "string" ? payload.allow : undefined,
+    // Only when this reader's Approve would teach it (``may_allow``: the
+    // owner, provably, with room on the list), so the card never promises
+    // what the server won't learn.
+    allow:
+      payload.may_allow === true && payload.allow && typeof payload.allow.key === "string" ? payload.allow : undefined,
     said: saidInput(payload),
     mayChange: payload.may_change !== false,
     offers: payload.offers,
     yes: yesWord(payload.yes),
+    tool: String(payload.tool ?? ""),
   };
 }
 
@@ -8065,6 +8258,8 @@ export interface HeldActionPayload {
   offers: unknown;
   // What its yes button says ("Send", "Call", "Do it").
   yes: string;
+  // The step it holds ("send_text": a text card reads like a draft).
+  tool: string;
 }
 
 export async function getHeldAction(id: number, signal?: AbortSignal): Promise<HeldActionPayload> {
@@ -8087,6 +8282,7 @@ export async function getHeldAction(id: number, signal?: AbortSignal): Promise<H
     mayChange: payload.may_change !== false,
     offers: payload.offers,
     yes: yesWord(payload.yes),
+    tool: String(payload.tool ?? ""),
   };
 }
 
@@ -8106,6 +8302,23 @@ export async function sayOnStep(id: number, text: string, seen: Record<string, s
     body: JSON.stringify({ text, seen }),
   });
   if (!res.ok) throw await leadError(res, "Couldn't send that. Try again.");
+  return res.json();
+}
+
+// Put a held step's fields back as they read before the last change said on
+// its card (Undo): ``said`` by field, a field left out as it was filed.
+export async function putStepSaid(
+  id: number,
+  said: Record<string, string>,
+  // The card's `said` as the page last loaded it.
+  seen?: Record<string, string>,
+): Promise<StepSayResult> {
+  const res = await fetch(`${API_BASE}/decisions/${id}/said`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ said, seen }),
+  });
+  if (!res.ok) throw await leadError(res, "Couldn't undo that. Try again.");
   return res.json();
 }
 
@@ -8274,20 +8487,226 @@ export async function forgetWorkedOut(id: number): Promise<void> {
   if (!res.ok && res.status !== 404) throw new Error("Couldn't remove it.");
 }
 
+// ---------------------------------------------------------------------------
+// How I do things: the signed-in person's own learned skills
+// (/memories/skills, memory.learned_skills). Each person sees only theirs.
+// ---------------------------------------------------------------------------
+
+export interface LearnedSkillChange {
+  id: number;
+  at: string;
+  /** "executive" when it learned or updated it, "person" for their own edit. */
+  by: "executive" | "person";
+  note: string;
+  /** The change that made it: undoing it removes the skill. */
+  made: boolean;
+}
+
+export interface LearnedSkill {
+  id: number;
+  name: string;
+  when_to_use: string;
+  steps: string[];
+  watch_out: string[];
+  check: string;
+  private: boolean;
+  created_at: string;
+  updated_at: string;
+  uses: number;
+  last_used_at: string | null;
+  /** When I stopped using it (the jobs that followed it kept going wrong);
+   *  null while in use. */
+  retired_at?: string | null;
+  /** The code of the workbench job that did it last time; "" when none. */
+  job?: string;
+  /** How it got around the website it was done on: the address to start
+   *  at, what to click there, and whether the site asks them to sign in. */
+  route?: LearnedSkillRoute | null;
+  changes: LearnedSkillChange[];
+}
+
+export interface LearnedSkillRoute {
+  start: string;
+  clicks?: string[];
+  sign_in?: boolean;
+}
+
+export type LearnedSkillEdit = Partial<Pick<LearnedSkill, "name" | "when_to_use" | "steps" | "watch_out" | "check">> & {
+  /** Take the job that worked off it. */
+  drop_job?: boolean;
+  /** Take the website part off it. */
+  drop_route?: boolean;
+};
+
+async function learnedSkillError(res: Response, fallback: string): Promise<Error> {
+  const body = (await res.json().catch(() => null)) as { detail?: { message?: string } | string } | null;
+  const detail = body?.detail;
+  return new Error(typeof detail === "object" && detail?.message ? detail.message : fallback);
+}
+
+/** The caller's skills, most recently used first; null for someone with none
+ *  to keep (not signed in, or not on the People list). */
+export async function listLearnedSkills(): Promise<LearnedSkill[] | null> {
+  const res = await fetch(`${API_BASE}/memories/skills`);
+  if (res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw new Error("Couldn't load how I do things.");
+  return ((await res.json()) as { skills: LearnedSkill[] }).skills;
+}
+
+/** One skill with what changed in it, newest first. */
+export async function getLearnedSkill(id: number): Promise<LearnedSkill> {
+  const res = await fetch(`${API_BASE}/memories/skills/${id}`);
+  if (!res.ok) throw await learnedSkillError(res, "Couldn't load it.");
+  return res.json();
+}
+
+/** Save the person's edit. `expected`: the newest change the editor showed,
+ *  refused (409) when a newer one came in. */
+export async function editLearnedSkill(id: number, patch: LearnedSkillEdit, expected?: number): Promise<LearnedSkill> {
+  const query = expected === undefined ? "" : `?expected=${expected}`;
+  const res = await fetch(`${API_BASE}/memories/skills/${id}${query}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw await learnedSkillError(res, "Couldn't save that change.");
+  return res.json();
+}
+
+/** Put back what its latest change replaced; `removed` when that change made
+ *  it. With `changeId` (a chat's "Memory updated" chip), take back what that
+ *  chat did from that change on, refused when it has changed since. */
+export async function undoLearnedSkill(
+  id: number,
+  which: { changeId?: number; expected?: number } = {},
+): Promise<{ removed: boolean; skill: LearnedSkill | null }> {
+  // expected: the change shown as latest, so a newer one is never undone unseen.
+  const query =
+    which.changeId !== undefined ? `?change_id=${which.changeId}` : which.expected !== undefined ? `?expected=${which.expected}` : "";
+  const res = await fetch(`${API_BASE}/memories/skills/${id}/undo${query}`, { method: "POST" });
+  if (!res.ok) throw await learnedSkillError(res, "Couldn't undo it.");
+  return res.json();
+}
+
+/** Use a skill I stopped using again. */
+export async function bringBackLearnedSkill(id: number): Promise<LearnedSkill> {
+  const res = await fetch(`${API_BASE}/memories/skills/${id}/bring-back`, { method: "POST" });
+  if (!res.ok) throw await learnedSkillError(res, "Couldn't bring it back.");
+  return res.json();
+}
+
+export async function forgetLearnedSkill(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/memories/skills/${id}`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) throw new Error("Couldn't remove it.");
+}
+
+// ---------------------------------------------------------------------------
+// Topic pages: one page per topic the signed-in person works on with the
+// Executive (/memories/topics, memory.topics). Each person sees only theirs.
+// ---------------------------------------------------------------------------
+
+export interface TopicLine {
+  id: number;
+  section: "known" | "done";
+  text: string;
+  /** Where it came from: "You said it in a chat", "Worked out in a chat"… */
+  source: string;
+  at: string;
+  /** Kept from a chat that read their mailbox. */
+  private: boolean;
+  /** Kept while reading outside text (a site, someone else's mail). */
+  from_outside: boolean;
+  /** "executive" when it kept it, "person" once they reworded it. */
+  by: "executive" | "person";
+  new: boolean;
+}
+
+export type TopicKind = "you" | "person" | "company" | "project" | "errand";
+
+export interface TopicPage {
+  id: number;
+  title: string;
+  kind: TopicKind;
+  stands: string;
+  private: boolean;
+  /** Where it stands, or the title, came from something it read. */
+  stands_outside: boolean;
+  title_outside: boolean;
+  /** A project page marked finished, dropped or shelved: left out of the brief. */
+  finished: boolean;
+  /** The company's own page ("Our company"), read by everyone on the team. */
+  company: boolean;
+  /** Whether the person can change it: their own page, or the company's for whoever runs the company's memory. */
+  can_edit: boolean;
+  created_at: string;
+  updated_at: string;
+  known: TopicLine[];
+  done: TopicLine[];
+  new_lines: number;
+}
+
+/** The caller's pages, "You" first, then newest first; null for someone with
+ *  none to keep (not signed in, or not on the People list). */
+export async function listTopicPages(): Promise<TopicPage[] | null> {
+  const res = await fetch(`${API_BASE}/memories/topics`);
+  if (res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw new Error("Couldn't load your topics.");
+  return ((await res.json()) as { pages: TopicPage[] }).pages;
+}
+
+/** Rename a page or say where it stands, in their own words; on a project
+ *  page, `finished` marks it finished or puts it back in play. */
+export async function editTopicPage(
+  id: number,
+  patch: { title?: string; stands?: string; finished?: boolean },
+): Promise<TopicPage> {
+  const res = await fetch(`${API_BASE}/memories/topics/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw await learnedSkillError(res, "Couldn't save that change.");
+  return res.json();
+}
+
+export async function editTopicLine(pageId: number, lineId: number, text: string): Promise<TopicPage> {
+  const res = await fetch(`${API_BASE}/memories/topics/${pageId}/lines/${lineId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+  if (!res.ok) throw await learnedSkillError(res, "Couldn't save that change.");
+  return res.json();
+}
+
+export async function removeTopicLine(pageId: number, lineId: number): Promise<TopicPage> {
+  const res = await fetch(`${API_BASE}/memories/topics/${pageId}/lines/${lineId}`, { method: "DELETE" });
+  if (!res.ok) throw await learnedSkillError(res, "Couldn't remove it.");
+  return res.json();
+}
+
+export async function forgetTopicPage(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/memories/topics/${id}`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) throw new Error("Couldn't remove it.");
+}
+
 // --- What it remembered lately (memory.changes) ----------------------------
 // The chat's "Memory updated" chip and the Memory page's "New since your last
 // visit". Only the caller's own; null for someone with none to see.
 
 export interface MemoryChange {
-  kind: "fact" | "decision" | "worked_out" | "lesson" | "note";
+  kind: "fact" | "decision" | "worked_out" | "lesson" | "note" | "skill";
   id: number;
   title: string;
-  // Where a worked-out figure came from; "" for the other kinds.
+  // Where a worked-out figure came from; for a skill, "Saved how I did this"
+  // or "Updated how I do this"; "" for the other kinds.
   source: string;
   // "proposed" is a fact waiting for the owner's OK.
   status: "active" | "proposed";
   created_at: string;
   can_undo: boolean;
+  // For a skill: the change its Undo stands for.
+  change_id?: number | null;
 }
 
 export async function listMemoryChanges(since: string, sessionId?: string): Promise<MemoryChange[] | null> {
@@ -8312,6 +8731,9 @@ export async function undoMemoryChange(change: MemoryChange): Promise<void> {
       return forgetReflectionLesson(change.id);
     case "note":
       return forgetHistoryNote(change.id);
+    case "skill":
+      await undoLearnedSkill(change.id, { changeId: change.change_id ?? undefined });
+      return;
   }
 }
 
@@ -8373,6 +8795,13 @@ export async function getBrowserStarters(signal?: AbortSignal): Promise<string[]
 /** The chat this one was moved out of when the talk changed topic: its id
  *  and title (absent once deleted), the background carried over, and the
  *  move's id for Undo. */
+/** The chat a chat was started alongside (Start alongside), while that one
+ *  was still working; no id or title once it is deleted. */
+export interface AlongsideOf {
+  session_id?: string;
+  title?: string;
+}
+
 export interface CarriedFrom {
   move_id: number;
   session_id?: string;

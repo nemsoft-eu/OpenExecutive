@@ -337,7 +337,6 @@ def test_a_voice_note_reply_is_just_the_answer(monkeypatch: pytest.MonkeyPatch) 
         patch("openexecutive.people.store.find_principal_person", return_value=None),
         patch("openexecutive.alerts.pipeline.schedule_chat_message_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.memory.session_store.load_messages", return_value=[]),
         patch("openexecutive.memory.session_store.create_session"),
         patch("openexecutive.memory.session_store.save_message"),

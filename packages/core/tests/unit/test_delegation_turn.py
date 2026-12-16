@@ -80,7 +80,7 @@ def fresh_draft_counters() -> Iterator[None]:
 
 @pytest.fixture
 def hooks(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
-    seen: dict[str, list[Any]] = {"sync": [], "extraction_private": [], "open_loops": [], "style": []}
+    seen: dict[str, list[Any]] = {"sync": [], "open_loops_private": [], "open_loops": [], "style": []}
 
     async def no_prefetch(*_a: Any, **_kw: Any) -> str:
         return ""
@@ -90,16 +90,13 @@ def hooks(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
         "openexecutive.memory.honcho_client.sync_turn",
         lambda *a, **kw: seen["sync"].append(a),
     )
-    # The real should_extract: a web turn's own words pass it, and a turn that
-    # touched the mailbox hands it none.
-    monkeypatch.setattr(
-        "openexecutive.memory.episodic.schedule_extraction",
-        lambda *a, **kw: seen["extraction_private"].append(rows_private()),
-    )
-    monkeypatch.setattr(
-        "openexecutive.attunement.open_loops.schedule_open_loop_pass",
-        lambda *a, **kw: seen["open_loops"].append(a),
-    )
+    # A web turn's own words reach the open-loop pass; a turn that touched
+    # the mailbox hands it none.
+    def open_loops(*a: Any, **kw: Any) -> None:
+        seen["open_loops"].append(a)
+        seen["open_loops_private"].append(rows_private())
+
+    monkeypatch.setattr("openexecutive.attunement.open_loops.schedule_open_loop_pass", open_loops)
     monkeypatch.setattr(
         "openexecutive.attunement.style.schedule_style_pass",
         lambda *a, **kw: seen["style"].append(a),
@@ -153,12 +150,11 @@ def test_a_turn_that_drafted_stays_private_and_teaches_only_from_their_words(
     assert session.turn_delegation.touched_mail is True
     assert [r.private for r in _chat_turn_rows()] == [True]
     # Its reply quotes a draft built from other people's mail: peer memory
-    # gets only what they typed, never the reply; extraction, open loops and
-    # working style skip it.
+    # gets only what they typed, never the reply; open loops and working
+    # style skip it.
     assert len(hooks["sync"]) == 1
     words, reply = hooks["sync"][0][:2]
     assert words.strip() and reply == ""
-    assert hooks["extraction_private"] == []
     assert hooks["open_loops"] == [] and hooks["style"] == []
 
 
@@ -167,7 +163,7 @@ def test_a_turn_that_did_not_is_as_before(hooks: dict[str, list[Any]]) -> None:
     assert session.turn_delegation.touched_mail is False
     assert [r.private for r in _chat_turn_rows()] == [False]
     assert len(hooks["sync"]) == 1
-    assert hooks["extraction_private"] == [False]
+    assert hooks["open_loops_private"] == [False]
     assert len(hooks["open_loops"]) == 1 and len(hooks["style"]) == 1
 
 

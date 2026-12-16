@@ -1,4 +1,4 @@
-"""Verify the chat route runs retrieve, format_for_prompt, and the Honcho
+"""Verify the chat route runs retrieve and the Honcho
 prefetch concurrently — and that the resolved peer_memory_context is passed
 through to the Executive so the inner stream_chat skips its own prefetch.
 
@@ -109,8 +109,8 @@ def test_chat_route_passes_peer_memory_context_to_executive(
 def test_chat_route_runs_context_fetches_in_parallel(
     temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """retrieve, format_for_prompt, and honcho.prefetch must run concurrently.
-    Each is given a controlled 2.0s delay; total wall-clock should be ~2s
+    """retrieve and honcho.prefetch must run concurrently.
+    Each is given a controlled 3.0s delay; total wall-clock should be ~3s
     (parallel) not ~6s (serial). Bound at 5s — gives FastAPI/SSE/TestClient
     overhead room on loaded CI runners while still catching any serial
     regression by a clear margin (a serial run would blow past 5s by ~1s+)."""
@@ -119,25 +119,19 @@ def test_chat_route_runs_context_fetches_in_parallel(
     _install_capturing_executive(monkeypatch, {})
 
     from openexecutive.knowledge import retriever as retriever_mod
-    from openexecutive.memory import episodic as episodic_mod
     from openexecutive.memory import honcho_client as honcho_mod
 
-    SLEEP_S = 2.0
+    SLEEP_S = 3.0
 
     def slow_retrieve(**_: Any) -> str:
         time.sleep(SLEEP_S)
         return "rag"
-
-    def slow_format() -> str:
-        time.sleep(SLEEP_S)
-        return "episodic"
 
     async def slow_prefetch(*_a: Any, **_kw: Any) -> str:
         await asyncio.sleep(SLEEP_S)
         return "peer"
 
     monkeypatch.setattr(retriever_mod, "retrieve", slow_retrieve)
-    monkeypatch.setattr(episodic_mod, "format_for_prompt", slow_format)
     monkeypatch.setattr(honcho_mod, "prefetch", slow_prefetch)
 
     app = FastAPI()
@@ -150,7 +144,7 @@ def test_chat_route_runs_context_fetches_in_parallel(
     _ = resp.text
     elapsed = time.monotonic() - t0
 
-    # Serial would be ~6.0s; parallel ~2.0s. 5.0s ceiling absorbs CI-runner
+    # Serial would be ~6.0s; parallel ~3.0s. 5.0s ceiling absorbs CI-runner
     # overhead variance while still catching a serial regression (~6s) by ~1s.
     assert elapsed < 5.0, f"context fetches ran serially: {elapsed:.2f}s"
 

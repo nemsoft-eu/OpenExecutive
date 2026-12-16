@@ -149,7 +149,7 @@ function AsMeSide({ lead, setLead }: { lead: TakeTheLead; setLead: (next: TakeTh
         <div className="border-t border-line pt-5">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-subtle">Does on its own</h3>
           {learned.length === 0 ? (
-            <p className="mt-3 text-sm text-fg-muted">Nothing yet. Tick “Do this on its own next time” when you approve one.</p>
+            <p className="mt-3 text-sm text-fg-muted">Nothing yet. Each new kind of step asks you once; when you approve it, it does that kind on its own from then on.</p>
           ) : (
             <ul className="mt-3 flex flex-col divide-y divide-line">
               {learned.map((item) => {

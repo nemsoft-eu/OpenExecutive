@@ -678,9 +678,7 @@ def _reregister_surviving_user_knowledge(db_path: Path) -> int:
     registered = 0
     for md in sorted(BUILTIN_KNOWLEDGE_PATH.rglob("*.md")):
         rel = md.relative_to(BUILTIN_KNOWLEDGE_PATH).as_posix()
-        # Skills have separate management and are absent from the manifest by
-        # construction, so they must not be swept in here.
-        if rel.startswith("skills/") or rel in SHIPPED_BUILTIN_FILES:
+        if rel in SHIPPED_BUILTIN_FILES:
             continue
         content_type = (
             ContentType.FAILURE if rel.startswith("failures/") else ContentType.BUILTIN
@@ -784,29 +782,21 @@ async def reset_all_state(
 
         confluence_sync.reset_local_state(profile_path=settings.company_profile_path)
 
-        # 2b. Company-authored skills — delete the filesystem directory and
-        # the company-source rows from the shared `skills` ChromaDB
-        # collection. Built-in skills (source='builtin') are preserved so
-        # the box still has its default skill library after a reset.
-        from openexecutive.knowledge.skills_index import (
-            SKILLS_COLLECTION,
-            sync_builtin_skill_index,
-        )
+        # 2b. Playbooks a company wrote before they were retired, and the
+        # old search index of them.
+        from openexecutive.knowledge.retired_playbooks import OLD_COLLECTION
+
         company_skills_dir: Path = settings.company_profile_path.parent / "skills"
         if company_skills_dir.exists():
             shutil.rmtree(company_skills_dir)
+        store.drop_collection(OLD_COLLECTION)
         # Files people attached in chats (orchestrator/conversation_files.py)
         # and the scripts behind Python-job workflows (workflows/python_job.py):
-        # their rows go in the sweep below, so their files go too.
-        for files_dir in ("conversation_files", "python_jobs"):
+        # their rows go in the sweep below, so their files go too. The work
+        # folder (workflows/work_folder.py) is the company's and its people's
+        # own files, listed from disk, so it goes as well.
+        for files_dir in ("conversation_files", "python_jobs", "work_folder"):
             shutil.rmtree(settings.company_profile_path.parent / files_dir, ignore_errors=True)
-        store.delete_documents(
-            collection=SKILLS_COLLECTION,
-            where={"source": "company"},
-        )
-        # The wiped dir held the hidden list and any customizations, so every
-        # built-in is back in effect.
-        sync_builtin_skill_index(store)
 
         # 3. Every per-company table — chats, episodic memory, decisions,
         # tasks, alerts, watches, run/audit history, the derived caches,
@@ -1320,7 +1310,10 @@ def _dump_episodic_memory(memory_path: Path) -> dict[str, int]:
     )
 
     decisions = [d.model_dump(exclude={"id"}) for d in list_decisions()]
-    initiatives = [i.model_dump(exclude={"id"}) for i in list_initiatives()]
+    initiatives = [
+        i.model_dump(exclude={"id", "private_to_person_id", "shared_by_person_id"})
+        for i in list_initiatives()  # the team's: nobody's private ones go in a snapshot
+    ]
     advice = [a.model_dump(exclude={"id"}) for a in list_advice()]
 
     payload = {

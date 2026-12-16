@@ -223,7 +223,6 @@ def _run(raw: str, gateway: _Gateway, *, person: Any = None, contact: Any = None
             return_value=SimpleNamespace(is_empty=lambda: True),
         ),
         patch("openexecutive.knowledge.retriever.retrieve", new=lambda **_k: ""),
-        patch("openexecutive.memory.episodic.format_for_prompt", new=lambda: ""),
         patch("openexecutive.people.identity.resolve_email_sender", new=find_person),
         patch.object(
             poller,

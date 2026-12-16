@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Hold strong references to in-flight background tasks so GC cannot cancel them
-# mid-flight (mirrors memory.episodic._background_tasks).
+# mid-flight.
 _background_tasks: set[asyncio.Task[Any]] = set()
 
 # Simple rolling-window pacing of event evaluations (``_wait_for_slot``).
@@ -141,9 +141,7 @@ def _make_private(
     return tags, principal_id, f"private:{dedup_key}", persisted_only
 
 
-def _ground_decision(
-    decision: TriageDecision, event: AlertEvent, initiatives: list[Any],
-) -> TriageDecision:
+def _ground_decision(decision: TriageDecision, event: AlertEvent) -> TriageDecision:
     """``decision`` with any headline / body sentence / suggested action that
     names a person or figure absent from the event dropped (see
     ``briefing.grounding``). Unchanged when grounded, and on any error."""
@@ -160,7 +158,6 @@ def _ground_decision(
     )
     sources = (
         sources_from_text(event_text, "Event", "event")
-        + sources_from_text("\n".join(str(i) for i in initiatives), "Initiatives", "init")
         + profile_sources()
     )
     headline, body, action, changed = ground_alert_text(
@@ -197,9 +194,8 @@ def _label_team_raised(decision: TriageDecision, name: str) -> TriageDecision:
 
 async def _triage(event: AlertEvent, path: Path) -> TriageDecision:
     """The triage model's decision on ``event``, mute-checked and grounded
-    in what the event (or the profile, or the initiatives) supports."""
+    in what the event (or the profile) supports."""
     from openexecutive.agents.triage import TriageAgent
-    from openexecutive.memory.episodic import get_active_initiatives
 
     # Cheap pre-checks: load context for the triage prompt + post-decision mute.
     mutes = [m.pattern for m in store.list_mutes(db_path=path)]
@@ -215,17 +211,11 @@ async def _triage(event: AlertEvent, path: Path) -> TriageDecision:
         for a in store.recent_alerts(limit=20, db_path=path, exclude_source="artifact")
         if not is_one_persons(a)
     ]
-    try:
-        initiatives = get_active_initiatives()
-    except Exception:
-        initiatives = []
-
     agent = TriageAgent()
     decision = await agent.triage(
         event,
         recent_alerts=recent,
         mute_patterns=mutes,
-        active_initiatives=initiatives,
     )
 
     # Post-decision mute check: triage may have produced a tag we mute.
@@ -247,15 +237,14 @@ async def _triage(event: AlertEvent, path: Path) -> TriageDecision:
         return decision
 
     # Triage rewrote the event into a headline and body nobody reads before
-    # dispatch: keep only what the event itself (or the profile, or the
-    # initiatives triage was shown) supports.
-    return _ground_decision(decision, event, initiatives)
+    # dispatch: keep only what the event itself (or the profile) supports.
+    return _ground_decision(decision, event)
 
 
 def _as_written_decision(event: AlertEvent) -> TriageDecision:
     """A card for a message passed on to one person: its subject and body
     as written, with no model call. Triage would rewrite them with the
-    recent cards and initiatives in view, adding to the message things its
+    recent cards in view, adding to the message things its
     sender never asked to pass on. The same text to the same person again
     folds into their open card; to someone else it is a card of its own.
     Mute patterns don't apply: they silence topics triage tags, and this
@@ -472,7 +461,11 @@ async def evaluate_and_dispatch(
             # The card it joined may now show the newer subject: its title
             # line is written again, whether or not anyone is told.
             card_talk.fill_new(survivor.id, db_path=path)
-        notify = event.as_written or decision.severity.value in _REDISPATCH_SEVERITIES
+        # A workflow's later run on the card an earlier run made (an hourly
+        # check still blocked) shows it as new on Home without telling them
+        # again; one that asks something, or a grave one, is told.
+        quiet = survivor is not None and one_card.quiet(alert, survivor, db_path=path)
+        notify = (event.as_written and not quiet) or decision.severity.value in _REDISPATCH_SEVERITIES
         if not notify or survivor is None:
             return decision, alert_id
         alert = survivor
@@ -562,8 +555,8 @@ def schedule_evaluation(event: AlertEvent, *, then: AfterEvaluation | None = Non
     ``then`` hears how it ended, once: the decision and the card the event
     is on (None when none holds it, or when the evaluation itself failed).
 
-    Mirrors memory.episodic.schedule_extraction's GC-safe pattern, including
-    its audit-context snapshot: the triage model call happens in a task that
+    Holds a strong reference to the task so GC cannot cancel it, and
+    snapshots the audit context: the triage model call happens in a task that
     starts after the caller's ``with set_turn(...)`` has exited, so without
     carrying the ids explicitly every triage row records with
     ``session_id=NULL``. The thread branch needs it even more — a new thread
@@ -601,8 +594,8 @@ async def _evaluate_in_turn(
     never reads an event as on a card it never reached."""
     from openexecutive.audit.context import get_active_ids, set_turn
 
-    # Per-field fallback — see memory.episodic.extract_and_store for why a
-    # half-empty snapshot must not erase the ambient counterpart.
+    # Per-field fallback: a half-empty snapshot must not erase the ambient
+    # counterpart, so each id falls back to what is bound now on its own.
     ambient_session, ambient_turn = get_active_ids()
     effective_session = audit_session_id if audit_session_id is not None else ambient_session
     effective_turn = audit_turn_id if audit_turn_id is not None else ambient_turn

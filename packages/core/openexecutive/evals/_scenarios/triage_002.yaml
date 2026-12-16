@@ -19,10 +19,6 @@ event:
 context:
   recent_alerts: []
   muted_topics: []
-  active_initiatives:
-    - title: "Pricing v2 launch"
-      status: "active"
-      summary: "Roll out tiered pricing in Q3"
 expected_decision:
   alert: false
   severity: low

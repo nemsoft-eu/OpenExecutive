@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import Icon from "@/components/Icon";
+import MailboxesCard from "@/components/settings/MailboxesCard";
 import { Check, ReachCard, useReachSave } from "@/components/settings/ReachCard";
 import SettingsCard from "@/components/settings/SettingsCard";
 import { LearnedSection } from "@/components/settings/TrainingCard";
@@ -239,6 +240,7 @@ export default function ActAsMeCard({
             )
           }
         />
+        {connected && <MailboxesCard />}
         {texts}
 
         {settings.calendar && (
@@ -340,7 +342,8 @@ export function TeamSection({
 
 // Inside How far it goes as you, under Your inbox: how the inbox
 // watcher is doing, Check now (POST /delegation/inbox/check) and where its
-// replies are kept (PUT /delegation/inbox {mailbox_drafts}).
+// replies are kept (PUT /delegation/inbox {mailbox_drafts}), and whether it
+// follows up on your own unanswered email (PUT /delegation/inbox {follow_ups}).
 function InboxSection({
   inbox,
   mailbox,
@@ -358,11 +361,12 @@ function InboxSection({
 
   // Also keep each reply in their mailbox's Drafts (off: on its card alone).
   const inDrafts = !!inbox.mailbox_drafts;
-  const keepInDrafts = async (next: boolean) => {
+  const followsUp = !!inbox.follow_ups;
+  const save = async (update: { mailbox_drafts?: boolean; follow_ups?: boolean }) => {
     setBusy(true);
     setError(null);
     try {
-      onSettings(await setInboxWatch({ mailbox_drafts: next }));
+      onSettings(await setInboxWatch(update));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save the setting.");
     } finally {
@@ -402,7 +406,7 @@ function InboxSection({
             type="checkbox"
             checked={inDrafts}
             disabled={busy}
-            onChange={(e) => void keepInDrafts(e.target.checked)}
+            onChange={(e) => void save({ mailbox_drafts: e.target.checked })}
             className="mt-0.5 h-5 w-5 flex-shrink-0 accent-indigo-500"
           />
           <span>
@@ -411,6 +415,25 @@ function InboxSection({
               {inDrafts
                 ? `Each reply is in your ${mailbox} Drafts too, so you can open it there.`
                 : `Off: replies wait on their cards only, so your ${mailbox} Drafts stay clear.`}
+            </span>
+          </span>
+        </label>
+      )}
+      {on && (
+        <label className="mt-4 flex cursor-pointer items-start gap-3 border-t border-line pt-4">
+          <input
+            type="checkbox"
+            checked={followsUp}
+            disabled={busy}
+            onChange={(e) => void save({ follow_ups: e.target.checked })}
+            className="mt-0.5 h-5 w-5 flex-shrink-0 accent-indigo-500"
+          />
+          <span>
+            <span className="block text-[15px] font-semibold text-fg">Follow up on your email nobody answered</span>
+            <span className="mt-0.5 block text-sm text-fg-muted leading-snug">
+              {followsUp
+                ? "When an email of yours that asked something has no answer after 3 days, it writes one short follow-up as you. Your Approvals level says whether it goes or waits for you."
+                : "Off: it never writes follow-ups to people you emailed."}
             </span>
           </span>
         </label>

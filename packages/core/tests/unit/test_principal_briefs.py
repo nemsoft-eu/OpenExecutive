@@ -937,14 +937,21 @@ def test_a_private_brief_is_delivered_whole_but_kept_out_of_run_history(
         delivered.append(text)
         return runner.PrincipalDelivery(True, "discord_dm → 1", "delivered", "discord_dm")
 
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("openexecutive.people.registry.get_principal", lambda: SimpleNamespace(id=7))
     _run_brief(tmp_path, monkeypatch, workflow=_Private(), deliver=_deliver)
 
     assert seen_flag == [True]
     assert PRINCIPAL_DELIVERY.get() is False  # reset after the run
-    assert delivered == ["PRIVATE BRIEF"]
+    # Whole, under its opening line (scheduler.notices).
+    [sent] = delivered
+    assert sent.endswith("\n\nPRIVATE BRIEF") and sent.startswith("Your ")
     runs = wf_persistence.list_runs(workflow_name="morning_brief")
     stored = wf_persistence.get_run(runs[0]["run_id"])
     assert stored is not None and stored["artifact"] == wf_persistence.PRIVATE_RUN_ARTIFACT
+    # The principal's own copy, for their Documents page.
+    assert wf_persistence.private_artifact(runs[0]["run_id"], 7) == "PRIVATE BRIEF"
 
 
 # ---------------------------------------------------------------------------
@@ -1615,7 +1622,10 @@ def test_a_founder_added_while_the_brief_runs_does_not_get_the_private_one(
 
     principals = people_store.active_principals()
     assert [p.full_name for p in principals] == ["Founder 0", "Latecomer"]  # write landed
-    assert sends == [(principals[0].id, "PRIVATE BRIEF")]  # only the original
+    assert [pid for pid, _ in sends] == [principals[0].id]  # only the original
+    # Under the line every brief opens with (scheduler.notices.report).
+    assert sends[0][1].startswith("Your morning brief is ready.")
+    assert sends[0][1].endswith("\n\nPRIVATE BRIEF")
 
 
 def test_a_private_brief_is_withheld_when_its_subject_drifts_mid_run(

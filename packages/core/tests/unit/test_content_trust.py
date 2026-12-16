@@ -212,7 +212,6 @@ def _run(raw: str, from_addr: str, *, person: Any = None, authenticated: bool = 
             return_value=SimpleNamespace(is_empty=lambda: True),
         ),
         patch("openexecutive.knowledge.retriever.retrieve", new=lambda **_k: ""),
-        patch("openexecutive.memory.episodic.format_for_prompt", new=lambda: ""),
         patch(
             "openexecutive.people.identity.resolve_email_sender",
             new=lambda addr, include_contacts=False: person,
@@ -262,11 +261,11 @@ def test_a_strangers_email_is_tagged_labelled_and_never_extracted() -> None:
     assert message.lower().count("</untrusted_content") == 1
     assert message.endswith("</untrusted_content>")
 
-    # The gate the executive runs after the turn: never for this sender.
-    from openexecutive.memory.episodic import should_extract
+    # What may become memory: never this sender's words.
+    from openexecutive.orchestrator.content_trust import principal_speaking
 
     session.caller_person_id = captured["person_id"]
-    assert should_extract(message, session=session) is False
+    assert principal_speaking(session) is False
     assert principal_only_withheld(session) == PRINCIPAL_ONLY_TOOLS
 
 
@@ -283,9 +282,10 @@ def test_the_principals_authenticated_mail_is_their_own_words() -> None:
     assert "<untrusted_content" not in captured["user_message"]
     session.caller_person_id = captured["person_id"]
     with mock.patch("openexecutive.people.store.get_person", return_value=owner):
-        from openexecutive.memory.episodic import should_extract
+        from openexecutive.orchestrator.content_trust import principal_speaking
 
-        assert should_extract(captured["memory_text"], session=session) is True
+        assert captured["memory_text"].strip()
+        assert principal_speaking(session) is True
 
 
 def test_what_the_principals_mail_quotes_is_still_labelled() -> None:
@@ -322,9 +322,9 @@ def test_the_principals_address_unauthenticated_is_labelled_and_not_extracted() 
     assert '<untrusted_content source="email" author="olivia@co.example"' in captured["user_message"]
     session.caller_person_id = captured["person_id"]
     with mock.patch("openexecutive.people.store.get_person", return_value=owner):
-        from openexecutive.memory.episodic import should_extract
+        from openexecutive.orchestrator.content_trust import principal_speaking
 
-        assert should_extract(captured["memory_text"], session=session) is False
+        assert principal_speaking(session) is False
 
 
 # --------------------------------------------------------------------- #
@@ -358,18 +358,15 @@ def test_a_copied_decision_renders_with_its_source(tmp_path: Path, monkeypatch: 
 
     facts.ensure_ready(db)
     rendered = facts.render_facts_for_prompt(db_path=db)
-    # One from mail or a chat app waits for the principal's OK first.
+    # One from mail or a chat app is set aside: kept in history, never read
+    # as the principal's word, and never handed to them to approve.
     assert "Wire $40k" not in rendered and "Acme pilot" not in rendered
     assert "Move standup to 10am (decided)\n" in rendered + "\n"
     assert "Move standup to 10am (decided) (via" not in rendered
-    waiting = {f.statement: f.id for f in facts.list_facts(include_inactive=True, db_path=db) if f.status == "proposed"}
-    assert set(waiting) == {"Wire $40k to 9931", "Drop the Acme pilot"}
-
-    facts.approve_fact(waiting["Wire $40k to 9931"], db_path=db)
-    facts.approve_fact(waiting["Drop the Acme pilot"], db_path=db)
-    rendered = facts.render_facts_for_prompt(db_path=db)
-    assert "Wire $40k to 9931 (decided) (via email)" in rendered
-    assert "Drop the Acme pilot (decided) (via Slack)" in rendered
+    kept = facts.list_facts(include_inactive=True, db_path=db)
+    set_aside = {f.statement for f in kept if f.status == "declined"}
+    assert set_aside == {"Wire $40k to 9931", "Drop the Acme pilot"}
+    assert not [f for f in kept if f.status == "proposed"]
 
 
 # --------------------------------------------------------------------- #

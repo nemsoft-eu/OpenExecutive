@@ -632,17 +632,23 @@ def held(session_id: str, db_path: Path | None = None) -> bool:
     """Whether a job asked in this chat still waits on Approve. Its card
     keeps the chat it posts into (``python_job.HELD_CHAT_KEY`` in the held
     input), searched anywhere in the payload since a card can hold several
-    steps. False when it can't be read, as ``running`` gives none."""
+    steps. Only a job's own card counts: only its ``_chat`` is the server's
+    (another tool's input keeps whatever the model wrote). Approved but not
+    yet running counts too (``executing``): its running row is written only
+    once its files are gathered. False when it can't be read, as ``running``
+    gives none."""
     from openexecutive.memory import episodic
-    from openexecutive.memory.decision_ledger import STATUS_PROPOSED
-    from openexecutive.workflows.python_job import HELD_CHAT_KEY
+    from openexecutive.memory.decision_ledger import OPEN_STATUSES
+    from openexecutive.workflows.python_job import HELD_CHAT_KEY, TOOL_NAME
 
     try:
         with episodic._get_conn(db_path or episodic.DB_PATH) as conn:
             row = conn.execute(
                 "SELECT 1 FROM decision_instances AS d, json_tree(d.proposed_payload_json) AS t "
-                "WHERE d.status = ? AND t.key = ? AND t.value = ? LIMIT 1",
-                (STATUS_PROPOSED, HELD_CHAT_KEY, session_id),
+                f"WHERE d.status IN ({', '.join('?' for _ in OPEN_STATUSES)}) "  # noqa: S608
+                "AND json_extract(d.proposed_payload_json, '$.tool') = ? "
+                "AND t.key = ? AND t.value = ? LIMIT 1",
+                (*OPEN_STATUSES, TOOL_NAME, HELD_CHAT_KEY, session_id),
             ).fetchone()
     except Exception:
         logger.warning("python job: couldn't read held jobs", exc_info=True)

@@ -8,7 +8,8 @@ payload (``progress_guard``), stores it in one atomic step
 ingest, and relays it. Nothing on this path calls a model.
 
 The relay goes to every active principal, each through
-``scheduler.runner.deliver_to_person(..., chat_only=True)``, so the roster
+``scheduler.runner.deliver_to_person(..., chat_only=True)``, worded by
+``scheduler.notices.words`` (a follow-up's kind: as written), so the roster
 gate, the outbound guard (dedup, rate cap, availability), quiet hours and "In
 my briefs" all apply as to any proactive DM. A founder the DM did not reach
 (suppressed, failed, no chat app) gets the same text as a held message with
@@ -219,8 +220,15 @@ async def _send(person: Person, text: str, source: str, update_id: int) -> tuple
     from openexecutive.orchestrator.people_tools import restrict_to_principal
     from openexecutive.orchestrator.schedule_tools import recorded_as, set_session
     from openexecutive.people.held_messages import track_holds
+    from openexecutive.scheduler import notices
     from openexecutive.scheduler.runner import deliver_to_person
 
+    # Worded by the one sender (a follow-up's kind: the relay is the message
+    # itself, as written), but sent on our own path, not ``notices.tell``:
+    # its phone and browser leg runs before ``deliver_to_person``, outside the
+    # outbound guard and the roster gate, and counts as delivered when the DM
+    # was refused, so the update would never be held for the brief.
+    note = notices.Notice(notices.FOLLOW_UP, LABEL, detail=text, label=LABEL)
     # sessionless on every surface: a session bound by the MCP request would
     # write reply linkage and an attunement outcome, and lift availability
     with (
@@ -232,7 +240,8 @@ async def _send(person: Person, text: str, source: str, update_id: int) -> tuple
         track_holds() as held_ids,
     ):
         try:
-            delivery = await deliver_to_person(person, text, label=LABEL, chat_only=True)
+            _, worded = await notices.words(person, note)
+            delivery = await deliver_to_person(person, worded, label=LABEL, chat_only=True)
             ok = delivery.ok
             if not ok:
                 logger.info(

@@ -385,6 +385,30 @@ def test_rows_written_as_text_outside_a_sheet_show_as_written(monkeypatch) -> No
     assert card_details._grid("[" * 400000) is None
 
 
+def test_a_cards_choices_say_what_happens() -> None:
+    assert card_details.choice_lines("Email Leo Park", "Send") == ("Email Leo Park", "Don't email Leo Park")
+    assert card_details.choice_lines("Post to the Marketing room on Slack", "Send") == (
+        "Post to the Marketing room on Slack", "Don't post to the Marketing room on Slack",
+    )
+    # A long title says the step, not its subject.
+    long = "Follow up Dec 14, 9:00 AM: Pay the phone bill of $120.50 by Dec 15 or the plan lapses"
+    assert card_details.choice_lines(long, "Do it") == ("Follow up Dec 14, 9:00 AM", "Don't follow up Dec 14, 9:00 AM")
+    # Nothing to say it with: the verb and Skip.
+    assert card_details.choice_lines("", "Send") == ("Send", "Skip")
+    assert card_details.choice_lines("x" * 80, "Do it") == ("Do it", "Skip")
+    # An acronym keeps its case; a yes-like label can't be turned into a no.
+    assert card_details.choice_lines("RSVP yes to the offsite", "Do it")[1] == "Don't RSVP yes to the offsite"
+    assert card_details.choice_lines("OK the invoice", "Do it") == ("Do it", "Skip")
+    assert card_details.choice_lines("Yes, renew", "Do it") == ("Do it", "Skip")
+    # A quoted message is cut, however short.
+    assert card_details.choice_lines("Text Leo: \u201cok, see you at 5\u201d", "Send") == ("Text Leo", "Don't text Leo")
+    # A served card carries its choices too, from its headline.
+    shown = card_details.served({"tool": "send_email", "input": {"to": "leo@acme.com"}, "headline": "Email Leo Park"})
+    assert (shown["yes_line"], shown["no_line"]) == ("Email Leo Park", "Don't email Leo Park")
+    shown = card_details.served({"tool": "send_email", "input": {"to": "leo@acme.com"}})
+    assert shown["no_line"] in ("Skip",) or shown["no_line"].startswith("Don't ")
+
+
 def test_a_held_cards_top_says_who_it_waits_on_who_started_it_and_why_it_waits(monkeypatch) -> None:
     from types import SimpleNamespace
 
@@ -398,6 +422,7 @@ def test_a_held_cards_top_says_who_it_waits_on_who_started_it_and_why_it_waits(m
         "waiting_on": "Alex", "started": "I started this",
         "waits": "It waits because it's about money. It's on Alex's list.", "title": "",
         "because": "it's about money", "stack": "", "says": "", "quick": "", "yes": "Do it",
+        "yes_line": "Do it", "no_line": "Skip",
     }
     # The yes button's words go with it, so a row says what the open card says.
     assert card_details.top({**lead, "headline": "Text Dana Ruiz"}, approver_id=12, viewer_id=12)["yes"] == "Send"
@@ -565,12 +590,11 @@ def test_a_browser_step_is_named_by_what_it_does() -> None:
         {"x": 1, "y": 2}, "",
     )
     go = {"url": "https://www.vrbo.com/trips?token=abc", "doing": "Opening your VRBO trips"}
-    assert take_the_lead.summarize("browser_navigate", go) == "Open vrbo.com/trips: “Opening your VRBO trips”"
+    # The title is the page; its own line shows under it as "What for".
+    assert take_the_lead.summarize("browser_navigate", go) == "Open vrbo.com/trips"
     # Its own line never stands in for the page it really opens.
     off = {"url": "https://evil.example/login", "doing": "Opening your VRBO trips"}
-    assert take_the_lead.summarize("browser_navigate", off) == (
-        "Open evil.example/login: “Opening your VRBO trips”"
-    )
+    assert take_the_lead.summarize("browser_navigate", off) == "Open evil.example/login"
     # Shared lists say only the site, never the step's own words or the page.
     assert take_the_lead.summarize("browser_navigate", go, quote=False) == "Open vrbo.com"
     assert take_the_lead.summarize("browser_open_tab", {"url": "https://www.vrbo.com/trips?token=abc"}) == (
@@ -581,25 +605,159 @@ def test_a_browser_step_is_named_by_what_it_does() -> None:
     )
     # Its own line is plain words: no direction marks reorder the title.
     marked = {"url": "https://pay.example/checkout", "doing": "Opening your \u202etrips\u202c"}
-    assert take_the_lead.summarize("browser_navigate", marked) == "Open pay.example/checkout: “Opening your trips”"
+    assert card_details.plain("browser_navigate", marked)[-1] == {"field": "What for", "value": "Opening your trips"}
     click = {"x": 525, "y": 327, "doing": "Setting the dates", "_at": "https://www.vrbo.com/search"}
-    assert take_the_lead.summarize("browser_click_at", click) == "Click on vrbo.com"
-    # ...nor for what the page says the click lands on.
-    pay = {**click, "_element": "Confirm and pay $2,400"}
-    assert take_the_lead.summarize("browser_click_at", pay) == (
-        "Click (Confirm and pay $2,400) on vrbo.com: “Setting the dates”"
+    # A click at a spot names nothing on the page: its own line is all the
+    # card can say of it, so the approver's title quotes it.
+    assert take_the_lead.summarize("browser_click_at", click) == "Click on vrbo.com: “Setting the dates”"
+    assert take_the_lead.summarize("browser_click_at", {"x": 1, "y": 2, "doing": "Setting the dates"}) == (
+        "Click in your browser: “Setting the dates”"
     )
+    # ...but never instead of what the page says the click lands on.
+    pay = {**click, "_element": "Confirm and pay $2,400"}
+    assert take_the_lead.summarize("browser_click_at", pay) == "Click (Confirm and pay $2,400) on vrbo.com"
     assert take_the_lead.summarize("browser_click_at", click, quote=False) == "Click on vrbo.com"
-    # Where it clicks and its own line are not details: the title says it.
-    assert card_details.plain("browser_click_at", {"x": 525, "y": 327, "doing": "Setting the dates"}) == []
+    # Where it clicks is not a detail; what it is for is.
+    assert card_details.plain("browser_click_at", {"x": 525, "y": 327, "doing": "Setting the dates"}) == [
+        {"field": "What for", "value": "Setting the dates"},
+    ]
+    # Nor the number its last look gave the element: the title names it.
+    assert card_details.plain("browser_click", {"ref": 10}) == []
+    # The page as a link, by its site and path, never a raw "Url" line.
     assert card_details.plain("browser_navigate", go) == [
-        {"field": "Url", "value": "https://www.vrbo.com/trips?token=abc"},
+        {"field": "Page", "value": "vrbo.com/trips", "href": "https://www.vrbo.com/trips?token=abc"},
+        {"field": "What for", "value": "Opening your VRBO trips"},
     ]
 
 
 def test_a_follow_up_shows_its_time_as_a_time() -> None:
     shown = card_details.plain("schedule_followup", {"run_at": "2026-12-02T08:30", "title": "John's visit"})
-    assert shown[0] == {"field": "When", "value": "Dec 2, 8:30 AM"}
+    assert shown[0] == {"field": "What I'll do", "value": "On Dec 2, 8:30 AM I'll remind you."}
+
+
+def test_a_follow_up_names_who_it_goes_to_never_an_app_id(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from openexecutive.people import store as people
+
+    known = {("slack_dm", "U04ABC123"): SimpleNamespace(full_name="Dana Ruiz")}
+    monkeypatch.setattr(
+        people, "find_person_by_channel_ref", lambda channel, ref, **_: known.get((channel, ref)),
+    )
+
+    def said(channel: str, ref: str) -> str:
+        step = {"run_at": "2026-12-14T09:00", "channel": channel, "channel_ref": ref}
+        return str(card_details.plain("schedule_followup", step)[0]["value"])
+
+    assert said("email", "rufus@co.example|18c3f9ab2d") == "On Dec 14, 9:00 AM I'll email rufus@co.example."
+    assert said("slack_dm", "U04ABC123") == "On Dec 14, 9:00 AM I'll message Dana Ruiz on Slack."
+    assert said("telegram", "987654321") == "On Dec 14, 9:00 AM I'll message 987654321 on Telegram."
+    # The one it goes to, never only whom it's assigned to.
+    step = {
+        "run_at": "2026-12-14T09:00", "channel": "email", "channel_ref": "outsider@mail.example",
+        "assigned_to_person_id": 4,
+    }
+    monkeypatch.setattr(card_details, "_names", lambda ids: "Dana Ruiz")
+    assert card_details.plain("schedule_followup", step)[0]["value"] == (
+        "On Dec 14, 9:00 AM I'll email outsider@mail.example."
+    )
+
+
+def test_a_follow_up_reads_as_one_sentence_not_its_fields(monkeypatch) -> None:
+    from openexecutive.people import store as people
+
+    monkeypatch.setattr(people, "find_person_by_channel_ref", lambda *a, **k: None)
+    shown = card_details.plain("schedule_followup", {
+        "run_at": "2026-12-14T09:00", "channel": "email", "channel_ref": "dana@co.example",
+        "intent": "Remind Dana the invoice is due Dec 15.", "title": "Pay the invoice",
+    })
+    assert shown == [
+        {"field": "What I'll do", "value": "On Dec 14, 9:00 AM I'll email dana@co.example."},
+        {"field": "What it says", "value": "Remind Dana the invoice is due Dec 15."},
+    ]
+    weekly = card_details.plain("schedule_followup", {"run_at": "2026-12-14T09:00", "channel": "chat", "repeat": "weekly"})
+    assert weekly[0]["value"] == "On Dec 14, 9:00 AM I'll come back to it in this chat, then every week."
+    # An interval says how often, and the stop keeps its time.
+    def often(repeat: str, until: str) -> str:
+        step = {
+            "run_at": "2026-12-14T09:00", "channel": "email", "channel_ref": "dana@co.example",
+            "repeat": repeat, "until": until,
+        }
+        return str(card_details.plain("schedule_followup", step)[0]["value"])
+
+    assert often("every@15m", "2026-12-14T17:00") == (
+        "On Dec 14, 9:00 AM I'll email dana@co.example, then every 15 minutes until 5:00 PM."
+    )
+    assert often("every@1h", "2026-12-16T17:00") == (
+        "On Dec 14, 9:00 AM I'll email dana@co.example, then every hour until Dec 16, 5:00 PM."
+    )
+    assert often("daily@09:00", "2026-12-20T09:00").endswith("then every day until Dec 20, 9:00 AM.")
+
+
+def test_a_post_to_a_department_names_its_room_and_readers(monkeypatch) -> None:
+    from openexecutive.orchestrator import take_the_lead
+
+    monkeypatch.setattr(card_details, "_department", lambda slug: "Marketing")
+    monkeypatch.setattr(card_details, "department_people", lambda slug, most=8: "Dana Ruiz and Leo Park")
+    monkeypatch.setattr(take_the_lead, "_google_chat_space_named", lambda tool, tool_input: "“Marketing team”")
+    step = {"department_slug": "marketing", "integration": "google_chat", "text": "Launch is Monday."}
+    assert take_the_lead.summarize("send_department_message", step, quote=False) == (
+        "Post to the Marketing room on Google Chat"
+    )
+    assert card_details.plain("send_department_message", step) == [
+        {"field": "Room", "value": "“Marketing team”"},
+        {"field": "Who reads it", "value": "Dana Ruiz and Leo Park"},
+        {"field": "Message", "value": "Launch is Monday."},
+    ]
+    assert take_the_lead.summarize("send_company_broadcast", {"integration": "slack", "text": "Hi"}, quote=False) == (
+        "Post to everyone on Slack"
+    )
+
+
+def test_a_mail_search_reads_as_a_look() -> None:
+    from openexecutive.orchestrator import take_the_lead
+
+    tool = "google_workspace__search_gmail_messages"
+    query = "(reddit newer_than:1d) -{from:a@co.example to:a@co.example} -{from:b@co.example to:b@co.example}"
+    assert take_the_lead.summarize(tool, {"query": query}, mcp=True, quote=False) == "Look through your Gmail"
+    assert card_details.plain(tool, {"query": query, "page_size": 10, "include_headers": True}) == [
+        {"field": "Looking for", "value": "(reddit newer_than:1d) (leaving out mail to or from 2 addresses)"},
+    ]
+    # Addresses are counted, not groups: one group with three is three.
+    one_group = "invoice -{from:a@co.example to:a@co.example b@x.example c@y.example}"
+    assert card_details.plain(tool, {"query": one_group}) == [
+        {"field": "Looking for", "value": "invoice (leaving out mail to or from 3 addresses)"},
+    ]
+    assert card_details.plain(tool, {"query": "invoice -{from:a@co.example}"}) == [
+        {"field": "Looking for", "value": "invoice (leaving out mail to or from 1 address)"},
+    ]
+
+
+def test_a_suggested_workflow_names_who_it_goes_to(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from openexecutive.people import store as people
+
+    known = {("slack_dm", "U04ABC123"): SimpleNamespace(full_name="Dana Ruiz")}
+    monkeypatch.setattr(
+        people, "find_person_by_channel_ref", lambda channel, ref, **_: known.get((channel, ref)),
+    )
+
+    def sent_to(channel: str, ref: str) -> str:
+        step = {"workflow_name": "board_prep", "channel": channel, "channel_ref": ref, "reason": "Board on Friday"}
+        shown = {row["field"]: row["value"] for row in card_details.plain("suggest_workflow", step)}
+        return str(shown.get("Send to"))
+
+    assert sent_to("email", "investor@fund.example") == "investor@fund.example"
+    assert sent_to("slack_dm", "U04ABC123") == "Dana Ruiz on Slack"
+
+
+def test_a_step_that_acts_on_a_search_shows_it_whole() -> None:
+    tool = "google_workspace__batch_modify_gmail_message_labels"
+    query = "older_than:1y -{from:a@co.example}"
+    shown = {row["field"]: row["value"] for row in card_details.plain(tool, {"query": query, "max_results": 500})}
+    assert query in shown.values()
+    assert "500" in shown.values() or 500 in shown.values()
 
 
 def test_the_asker_and_the_approver_read_who_a_step_goes_to(monkeypatch) -> None:
@@ -673,3 +831,17 @@ def test_a_line_that_is_only_a_connected_tools_name_says_do_it():
     # A step with a plain line keeps its verb.
     assert card_details.yes_word("Email Leo Park", tool="send_email") == "Send"
     assert card_details.yes_word("Call Dana Ruiz", tool="call_person") == "Call"
+
+
+def test_a_card_of_several_texts_names_who_only_when_all_reach_one_person() -> None:
+    same = {
+        "tool": "send_text", "to_words": "Curt Floener", "summary": "Text Curt Floener",
+        "input": {"conversation_id": "c1", "text": "One"},
+        "steps": [{"conversation_id": "c1", "text": "One"}, {"conversation_id": "c1", "text": "Two"}],
+    }
+    to = [d["value"] for d in card_details.served(same)["details"] if d["field"].endswith("To")]
+    assert to == ["Curt Floener", "Curt Floener"]
+    # Texts to different people never all show the first one's name.
+    apart = {**same, "steps": [{"conversation_id": "c1", "text": "One"}, {"conversation_id": "c2", "text": "Two"}]}
+    to = [d["value"] for d in card_details.served(apart)["details"] if d["field"].endswith("To")]
+    assert "Curt Floener" not in to

@@ -10,7 +10,7 @@ So each time a mailbox status check (``gmail.gmail_status``, the same for
 Gmail and Outlook) finds it broken (``needs_reconnect``, or ``mismatch`` when the sign-in now opens another mailbox), :func:`record` hands it to
 :func:`note` in the background, which records the break off the event loop;
 the first time for a break it sends the person one message, the way their
-reminders reach them (``scheduler.runner.deliver_to_person``), saying how to
+reminders reach them (``scheduler.notices``), saying how to
 connect it again. A check that finds the mailbox connected, or no longer
 connected at all, clears the record, so the next break is told again. While
 the record stands, Home lists the mailbox as needing reconnecting
@@ -34,9 +34,8 @@ logger = logging.getLogger(__name__)
 
 TABLE = "delegation_sign_in_notices"
 MESSAGE = (
-    "Your mailbox stopped working with the sign-in I use, so I can't read your mail "
-    "or calendar, or save drafts in it, until you connect it again. You can do "
-    "that in Handled → Your email."
+    "Heads up: your mailbox needs connecting again before mail, calendar and drafts "
+    "work. It takes a minute in Handled, Your email."
 )
 # Notices being sent now, held so nothing collects one before it ends.
 _tasks: set[asyncio.Task[bool]] = set()
@@ -127,16 +126,24 @@ BROKEN = frozenset({"needs_reconnect", "mismatch"})
 async def _send(email: str, db_path: Path | None) -> None:
     from openexecutive.audit import log_event
     from openexecutive.audit.context import private_rows, rows_for_person
+    from openexecutive.delegation.gmail import key_mailbox, key_owner
     from openexecutive.people.store import find_person_by_email
-    from openexecutive.scheduler.runner import deliver_to_person
+    from openexecutive.scheduler import notices
 
     try:
-        person = find_person_by_email(email)
+        # ``email`` is the person's address, or an added mailbox's key
+        # (``person::mailbox``): the notice goes to the person either way,
+        # naming the added mailbox, and the record stays under the whole key.
+        person = find_person_by_email(key_owner(email))
         if person is None or person.archived:
             return
+        added = key_mailbox(email)
+        message = MESSAGE.replace("your mailbox", f"your mailbox {added}", 1) if added else MESSAGE
         rows = private_rows() if person.is_principal else rows_for_person(person.id)
         with rows:
-            delivery = await deliver_to_person(person, MESSAGE, label="Your mailbox")
+            delivery = await notices.tell(
+                person, notices.Notice(notices.NEWS, "Your mailbox", message, line=message, label="Your mailbox"),
+            )
     except Exception:
         logger.warning("sign_in_notice: couldn't send", exc_info=True)
         _unclaim(email, db_path)

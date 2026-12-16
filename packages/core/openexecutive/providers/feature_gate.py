@@ -205,6 +205,42 @@ def fit_claude_generation(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
 PDF_OMITTED_NOTE = "[PDF omitted: this model can't read PDF files]"
 
 
+PICTURE_OMITTED_NOTE = (
+    "[A picture was attached here, but this model can't see pictures. "
+    "Say so plainly and ask for the text it shows.]"
+)
+
+
+def pictures_as_notes(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """``kwargs`` with each picture in a user turn (a top-level ``image``
+    block: a photo or screenshot the person sent) swapped for a note, for a
+    model that can't see pictures: sent as it is, the backend would refuse
+    the whole request. Pictures inside tool results are gated by the
+    Executive (``tool_images``). Never mutates the input."""
+    messages = kwargs.get("messages")
+    if not isinstance(messages, list) or not any(
+        isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") == "image" for b in m["content"])
+        for m in messages
+    ):
+        return kwargs
+    out_messages: list[Any] = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(message, dict) and message.get("role") == "user" and isinstance(content, list):
+            message = {
+                **message,
+                "content": [
+                    {"type": "text", "text": PICTURE_OMITTED_NOTE}
+                    if isinstance(b, dict) and b.get("type") == "image"
+                    else b
+                    for b in content
+                ],
+            }
+        out_messages.append(message)
+    return {**kwargs, "messages": out_messages}
+
+
 def apply_feature_gates(spec: FeatureSpec, kwargs: dict[str, Any]) -> dict[str, Any]:
     """Return a new kwargs dict with unsupported features removed.
 

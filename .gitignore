@@ -92,3 +92,7 @@ scripts/setup-flyctl.sh
 scripts/seed-google-workspace.sh
 .github/workflows/deploy.yml
 .github/workflows/deploy-qa.yml
+
+# The outside-content check's list of our own words, built from the source
+# (orchestrator/own_words.py; the image build writes it).
+packages/core/openexecutive/orchestrator/own_words.json

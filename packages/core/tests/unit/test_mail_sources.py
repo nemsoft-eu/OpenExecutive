@@ -93,7 +93,6 @@ def turn(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr("openexecutive.people.store.find_principal_person", lambda: PEOPLE[OWNER])
     monkeypatch.setattr("openexecutive.orchestrator.executive.Executive", _Exec)
     monkeypatch.setattr("openexecutive.knowledge.retriever.retrieve", lambda **_k: "")
-    monkeypatch.setattr("openexecutive.memory.episodic.format_for_prompt", lambda: "")
     monkeypatch.setattr(
         "openexecutive.onboarding.profile_builder.load_or_create_profile", lambda: CompanyProfile()
     )

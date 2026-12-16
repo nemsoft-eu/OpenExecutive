@@ -200,23 +200,29 @@ def check_note(
     return NewNote(kind=str(kind), summary=summary, quote=quote, due_date=due)
 
 
-async def record(model: str, turn: str, *, system: str, actor: str) -> dict[str, Any]:
+async def record(
+    model: str, turn: str, *, system: str, actor: str, tool: dict[str, Any] | None = None,
+    max_tokens: int = _MAX_TOKENS,
+) -> dict[str, Any]:
     """One forced ``record_notes`` call with ``system`` as the whole prompt
-    (this one or ``history_chat``'s); its input, or {} when it made none."""
+    (this one or ``history_chat``'s) and ``tool`` (one named
+    ``record_notes``; this module's by default); its input, or {} when it
+    made none."""
     from openexecutive.audit.usage import log_model_usage
     from openexecutive.providers import get_provider
 
+    tool = tool or _RECORD_TOOL
     response = await get_provider(model).messages_create(
         model=model,
-        max_tokens=_MAX_TOKENS,
+        max_tokens=max_tokens,
         system=system,
-        tools=[_RECORD_TOOL],
-        tool_choice={"type": "tool", "name": _RECORD_TOOL["name"]},
+        tools=[tool],
+        tool_choice={"type": "tool", "name": tool["name"]},
         messages=[{"role": "user", "content": turn}],
     )
     log_model_usage(response, model=model, actor=actor)
     for block in response.content:
-        if getattr(block, "type", "") == "tool_use" and getattr(block, "name", "") == _RECORD_TOOL["name"]:
+        if getattr(block, "type", "") == "tool_use" and getattr(block, "name", "") == tool["name"]:
             return block.input if isinstance(block.input, dict) else {}
     return {}
 

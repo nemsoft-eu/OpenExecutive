@@ -243,9 +243,6 @@ def test_auto_execute_dispatches() -> None:
     ), patch(
         "openexecutive.knowledge.retriever.retrieve",
         return_value="",
-    ), patch(
-        "openexecutive.memory.episodic.format_for_prompt",
-        return_value="",
     ):
         asyncio.run(_execute_action(action, gateway=None))
 
@@ -474,9 +471,6 @@ def test_no_department_bypasses_gate() -> None:
         return_value=MagicMock(is_empty=lambda: True),
     ), patch(
         "openexecutive.knowledge.retriever.retrieve",
-        return_value="",
-    ), patch(
-        "openexecutive.memory.episodic.format_for_prompt",
         return_value="",
     ):
         asyncio.run(_execute_action(action, gateway=None))
@@ -773,9 +767,6 @@ def test_proactive_trigger_runs_as_an_unattended_session() -> None:
     ), patch(
         "openexecutive.knowledge.retriever.retrieve",
         return_value="",
-    ), patch(
-        "openexecutive.memory.episodic.format_for_prompt",
-        return_value="",
     ):
         asyncio.run(_execute_action(action, gateway=None))
 
@@ -821,9 +812,6 @@ def test_a_follow_up_a_team_person_set_runs_under_their_name(
     ), patch(
         "openexecutive.knowledge.retriever.retrieve",
         return_value="",
-    ), patch(
-        "openexecutive.memory.episodic.format_for_prompt",
-        return_value="",
     ):
         asyncio.run(_execute_action(action, gateway=None))
 
@@ -851,9 +839,6 @@ def _run_email_action_and_capture_prompt(provider: object) -> str:
         return_value=MagicMock(is_empty=lambda: True),
     ), patch(
         "openexecutive.knowledge.retriever.retrieve",
-        return_value="",
-    ), patch(
-        "openexecutive.memory.episodic.format_for_prompt",
         return_value="",
     ), patch(
         "openexecutive.integrations.workspace.registry.get_mail_provider",

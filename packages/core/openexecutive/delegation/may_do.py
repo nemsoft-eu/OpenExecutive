@@ -190,10 +190,16 @@ def as_you(person_id: int, *, can_have_it: bool, signing: bool, is_principal: bo
         "replies", "Replies to your email.",
         "When the email needs a simple answer and it's sure, to the people already on it.",
     ))
-    rows.append(mail_row(
-        "follow_ups", "Follow-ups when your email goes unanswered.",
-        "To the people it went to.",
-    ))
+    if watching and not inbox.get_watch(person_id).follow_ups:
+        rows.append(Row(
+            "follow_ups", "Follow-ups when your email goes unanswered.", "off", "Off",
+            "Follow up on your email nobody answered is off.", SETTING_ACT_AS_ME,
+        ))
+    else:
+        rows.append(mail_row(
+            "follow_ups", "Follow-ups when your email goes unanswered.",
+            "One to the people it went to, once per conversation.",
+        ))
     rows.append(mail_row(
         "invites", "Meeting invites.",
         "Accepted when nothing clashes"

@@ -289,3 +289,29 @@ def test_a_text_is_its_askers_alone_and_sent_as_them(team: tuple[Path, int, int]
         assert [i.summary for i in items] == [mine]
         assert today_route._sent_from(items[0]) == "your phone"
         assert theirs not in {i.summary for i in items}
+
+
+def test_a_private_initiative_stays_its_persons(team: tuple[Path, int, int]) -> None:
+    db, owner, mate = team
+    episodic.store_initiative("Team launch", "active", "the launch", db_path=db)
+    episodic.store_initiative(
+        "Project Falcon", "active", "quiet talks", db_path=db, private_to_person_id=mate,
+    )
+
+    assert {"Team launch", "Project Falcon"} <= _feed(mate)
+    assert "Team launch" in _feed(owner)
+    assert "Project Falcon" not in _feed(owner)
+    assert "Project Falcon" not in _feed(None)
+    assert "Project Falcon" not in _feed(None, everyone=True)
+
+
+def test_the_heartbeat_counts_no_private_initiative(team: tuple[Path, int, int]) -> None:
+    db, _owner, mate = team
+    today = datetime.now(UTC).date().isoformat()
+    episodic.store_initiative(
+        "Project Falcon", "active", "quiet talks", db_path=db, private_to_person_id=mate,
+    )
+    assert dict(episodic.count_activity_by_day(30, db_path=db)).get(today, 0) == 0
+
+    episodic.store_initiative("Team launch", "active", "the launch", db_path=db)
+    assert dict(episodic.count_activity_by_day(30, db_path=db)).get(today) == 1

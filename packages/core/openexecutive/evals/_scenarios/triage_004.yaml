@@ -16,10 +16,6 @@ context:
       dedup_key: "churn-bigcustomer-com"
       topic_tags: [customer, churn]
   muted_topics: []
-  active_initiatives:
-    - title: "Reduce churn"
-      status: "active"
-      summary: "Lower 6-month churn rate to <2%"
 expected_decision:
   alert: false
   severity: low

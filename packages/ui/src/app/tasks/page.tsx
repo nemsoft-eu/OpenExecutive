@@ -215,7 +215,8 @@ function TaskEditor({
 export default function TasksPage() {
   const [viewer, setViewer] = useState<PeopleViewer | null>(null);
   const [people, setPeople] = useState<Person[]>([]);
-  const [scope, setScope] = useState<"mine" | "everyone">("everyone");
+  // Opens on your own tasks; Everyone is one tap away in the same picker.
+  const [scope, setScope] = useState<"mine" | "everyone">("mine");
   const [personId, setPersonId] = useState<number | null>(null);
   const [state, setState] = useState<"open" | "done">("open");
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -236,10 +237,7 @@ export default function TasksPage() {
 
   useEffect(() => {
     getPeopleViewer()
-      .then((v) => {
-        setViewer(v);
-        if (!v.is_principal) setScope("mine");
-      })
+      .then(setViewer)
       .catch((e) => setError(e instanceof Error ? e.message : "Couldn't load"));
     listPeople()
       .then((all) => setPeople(all.filter((p) => p.kind === "team" && !p.archived)))

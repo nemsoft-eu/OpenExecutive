@@ -35,12 +35,14 @@ Routes:
                                     through its own route and its checks.
                                     Whether the inbox replies then go on
                                     their own is Approvals' (delegation.handle_it)
-  PUT    /delegation/inbox        — {enabled?, mailbox_drafts?}: "Draft
-                                    replies to my inbox"; turning it on needs
+  PUT    /delegation/inbox        — {enabled?, mailbox_drafts?, follow_ups?}:
+                                    "Draft replies to my inbox"; turning it on needs
                                     Act as me on and Gmail connected (409),
                                     and starts from now. mailbox_drafts: also
                                     save each reply in their Drafts (off by
-                                    default: on its card alone)
+                                    default: on its card alone). follow_ups:
+                                    also follow up on their own email nobody
+                                    answered (off by default)
   POST   /delegation/inbox/check  — check the inbox now (202; 409 when the
                                     switch is off or a check is running)
   GET    /delegation/replies      — the reply cards waiting for the caller
@@ -203,6 +205,8 @@ class InboxOut(BaseModel):
     checking: bool = False
     # Also save each reply in their mailbox's Drafts (off: on its card alone).
     mailbox_drafts: bool = False
+    # Also follow up on their own email nobody answered. Off until they turn it on.
+    follow_ups: bool = False
 
 
 class TeamMemberUse(BaseModel):
@@ -346,6 +350,8 @@ class InboxUpdate(BaseModel):
     enabled: bool | None = None
     # Also save each reply in the caller's mailbox's Drafts.
     mailbox_drafts: bool | None = None
+    # Also follow up on the caller's own email nobody answered.
+    follow_ups: bool | None = None
 
 
 class ReplyQuestionOut(BaseModel):
@@ -725,6 +731,7 @@ def _inbox_out(person_id: int) -> InboxOut:
         last_poll_at=watch.last_poll_at,
         checking=checking,
         mailbox_drafts=watch.mailbox_drafts,
+        follow_ups=watch.follow_ups,
     )
 
 
@@ -924,13 +931,13 @@ async def update_delegation(request: Request, body: DelegationUpdate) -> Delegat
     return await _state(person)
 
 
-async def _can_turn_on(person: Person, *, inbox: bool) -> None:
+async def _can_turn_on(person: Person, *, inbox: bool, mailbox: str | None = None) -> None:
     """Refuse turning As you (or, with ``inbox``, Draft replies to my inbox)
-    on when it couldn't work: their own mailbox isn't connected, or As you
-    is off."""
+    on when it couldn't work: their own mailbox (or the added ``mailbox``,
+    by its key) isn't connected, or As you is off."""
     if inbox and not is_enabled(_person_id(person)):
         raise _refuse(409, "act_as_me_off", "Turn As you on first.")
-    status = await gmail_status(person.email)
+    status = await gmail_status(mailbox or person.email)
     if status != "connected":
         raise _refuse(409, _BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
 
@@ -963,6 +970,17 @@ def _set_inbox(person_id: int, enabled: bool) -> None:
     )
 
 
+def _their_own_switch(request: Request, person: Person) -> None:
+    """Replies to a mailbox may go on their own under Approvals, so only the
+    person turns them on (a server without signed sign-ins sends nothing on
+    its own anyway: handle_it.signing_ok)."""
+    from openexecutive.delegation.gmail import normalize_email
+    from openexecutive.delegation.verified import NOT_YOURS, caller_refusal
+
+    if caller_refusal(api_caller.caller(request), normalize_email(person.email or "")) == NOT_YOURS:
+        raise _refuse(403, "not_yours", "Only you can turn on replies to your inbox.")
+
+
 # Checks started from the card, kept so they aren't collected mid-run.
 _CHECKS: set[asyncio.Task[Any]] = set()
 
@@ -972,20 +990,15 @@ _CHECKS: set[asyncio.Task[Any]] = set()
 async def update_delegation_inbox(request: Request, body: InboxUpdate) -> DelegationOut:
     person = _caller(request)
     person_id = _person_id(person)
-    if body.enabled is None and body.mailbox_drafts is None:
+    if body.enabled is None and body.mailbox_drafts is None and body.follow_ups is None:
         raise _refuse(422, "nothing_to_change", "Say what to change.")
     if body.enabled:
-        from openexecutive.delegation.gmail import normalize_email
-        from openexecutive.delegation.verified import NOT_YOURS, caller_refusal
-
-        # Its replies may go on their own under Approvals, so only the
-        # person turns it on (a server without signed sign-ins sends nothing
-        # on its own anyway: handle_it.signing_ok).
-        if caller_refusal(api_caller.caller(request), normalize_email(person.email or "")) == NOT_YOURS:
-            raise _refuse(403, "not_yours", "Only you can turn on replies to your inbox.")
+        _their_own_switch(request, person)
         await _can_turn_on(person, inbox=True)
     if body.mailbox_drafts is not None:
         _set_mailbox_drafts(person_id, body.mailbox_drafts)
+    if body.follow_ups is not None:
+        _set_follow_ups(person_id, body.follow_ups)
     if body.enabled is not None:
         _set_inbox(person_id, body.enabled)
     return await _state(person)
@@ -1003,6 +1016,21 @@ def _set_mailbox_drafts(person_id: int, on: bool) -> None:
         "delegation_inbox_changed",
         f"Also save replies in my Drafts turned {'on' if on else 'off'} by person {person_id}",
         {"person_id": person_id, "mailbox_drafts": on},
+    )
+
+
+def _set_follow_ups(person_id: int, on: bool) -> None:
+    """Whether it also follows up on the caller's own email nobody answered.
+    Cards already made stay as they are."""
+    from openexecutive.delegation import inbox
+
+    if inbox.get_watch(person_id).follow_ups == on:
+        return
+    inbox.set_follow_ups(person_id, on, updated_by=f"person:{person_id}")
+    _audit(
+        "delegation_inbox_changed",
+        f"Follow up on my unanswered email turned {'on' if on else 'off'} by person {person_id}",
+        {"person_id": person_id, "follow_ups": on},
     )
 
 
@@ -1613,6 +1641,144 @@ async def update_delegation_calendar(request: Request, body: CalendarUpdate) -> 
             raise _refuse(503, "calendar_error", "Couldn't reach your calendar just now. Try again in a moment.") from exc
     _set_calendar(person_id, body.enabled)
     return await _state(person)
+
+
+class MailboxOut(BaseModel):
+    """One of the caller's own mailboxes (``delegation.mailboxes``)."""
+
+    id: str
+    address: str
+    provider: str
+    name: str
+    default: bool
+    first: bool
+    # Check for replies: an added mailbox's own switch, and how its last
+    # check went (``inbox.STATUS_MESSAGES``); the first one's is Draft
+    # replies to my inbox (``DelegationOut``).
+    checking: bool = False
+    status: str | None = None
+    status_message: str | None = None
+
+
+class MailboxesOut(BaseModel):
+    mailboxes: list[MailboxOut]
+    # The command that adds another one (self-hosted; the person runs it).
+    add_command: str
+    outlook_add_command: str
+
+
+class MailboxUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=200)
+    # Only true: a brand-new email starts from this one. Another mailbox
+    # being made the default is how this one stops being it.
+    default: Literal[True] | None = None
+    # Check for replies in this mailbox: drafts replies to its mail the way
+    # Draft replies to my inbox does for the first one (which this turns).
+    checking: bool | None = None
+
+
+def _mailboxes_out(person: Person) -> MailboxesOut:
+    from openexecutive.delegation import mailboxes
+    from openexecutive.delegation.inbox import STATUS_MESSAGES as WATCH_MESSAGES
+
+    boxes = mailboxes.list_for(_person_id(person), person.email)
+    return MailboxesOut(
+        mailboxes=[
+            MailboxOut(
+                id=box.id, address=box.address, provider=box.provider,
+                name=box.name, default=box.default, first=box.first,
+                checking=box.checking, status=box.status,
+                status_message=WATCH_MESSAGES.get(box.status) if box.status else None,
+            )
+            for box in boxes
+        ],
+        add_command=f"{_connect_command(person.email)} --add",
+        outlook_add_command=f"{_outlook_connect_command(person.email)} --add",
+    )
+
+
+def _mailbox(person: Person, mailbox_id: str) -> Any:
+    from openexecutive.delegation import mailboxes
+
+    box = mailboxes.find(_person_id(person), person.email, mailbox_id)
+    if box is None:
+        raise _refuse(404, "mailbox_not_found", "That mailbox isn't on your list.")
+    return box
+
+
+@router.get("/delegation/mailboxes", response_model=MailboxesOut)
+async def get_delegation_mailboxes(request: Request) -> MailboxesOut:
+    """The caller's own mailboxes: their first one, then each they added."""
+    return _mailboxes_out(_caller(request))
+
+
+@router.patch("/delegation/mailboxes/{mailbox_id}", response_model=MailboxesOut)
+async def update_delegation_mailbox(request: Request, mailbox_id: str, body: MailboxUpdate) -> MailboxesOut:
+    """Rename one of the caller's mailboxes, start new emails from it, or
+    turn its Check for replies on or off."""
+    from openexecutive.delegation import mailboxes
+
+    person = _caller(request)
+    person_id = _person_id(person)
+    box = _mailbox(person, mailbox_id)
+    if body.checking:
+        _their_own_switch(request, person)
+        await _can_turn_on(person, inbox=True, mailbox=box.key)
+    if body.checking is not None and box.first:
+        _set_inbox(person_id, body.checking)
+    elif body.checking is not None and body.checking != box.checking:
+        mailboxes.set_checking(person_id, box.address, body.checking)
+        _audit(
+            "delegation_mailbox_checking_changed",
+            f"Check for replies turned {'on' if body.checking else 'off'} for one of person {person_id}'s mailboxes",
+            {"person_id": person_id, "mailbox_id": box.id, "enabled": body.checking},
+        )
+    if body.name is not None:
+        try:
+            mailboxes.rename(person_id, box.address, body.name)
+        except ValueError as exc:
+            raise _refuse(422, "bad_name", str(exc)) from exc
+    if body.default:
+        mailboxes.make_default(person_id, box.address)
+    if body.name is not None or body.default:
+        _audit(
+            "delegation_mailbox_changed",
+            f"Person {person_id} changed one of their mailboxes",
+            {"person_id": person_id, "mailbox_id": box.id, "renamed": body.name is not None,
+             "default": bool(body.default)},
+        )
+    return _mailboxes_out(person)
+
+
+@router.delete("/delegation/mailboxes/{mailbox_id}", response_model=MailboxesOut)
+async def delete_delegation_mailbox(request: Request, mailbox_id: str) -> MailboxesOut:
+    """Take one of the caller's mailboxes off their list: its sign-in is
+    deleted, so the Executive no longer reaches it."""
+    from openexecutive.delegation import mailboxes
+
+    person = _caller(request)
+    person_id = _person_id(person)
+    box = _mailbox(person, mailbox_id)
+    try:
+        mailboxes.remove(person_id, box)
+    except OSError as exc:
+        logger.warning("delegation: couldn't remove mailbox %s for person %s", box.id, person_id, exc_info=True)
+        raise _refuse(503, "mailbox_remove_failed", "Couldn't remove that mailbox just now. Try again.") from exc
+    if not box.first:
+        from openexecutive.delegation import inbox
+
+        try:
+            inbox.close_mailbox_cards(person, box.key)
+        except Exception:
+            logger.warning("delegation: couldn't close a removed mailbox's cards", exc_info=True)
+    _audit(
+        "delegation_mailbox_removed",
+        f"Person {person_id} removed one of their mailboxes",
+        {"person_id": person_id, "mailbox_id": box.id},
+    )
+    return _mailboxes_out(person)
 
 
 @router.put("/delegation/disclosure", response_model=DelegationOut)

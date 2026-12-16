@@ -103,27 +103,14 @@ def test_state_hash_moves_only_for_decisions_that_name_known_entities(
     store_decision("finance", "Move Stripe to annual billing", db_path=db)
     third = research_scheduler.compute_research_state_hash(db_path=db)
     assert third not in (before, after)
-    # An initiative title is vocabulary too.
+    # A project kept in memory is not research vocabulary.
     from openexecutive.memory.episodic import store_initiative
 
     store_initiative("Project Halo", "active", db_path=db)
-    with_initiative = research_scheduler.compute_research_state_hash(db_path=db)
+    with_project = research_scheduler.compute_research_state_hash(db_path=db)
+    assert with_project == third
     store_decision("ops", "Pause the Project Halo rollout", db_path=db)
-    assert research_scheduler.compute_research_state_hash(db_path=db) != with_initiative
-
-
-def test_state_hash_changes_when_initiative_added(db: Path) -> None:
-    from openexecutive.memory.episodic import store_initiative
-
-    before = research_scheduler.compute_research_state_hash(db_path=db)
-    store_initiative(
-        title="Launch enterprise tier",
-        status="active",
-        summary="Drive ACV from $20k to $40k",
-        db_path=db,
-    )
-    after = research_scheduler.compute_research_state_hash(db_path=db)
-    assert before != after
+    assert research_scheduler.compute_research_state_hash(db_path=db) == with_project
 
 
 def test_bootstrap_is_idempotent(db: Path) -> None:
@@ -372,7 +359,7 @@ async def test_scan_runs_when_stale_despite_unchanged_state(
     await research_scheduler.run_watchlist_research_scan(db_path=db, store=MagicMock())
     assert calls["n"] == 1
 
-    # A tick past the floor runs again, even though profile / initiatives /
+    # A tick past the floor runs again, even though profile /
     # watchlist are unchanged.
     future = datetime.now(UTC) + timedelta(hours=169)
     await research_scheduler.run_watchlist_research_scan(

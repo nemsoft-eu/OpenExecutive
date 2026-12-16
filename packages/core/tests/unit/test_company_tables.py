@@ -224,9 +224,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
         monkeypatch.setattr(mod, "DB_PATH", db)
     monkeypatch.setattr("openexecutive.audit.log_event", lambda *a, **k: None)
     monkeypatch.setattr("openexecutive.knowledge.store.ChromaDBStore", _FakeStore)
-    monkeypatch.setattr(
-        "openexecutive.knowledge.skills_index.sync_builtin_skill_index", lambda *_a, **_k: None
-    )
     for name in ("notion_sync", "drive_sync", "onedrive_sync", "confluence_sync"):
         monkeypatch.setattr(f"openexecutive.knowledge.{name}.reset_local_state", lambda **_k: None)
 

@@ -4,7 +4,7 @@
 // left where messages moved out, and the background a moved chat carried
 // over (memory/chat_branch.py).
 
-import type { CarriedFrom, MovedOut } from "@/lib/api";
+import type { AlongsideOf, CarriedFrom, MovedOut } from "@/lib/api";
 
 const ARROW = "↗";
 
@@ -84,5 +84,31 @@ export function CarriedCard({
         </>
       )}
     </details>
+  );
+}
+
+/** At the top of a chat started alongside another one while that one was
+ *  still working (Start alongside): which chat, opening it. */
+export function AlongsideNote({
+  alongside,
+  onOpen,
+}: {
+  alongside: AlongsideOf;
+  onOpen?: () => void;
+}) {
+  return (
+    <p className="mb-8 flex items-center gap-2 text-xs text-fg-muted">
+      <span aria-hidden>⇉</span>
+      <span>
+        Started alongside{" "}
+        {alongside.title && onOpen ? (
+          <button type="button" onClick={onOpen} className="font-semibold text-accent hover:underline cursor-pointer">
+            {alongside.title}
+          </button>
+        ) : (
+          <span className="font-semibold text-fg">{alongside.title ?? "another chat"}</span>
+        )}
+      </span>
+    </p>
   );
 }

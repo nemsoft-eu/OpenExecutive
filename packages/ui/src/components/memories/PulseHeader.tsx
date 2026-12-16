@@ -5,12 +5,11 @@ import {
   getActivityDaily,
   listAdvice,
   listDecisions,
-  listInitiatives,
   listScheduledActions,
+  listTopicPages,
   type Advice,
   type DailyActivityCount,
   type Decision,
-  type Initiative,
   type ScheduledAction,
   type WorkspaceMode,
 } from "@/lib/api";
@@ -48,7 +47,8 @@ const HEATMAP_DAYS = 90;
 interface HeaderData {
   pending: ScheduledAction[];
   decisions: Decision[];
-  initiatives: Initiative[];
+  /** How many project topic pages the signed-in person has. */
+  projects: number;
   advice: Advice[];
   heatmap: DailyActivityCount[];
 }
@@ -74,13 +74,14 @@ export function usePulseData(): PulseData {
     Promise.all([
       listScheduledActions("pending", 200, controller.signal),
       listDecisions(),
-      listInitiatives(),
+      listTopicPages().catch(() => null),
       listAdvice(),
       getActivityDaily(HEATMAP_DAYS, controller.signal),
     ])
-      .then(([pending, decisions, initiatives, advice, daily]) => {
+      .then(([pending, decisions, pages, advice, daily]) => {
         if (cancelled) return;
-        setData({ pending, decisions, initiatives, advice, heatmap: daily.days });
+        const projects = (pages ?? []).filter((p) => p.kind === "project" && !p.finished).length;
+        setData({ pending, decisions, projects, advice, heatmap: daily.days });
       })
       .catch((err) => {
         if ((err as Error)?.name !== "AbortError" && !cancelled) setData(null);
@@ -197,12 +198,11 @@ export interface Stat {
 }
 
 function deriveStats(
-  { pending, initiatives, heatmap }: HeaderData,
+  { pending, projects, heatmap }: HeaderData,
   mode: WorkspaceMode,
 ): { headline: Stat[]; more: Stat[] } {
   const groups = groupByRhythm(pending);
   const followups = pending.filter((a) => a.kind === "ad_hoc").length;
-  const activeProjects = initiatives.filter((i) => i.status === "active").length;
 
   // The next thing it will do for you. Background scans fire every few
   // minutes, so counting them would make this read "Due now" all day. One
@@ -234,9 +234,9 @@ function deriveStats(
     ],
     more: [
       { label: "Daily rhythms", value: groups.daily.length },
-      // Solo has no department check-ins; the projects it tracks take the slot.
+      // Solo has no department check-ins; your project topics take the slot.
       mode === "solo"
-        ? { label: "Projects", value: activeProjects, hint: "active" }
+        ? { label: "Projects", value: projects, hint: "topics" }
         : { label: "Dept check-ins", value: groups.departments.length },
       { label: "Follow-ups", value: followups },
     ],

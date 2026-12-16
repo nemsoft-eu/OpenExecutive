@@ -636,8 +636,11 @@ def set_workspace_mode(mode: str) -> WorkspaceSettings:
             logger.info("workspace: team mode — scheduled %d department check-in(s)", inserted)
     except Exception:
         logger.exception("workspace: updating department check-ins for %s mode failed", mode)
-    # Both never raise.
-    if mode == "solo":
+    # Both never raise. An owner on weekly summaries keeps the weekly review
+    # in team mode: it is their Friday wrap-up (briefing.summary_rhythm).
+    from openexecutive.briefing.summary_rhythm import principal_weekly
+
+    if mode == "solo" or principal_weekly():
         seed_weekly_review()
     else:
         cancel_weekly_reviews()

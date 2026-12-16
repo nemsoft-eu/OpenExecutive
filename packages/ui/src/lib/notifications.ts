@@ -6,6 +6,8 @@
 export type QuietDays = "every_day" | "weekdays";
 export type Delivery = "instant" | "digest";
 export type RightNowPings = "off" | "important" | "everything";
+/** How often their summaries come (reminders and alerts are not summaries). */
+export type Summaries = "daily" | "weekly";
 
 export interface QuietHours {
   enabled: boolean;
@@ -25,6 +27,8 @@ export interface NotificationSettings {
   /** A teammate's own morning brief (the owner's always comes). Absent on
    * an older backend. */
   morning_brief?: boolean;
+  /** Daily or weekly summaries. Absent on an older backend. */
+  summaries?: Summaries;
   /** The zone they chose; "" for the workspace's. */
   timezone: string;
   effective_timezone: string;
@@ -41,6 +45,7 @@ export interface NotificationSettingsUpdate {
   urgent_through: boolean;
   right_now?: RightNowPings;
   morning_brief?: boolean;
+  summaries?: Summaries;
   timezone: string;
 }
 
@@ -81,11 +86,52 @@ export function quietError(q: QuietHours): string | null {
 
 /** What "In my briefs" means for this person: the owner gets briefs; anyone
  * else gets the held messages on their own when the briefs go out. */
-export function digestDescription(getsBriefs: boolean): string {
+export function digestDescription(getsBriefs: boolean, summaries: Summaries = "daily"): string {
+  if (getsBriefs && summaries === "weekly") {
+    return "Held and added to your Monday week-ahead brief or Friday wrap-up, under “While you were away”.";
+  }
   return getsBriefs
     ? "Held and added to your next morning brief or end-of-day digest, under “While you were away”."
     : "Held and sent to you together, in one message, when the morning and end-of-day briefs go out.";
 }
+
+export const SUMMARIES_LABEL: Record<Summaries, string> = {
+  daily: "Daily",
+  weekly: "Weekly",
+};
+
+/** What each choice sends, from the person's side: the owner gets the
+ * briefs, a teammate their own morning brief. */
+export function summariesDescription(choice: Summaries, getsBriefs: boolean): string {
+  if (getsBriefs) {
+    return choice === "weekly"
+      ? "A week-ahead brief on Monday morning and a wrap-up of the week on Friday. No daily summaries."
+      : "A morning brief every day, and an end-of-day digest when there's news.";
+  }
+  return choice === "weekly"
+    ? "Your morning brief on Mondays only, covering what's new since last week."
+    : "Your morning brief every morning there's something new.";
+}
+
+/** What they will get, one row per summary: [name, when]. */
+export function summariesSchedule(choice: Summaries, getsBriefs: boolean): [string, string][] {
+  if (!getsBriefs) {
+    return choice === "weekly" ? [["Morning brief", "Mondays"]] : [["Morning brief", "Every day"]];
+  }
+  return choice === "weekly"
+    ? [
+        ["Week-ahead brief", "Mondays, morning"],
+        ["Week wrap-up", "Fridays, afternoon"],
+        ["Morning brief and end-of-day digest", "Off"],
+      ]
+    : [
+        ["Morning brief", "Every day, morning"],
+        ["End-of-day digest", "Every day, evening, when there's news"],
+      ];
+}
+
+export const SUMMARIES_REALTIME =
+  "Reminders, follow-ups and important nudges still come as they happen. If a big meeting is coming up midweek, you'll hear about it before it.";
 
 /** What a teammate's morning brief switch does, from their side. */
 export function morningBriefDescription(on: boolean): string {
@@ -106,7 +152,10 @@ export function heldLine(count: number, delivery: Delivery): string | null {
 /** The PUT body for a form state; the browser's zone fills an unset one, so
  * the times mean what the person sees. */
 export function toUpdate(
-  s: Pick<NotificationSettings, "quiet_hours" | "delivery" | "urgent_through" | "right_now" | "morning_brief" | "timezone">,
+  s: Pick<
+    NotificationSettings,
+    "quiet_hours" | "delivery" | "urgent_through" | "right_now" | "morning_brief" | "summaries" | "timezone"
+  >,
   browserZone: string | null,
 ): NotificationSettingsUpdate {
   return {
@@ -115,6 +164,7 @@ export function toUpdate(
     urgent_through: s.urgent_through,
     ...(s.right_now ? { right_now: s.right_now } : {}),
     ...(typeof s.morning_brief === "boolean" ? { morning_brief: s.morning_brief } : {}),
+    ...(s.summaries ? { summaries: s.summaries } : {}),
     timezone: s.timezone || browserZone || "",
   };
 }

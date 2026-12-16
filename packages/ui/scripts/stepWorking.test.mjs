@@ -9,10 +9,11 @@ const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 
 test("the pressed option shows it's working, then done", () => {
   const src = read("../src/components/briefing/StepTalk.tsx");
-  assert.match(src, /running === o\.label \?/);
+  // Tracked by place, not label: two Next time choices can share one.
+  assert.match(src, /running === `option-\$\{i\}` \?/);
   assert.match(src, /"Working on it…"/);
   assert.match(src, /done \? "Done"/);
-  assert.match(src, /aria-busy=\{running === o\.label\}/);
+  assert.match(src, /aria-busy=\{running === `option-\$\{i\}`\}/);
   // The card goes only after "Done" has shown.
   assert.match(src, /setTimeout\(onResolved, DONE_SHOWN_MS\)/);
   // Skip says so too, and goes at once.

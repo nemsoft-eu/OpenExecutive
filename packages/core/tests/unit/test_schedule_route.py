@@ -227,3 +227,40 @@ def test_owner_keeps_their_follow_ups_behind_many_private_ones(db: Path) -> None
     )
     items = _client().get("/schedule", headers={"x-caller-email": "jordan@example.com"}).json()["items"]
     assert [i["stop_key"] for i in items if i["kind"] == "follow_up"] == [f"action:{mine}"]
+
+
+@pytest.mark.parametrize(
+    ("sent_this_week", "expected", "cadence"),
+    [
+        (True, "2026-12-14T08:00", "every Monday"),  # this week's went out: next Monday
+        # Monday's was missed: Tuesday catches up, and says so.
+        (False, "2026-12-08T08:00", "every Monday; this week's comes late"),
+    ],
+)
+def test_weekly_summaries_show_the_week_ahead_and_no_digest(
+    db: Path, monkeypatch: pytest.MonkeyPatch, sent_this_week: bool, expected: str, cadence: str,
+) -> None:
+    from openexecutive.briefing import summary_rhythm
+
+    people_store.upsert_person(full_name="Jordan", is_principal=True, email="jordan@example.com", db_path=db)
+    people_registry.invalidate()
+    monkeypatch.setattr(summary_rhythm, "principal_weekly", lambda: True)
+    # Tuesday's row: the week-ahead brief is the next Monday's run.
+    tuesday = "2026-12-08T08:00:00+00:00"
+    monkeypatch.setattr(
+        summary_rhythm, "is_week_ahead_day", lambda now, person_id=None: now.weekday() == 0,
+    )
+    monkeypatch.setattr(summary_rhythm, "_week_ahead_delivered", lambda now, person_id: sent_this_week)
+    from openexecutive.scheduler import runner
+
+    monkeypatch.setattr(runner, "_next_principal_run_at", lambda kind, after: after + timedelta(days=1))
+    for kind in ("principal_brief_morning", "principal_brief_eod"):
+        episodic.insert_scheduled_action(
+            run_at=tuesday, channel="__internal__", channel_ref="principal", intent_text="brief", kind=kind,
+        )
+    body = _client().get("/schedule", headers={"x-caller-email": "jordan@example.com"}).json()
+    always = [i for i in body["items"] if i["kind"] == "always"]
+    assert [(i["title"], i["cadence"], i["href"]) for i in always] == [
+        ("Week-ahead brief", cadence, "/settings/notifications"),
+    ]
+    assert always[0]["at"].startswith(expected)

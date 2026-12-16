@@ -218,6 +218,24 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 raise
     _copy_old_decisions(conn)
     _put_teammate_proposals_in_force(conn)
+    _set_aside_waiting(conn)
+
+
+_SET_ASIDE_REASON = "picked up from mail or a chat app, never confirmed"
+
+
+def _set_aside_waiting(conn: sqlite3.Connection) -> None:
+    """Nothing waits for an OK any more: a fact still waiting (an old
+    decision copied in from mail or a chat app) is set aside, kept in
+    history and never read as the principal's word."""
+    if not conn.execute("SELECT 1 FROM facts WHERE status='proposed' LIMIT 1").fetchone():
+        return
+    conn.execute(
+        "UPDATE facts SET status='declined', retired_at=?, retired_reason=? WHERE status='proposed'",
+        (datetime.now(UTC).isoformat(), _SET_ASIDE_REASON),
+    )
+    # Its own transaction, so a caller's BEGIN IMMEDIATE that follows starts clean.
+    conn.commit()
 
 
 def _put_teammate_proposals_in_force(conn: sqlite3.Connection) -> None:
@@ -304,8 +322,9 @@ def _put_in_force(conn: sqlite3.Connection, r: sqlite3.Row) -> list[Fact]:
 _OLD_DECISIONS_COPIED = "decisions_copied_to_facts"
 # Where a copied decision was extracted, shown next to it as before. A row
 # taken from mail or a chat app may predate the untrusted-content policy (when
-# any sender's words could be stored), so it is copied in as ``proposed``: it
-# waits for the principal's OK and is not read as their word until then.
+# any sender's words could be stored), so it is copied in set aside
+# (``declined``): kept in history, never read as the principal's word, and
+# never handed to them to approve.
 _OLD_DECISION_CHANNELS = {
     "email": "email", "slack": "Slack", "discord": "Discord",
     "telegram": "Telegram", "google_chat": "Google Chat",
@@ -318,7 +337,7 @@ def _copy_old_decisions(conn: sqlite3.Connection) -> None:
     once per database (a ``facts_meta`` marker, set in the same
     transaction). Each keeps its date, department, outcome and conversation;
     a row's own subject key (``decision <id>``) means none supersedes
-    another. One from mail or a chat app waits for the principal's OK."""
+    another. One from mail or a chat app is set aside (see above)."""
     conn.execute("CREATE TABLE IF NOT EXISTS facts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     if conn.execute("SELECT 1 FROM facts_meta WHERE key=?", (_OLD_DECISIONS_COPIED,)).fetchone():
         return
@@ -345,12 +364,14 @@ def _copy_old_decisions(conn: sqlite3.Connection) -> None:
             from_channel = bool(sep) and prefix in _OLD_DECISION_CHANNELS
             conn.execute(
                 "INSERT INTO facts (kind, subject, subject_key, statement, source_channel, session_id, "
-                "created_at, status, recorded_by_role, decision, department, outcome) "
-                "VALUES ('fact', ?, ?, ?, ?, ?, ?, ?, 'principal', 1, ?, ?)",
+                "created_at, status, retired_at, retired_reason, recorded_by_role, decision, department, outcome) "
+                "VALUES ('fact', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'principal', 1, ?, ?)",
                 (
                     subject, f"decision {d['id']}", statement,
                     _COPIED_PREFIX + (prefix if from_channel else ""),
-                    session or None, d["timestamp"], "proposed" if from_channel else "active",
+                    session or None, d["timestamp"], "declined" if from_channel else "active",
+                    d["timestamp"] if from_channel else None,
+                    _SET_ASIDE_REASON if from_channel else "",
                     (d["department"] if "department" in keys else "") or "",
                     _clean(d["outcome"], STATEMENT_MAX),
                 ),
@@ -571,42 +592,6 @@ def record_fact(
     return _row(new_row), superseded
 
 
-def approve_fact(fact_id: int, db_path: Path | None = None) -> tuple[Fact, list[Fact]] | None:
-    """Put a proposed fact in force: a decision copied in from mail or a chat
-    app (``_copy_old_decisions``), which waits for the principal's OK because
-    a sender's words may be in it. It replaces the fact it named and every
-    active team fact with its subject, and is stamped ``approved_at``: the
-    principal's own word from then on (``principal_owned``). None when the
-    row is no longer proposed."""
-    with _conn(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        r = conn.execute(
-            "SELECT * FROM facts WHERE id=? AND status='proposed'", (fact_id,),
-        ).fetchone()
-        if r is None:
-            return None
-        superseded = _put_in_force(conn, r)
-        conn.execute("UPDATE facts SET approved_at=? WHERE id=?", (datetime.now(UTC).isoformat(), fact_id))
-        new_row = conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
-    return _row(new_row), superseded
-
-
-def decline_fact(fact_id: int, *, reason: str = "", db_path: Path | None = None) -> Fact | None:
-    """Drop a proposed fact; it never renders. None when it is no longer
-    proposed."""
-    now = datetime.now(UTC).isoformat()
-    with _conn(db_path) as conn:
-        cur = conn.execute(
-            "UPDATE facts SET status='declined', retired_at=?, retired_reason=? "
-            "WHERE id=? AND status='proposed'",
-            (now, _clean(reason, 280), fact_id),
-        )
-        if cur.rowcount == 0:
-            return None
-        r = conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
-    return _row(r) if r else None
-
-
 def get_fact(fact_id: int, db_path: Path | None = None) -> Fact | None:
     with _conn(db_path) as conn:
         r = conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
@@ -794,26 +779,75 @@ def _attribution(f: Fact) -> str:
 
 def _rank_for(rows: list[sqlite3.Row], query: str) -> list[sqlite3.Row]:
     """``rows`` (newest first) with the facts that share a word with ``query``
-    first, most shared words first, then up to ``PROMPT_UNMATCHED_FACTS`` of
-    the newest others. A query with no words to match keeps them all."""
+    or are close to it in meaning (``memory.meaning``) first, best first,
+    then up to ``PROMPT_UNMATCHED_FACTS`` of the newest others. A query with
+    no words to match keeps them all."""
+    matched, others = _split_for(rows, query)
+    if matched is None:
+        # Nothing to match ("ok", "yes do it"): a follow-up keeps every fact.
+        return rows
+    return matched + others[:PROMPT_UNMATCHED_FACTS]
+
+
+def _split_for(
+    rows: list[sqlite3.Row], query: str
+) -> tuple[list[sqlite3.Row] | None, list[sqlite3.Row]]:
+    """(the rows that bear on ``query``, best first; the rest, newest first).
+    The first is None when ``query`` has no words to match."""
+    from openexecutive.memory import meaning
     from openexecutive.memory.lessons import _stems
 
     want = _stems(query)
     if not want:
-        # Nothing to match ("ok", "yes do it"): a follow-up keeps every fact.
-        return rows
-    scored: list[tuple[int, int, sqlite3.Row]] = []
+        return None, rows
+    texts: list[str] = []
+    for r in rows:
+        try:
+            texts.append(f"{r['subject']}: {r['statement']}")
+        except Exception:  # noqa: BLE001 - _row skips it below, as for any bad row.
+            texts.append("")
+    # Close in meaning counts too ("the house in December" finds "Christmas
+    # house check-in"); None keeps matching by words alone.
+    close = meaning.close_to(query, texts)
+    scored: list[tuple[float, int, sqlite3.Row]] = []
     others: list[sqlite3.Row] = []
     for i, r in enumerate(rows):
-        try:
-            shared = len(want & _stems(f"{r['subject']} {r['statement']}"))
-        except Exception:  # noqa: BLE001 - _row skips it below, as for any bad row.
-            shared = 0
-        if shared:
-            scored.append((-shared, i, r))
+        shared = len(want & _stems(texts[i]))
+        sim = close[i] if close is not None else 0.0
+        if shared or sim >= meaning.CLOSE_AT:
+            scored.append((-(shared + max(sim, 0.0)), i, r))
         else:
             others.append(r)
-    return [r for *_, r in sorted(scored, key=lambda t: (t[0], t[1]))] + others[:PROMPT_UNMATCHED_FACTS]
+    return [r for *_, r in sorted(scored, key=lambda t: (t[0], t[1]))], others
+
+
+def facts_bearing_on(
+    query: str, *, reader: int | None, limit: int = 15, db_path: Path | None = None
+) -> list[Fact]:
+    """The active facts ``reader`` may read that share a word with ``query``
+    or are close to it in meaning, best first; at most ``limit``. Never
+    raises: a store failure is no facts."""
+    try:
+        seen, seen_args = _seen_by(reader)
+        rows = _read_only_rows(
+            f"SELECT * FROM facts WHERE status='active' AND kind!='profile' AND {seen} "  # noqa: S608 - fixed clause
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*seen_args, RANK_POOL_FACTS),
+            db_path,
+        )
+        matched, _ = _split_for(rows, query)
+    except Exception:  # noqa: BLE001 - recall goes on without facts
+        logger.warning("facts: couldn't rank facts for recall", exc_info=True)
+        return []
+    out: list[Fact] = []
+    for r in matched or []:
+        try:
+            out.append(_row(r))
+        except Exception:  # noqa: BLE001 - one bad row must not cost the rest
+            continue
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _dated(created_at: str, now: datetime) -> str:
@@ -1233,8 +1267,6 @@ __all__ = [
     "Confirmation",
     "FACTS_BLOCK_HEADER",
     "MAX_PENDING_CONFIRMATIONS",
-    "approve_fact",
-    "decline_fact",
     "render_teammate_changes",
     "decide_confirmation",
     "find_confirmation",

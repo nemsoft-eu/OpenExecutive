@@ -214,7 +214,11 @@ def test_a_link_document_opens_in_its_app() -> None:
 
 def test_handed_over_from_the_browser_is_done() -> None:
     v = view(topic_tags=["browser-handover"])
-    assert picks(v)[0][:2] == ("approve", "Done")
+    assert picks(v)[0][:2] == ("approve", "I've done it, carry on")
+    # A sign-in says so, and no says it stops the work.
+    signin = view(topic_tags=["browser-handover"], headline="Waiting on you: Sign in to Vrbo")
+    assert picks(signin)[0][:2] == ("approve", "I've signed in, carry on")
+    assert ("side", "dismiss", "Stop, I can't do it now") in shown(signin)
     assert not v.tell_me
     assert "edit_approve" not in [b.action for b in v.buttons]
 

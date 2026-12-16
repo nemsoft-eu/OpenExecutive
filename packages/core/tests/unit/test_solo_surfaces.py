@@ -1419,7 +1419,7 @@ def test_scheduled_solo_brief_is_written_for_and_delivered_to_the_principal(
 
     assert brief_state_before is None
     assert [c["system"] for c in calls] == [STANDALONE_BRIEF_SOLO_SYSTEM]
-    assert sent == ["brief"]
+    assert sent == ["Your morning brief is ready. First up: brief\n\nbrief"]
     outcome = brief_state.last_delivery_outcome()
     assert outcome is not None
     assert (outcome.kind, outcome.reason, outcome.channel) == (

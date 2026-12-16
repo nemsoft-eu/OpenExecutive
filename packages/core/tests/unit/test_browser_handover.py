@@ -84,6 +84,8 @@ async def test_done_carries_the_turn_on_and_closes_its_card(alerts_db: Path, cha
     run, step = await _handed({"need": "sign in to Shop", "task": "buy the blue hat"})
     assert step["action"] == "hand_over"
     assert step["args"]["need"] == "sign in to Shop" and step["args"]["window"] == "side"
+    # Not asked in the chat (its card goes first): the page comes up in front of them.
+    assert "front" not in step["args"]
     handover = browser_handover.get(step["args"]["id"])
     assert handover is not None and handover.card_id is not None
     card = alert_store.get_alert(handover.card_id)
@@ -99,6 +101,23 @@ async def test_done_carries_the_turn_on_and_closes_its_card(alerts_db: Path, cha
     out = json.loads(await run)
     assert out["done"] is True and "Look at the page again" in out["note"]
     assert alert_store.get_alert(handover.card_id).status == "ack"  # type: ignore[union-attr]
+
+
+async def test_a_hand_over_notes_a_sign_in_for_a_skills_website_part(alerts_db: Path, chat_turn: None) -> None:
+    from openexecutive.audit.context import set_turn
+    from openexecutive.memory import learned_skills
+
+    with set_turn(session_id="s1", turn_id="t-sign-in"):
+        run, step = await _handed({"need": "sign in to Shop"})
+        browser_handover.finish(step["args"]["id"], 7, "done")
+        await run
+        assert learned_skills._pages_this_turn() == {"shop.example.com": frozenset({learned_skills.SIGNED_IN})}
+    # A hand-over that isn't a sign-in notes none.
+    with set_turn(session_id="s1", turn_id="t-seat"):
+        run, step = await _handed({"need": "pick your seat"}, sign_in=False)
+        browser_handover.finish(step["args"]["id"], 7, "done")
+        await run
+        assert learned_skills._pages_this_turn() == {}
 
 
 async def test_a_done_pressed_before_the_turn_waits_is_not_lost(alerts_db: Path, chat_turn: None) -> None:
@@ -544,6 +563,8 @@ async def test_the_chat_asks_first_and_the_card_waits(
     run, step = await _start_in_chat("enter the code from your phone")
     # The hand-over took the id the chat was shown, so the chat's Done answers it.
     assert step["args"]["id"] == ask["id"]
+    # Asked in the chat they are in: the page stays where it is in their browser.
+    assert step["args"]["front"] is False
     handover = browser_handover.get(ask["id"])
     assert handover is not None and handover.in_chat
     await asyncio.sleep(0.05)
@@ -698,3 +719,260 @@ def test_no_chat_ask_while_the_browser_isnt_connected(chat_turn: None, monkeypat
     assert browser_tools.hand_over_asks(
         [{"id": "t1", "name": "browser_hand_over", "input": {"need": "sign in"}}], "s1"
     ) == []
+
+
+def test_the_chats_sign_in_form_reads_and_fills_only_its_own_open_hand_over(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = client.pid  # type: ignore[attr-defined]
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def extension(person_id: int, action: str, args: dict[str, Any], **_: Any) -> dict[str, Any]:
+        assert person_id == pid
+        sent.append((action, args))
+        if action == "signin_fields":
+            return {"ok": True, "url": "https://www.vrbo.com/login", "fields": [
+                {"ref": 4, "label": "Email", "kind": "email"},
+                {"ref": "x", "label": "bad", "kind": "email"},
+                {"ref": 5, "label": "Card", "kind": "card"},
+            ]}
+        return {"ok": True, "done": True, "filled": 1}
+
+    monkeypatch.setattr(browser_relay, "run", extension)
+    handover = browser_handover.start(pid, "sign in to Vrbo")
+    got = client.get(f"/browser/hand-over/{handover.id}/fields").json()
+    assert got == {
+        "ok": True, "site": "vrbo.com", "fields": [{"ref": 4, "kind": "email", "label": "Email"}], "accounts": [], "other": None,
+    }
+    assert sent[-1] == ("signin_fields", {"id": handover.id})
+
+    filled = client.post(f"/browser/hand-over/{handover.id}/fill", json={
+        "site": "vrbo.com", "fields": [{"ref": 4, "label": "Email", "kind": "email", "value": "dana@example.com"}],
+    })
+    assert filled.json() == {"ok": True, "filled": 1}
+    action, args = sent[-1]
+    assert action == "signin_fill" and args["site"] == "vrbo.com" and args["submit"] is True
+    assert args["fields"] == [{"ref": 4, "kind": "email", "label": "Email", "value": "dana@example.com"}]
+    # What was typed is never in the answer.
+    assert "dana@example.com" not in filled.text
+    # A partly filled sign-in is never sent (an empty or overlong answer).
+    sent.clear()
+    partly = client.post(f"/browser/hand-over/{handover.id}/fill", json={"site": "vrbo.com", "fields": [
+        {"ref": 4, "label": "Email", "kind": "email", "value": "dana@example.com"},
+        {"ref": 5, "label": "Password", "kind": "password", "value": "x" * 301},
+    ]})
+    assert partly.status_code == 422 and sent == []
+
+
+def test_a_long_sign_in_label_comes_back_whole_so_the_fill_matches_it(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = client.pid  # type: ignore[attr-defined]
+    long_label = "Email address or mobile phone number associated with your a" + "\u2026"
+    sent: list[dict[str, Any]] = []
+
+    async def extension(person_id: int, action: str, args: dict[str, Any], **_: Any) -> dict[str, Any]:
+        sent.append(args)
+        if action == "signin_fields":
+            return {"ok": True, "url": "https://example.com/", "fields": [{"ref": 1, "label": long_label, "kind": "email"}]}
+        return {"ok": True, "done": True, "filled": 1}
+
+    monkeypatch.setattr(browser_relay, "run", extension)
+    handover = browser_handover.start(pid, "sign in")
+    field = client.get(f"/browser/hand-over/{handover.id}/fields").json()["fields"][0]
+    assert field["label"] == long_label
+    client.post(f"/browser/hand-over/{handover.id}/fill", json={"site": "example.com", "fields": [{**field, "value": "x@y.z"}]})
+    assert sent[-1]["fields"][0]["label"] == long_label
+
+    # Nothing to type, or someone else's, or one that finished: nothing is sent.
+    before = len(sent)
+    assert client.post(f"/browser/hand-over/{handover.id}/fill", json={"site": "vrbo.com", "fields": []}).status_code == 422
+    other = browser_handover.start(pid + 1, "sign in")
+    assert client.get(f"/browser/hand-over/{other.id}/fields").status_code == 404
+    assert client.post(f"/browser/hand-over/{other.id}/fill", json={
+        "site": "vrbo.com", "fields": [{"ref": 4, "label": "Email", "kind": "email", "value": "x"}],
+    }).status_code == 404
+    browser_handover.finish(handover.id, pid, "done")
+    assert client.get(f"/browser/hand-over/{handover.id}/fields").status_code == 404
+    assert len(sent) == before
+
+
+def test_a_choose_an_account_page_lists_its_accounts_and_only_the_persons_tap_picks_one(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = client.pid  # type: ignore[attr-defined]
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def extension(person_id: int, action: str, args: dict[str, Any], **_: Any) -> dict[str, Any]:
+        assert person_id == pid
+        sent.append((action, args))
+        if action == "signin_fields":
+            return {"ok": True, "url": "https://accounts.google.com/v3/signin/accountchooser", "fields": [], "accounts": [
+                {"ref": 1, "name": "Dana Reyes", "email": "dana@harborlinens.example"},
+                {"ref": 2, "name": "Dana Reyes", "email": "dana.home@mail.example"},
+                {"ref": "3", "name": "bad", "email": "x@y.example"},
+                {"ref": 4, "name": "No email", "email": "nobody"},
+            ], "other": 5}
+        return {"ok": True, "done": True}
+
+    monkeypatch.setattr(browser_relay, "run", extension)
+    handover = browser_handover.start(pid, "sign in to Harbor Linens")
+    got = client.get(f"/browser/hand-over/{handover.id}/fields").json()
+    assert got["site"] == "accounts.google.com" and got["fields"] == [] and got["other"] == 5
+    assert got["accounts"] == [
+        {"ref": 1, "email": "dana@harborlinens.example", "name": "Dana Reyes"},
+        {"ref": 2, "email": "dana.home@mail.example", "name": "Dana Reyes"},
+    ]
+
+    picked = client.post(f"/browser/hand-over/{handover.id}/pick", json={
+        "site": "accounts.google.com", "ref": 2, "email": "Dana.Home@mail.example",
+    })
+    assert picked.json() == {"ok": True}
+    assert sent[-1] == ("signin_pick", {
+        "id": handover.id, "site": "accounts.google.com", "ref": 2, "email": "dana.home@mail.example",
+    })
+    # "Use another account": its number and no email.
+    assert client.post(f"/browser/hand-over/{handover.id}/pick", json={"site": "accounts.google.com", "ref": 5}).json() == {"ok": True}
+    assert sent[-1][1]["email"] == "" and sent[-1][1]["ref"] == 5
+
+    # Nothing to pick, someone else's, or one that finished: nothing is sent.
+    sent.clear()
+    assert client.post(f"/browser/hand-over/{handover.id}/pick", json={"site": "accounts.google.com"}).status_code == 422
+    assert client.post(f"/browser/hand-over/{handover.id}/pick", json={"site": "", "ref": 1}).status_code == 422
+    assert client.post(f"/browser/hand-over/{handover.id}/pick", json={"site": "a.example", "ref": True}).status_code == 422
+    other = browser_handover.start(pid + 1, "sign in")
+    assert client.post(f"/browser/hand-over/{other.id}/pick", json={"site": "a.example", "ref": 1}).status_code == 404
+    browser_handover.finish(handover.id, pid, "done")
+    assert client.post(f"/browser/hand-over/{handover.id}/pick", json={"site": "a.example", "ref": 1}).status_code == 404
+    assert sent == []
+
+
+def test_a_page_with_no_accounts_offers_no_use_another_account(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = client.pid  # type: ignore[attr-defined]
+
+    async def extension(person_id: int, action: str, args: dict[str, Any], **_: Any) -> dict[str, Any]:
+        return {"ok": True, "url": "https://example.com/", "fields": [], "accounts": [], "other": 3}
+
+    monkeypatch.setattr(browser_relay, "run", extension)
+    handover = browser_handover.start(pid, "sign in")
+    got = client.get(f"/browser/hand-over/{handover.id}/fields").json()
+    assert got["accounts"] == [] and got["other"] is None
+
+
+def test_the_executive_hands_over_a_choose_an_account_page_and_never_picks_for_them() -> None:
+    said = browser_tools.TOOLS["browser_hand_over"]["description"]
+    assert "Choose an account" in said and "never pick one for them" in said
+
+
+def test_the_executives_browser_tools_can_never_fill_a_sign_in() -> None:
+    # The person's own form sends these; no browser tool is named for them.
+    names = set(browser_tools.TOOLS)
+    assert not any(name.removeprefix("browser_") in {"signin_fields", "signin_fill", "signin_pick", "fill", "pick"} for name in names)
+    assert {"signin_fields", "signin_fill", "signin_pick"} <= browser_relay.ACTIONS
+
+
+def test_open_it_in_my_browser_brings_up_only_their_own_open_hand_over(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = client.pid  # type: ignore[attr-defined]
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def extension(person_id: int, action: str, args: dict[str, Any], **_: Any) -> dict[str, Any]:
+        sent.append((action, args))
+        return {"ok": True, "done": True}
+
+    monkeypatch.setattr(browser_relay, "run", extension)
+    handover = browser_handover.start(pid, "sign in")
+    assert client.post(f"/browser/hand-over/{handover.id}/show").json() == {"ok": True}
+    assert sent == [("hand_over_show", {"id": handover.id})]
+    other = browser_handover.start(pid + 1, "sign in")
+    assert client.post(f"/browser/hand-over/{other.id}/show").status_code == 404
+    browser_handover.finish(handover.id, pid, "done")
+    assert client.post(f"/browser/hand-over/{handover.id}/show").status_code == 404
+    assert len(sent) == 1
+
+    async def gone(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise browser_relay.NotConnected()
+
+    monkeypatch.setattr(browser_relay, "run", gone)
+    again = browser_handover.start(pid, "sign in")
+    got = client.post(f"/browser/hand-over/{again.id}/show").json()
+    assert got["ok"] is False and got["error"]
+    assert "hand_over_show" in browser_relay.ACTIONS
+    assert not any(name.removeprefix("browser_") == "hand_over_show" for name in browser_tools.TOOLS)
+
+
+def test_a_new_sign_in_ask_for_the_same_site_folds_the_open_one(alerts_db: Path) -> None:
+    first = browser_tools._handover_card(7, "sign in to Vrbo", "check the trip", "www.vrbo.com", "h1")
+    other_site = browser_tools._handover_card(7, "sign in to Disney", "", "disney.go.com", "h2")
+    someone_else = browser_tools._handover_card(8, "sign in to Vrbo", "", "www.vrbo.com", "h3")
+    second = browser_tools._handover_card(7, "sign in to Vrbo", "pull the reservation", "vrbo.com", "h4")
+    assert alert_store.get_alert(first).status == "dismissed"  # type: ignore[arg-type,union-attr]
+    newest = alert_store.get_alert(second)  # type: ignore[arg-type]
+    assert newest is not None and newest.status == "unread" and newest.occurrence_count == 2
+    # Done on the card that stays carries on with both asks' work.
+    assert browser_tools._tasks_in(newest.suggested_action or "") == ["pull the reservation", "check the trip"]
+    assert "check the trip" in newest.body
+    # A third ask folds both in, with no task asked twice.
+    third = browser_tools._handover_card(7, "sign in to Vrbo", "", "vrbo.com", "h5")
+    last = alert_store.get_alert(third)  # type: ignore[arg-type]
+    assert last is not None
+    assert browser_tools._tasks_in(last.suggested_action or "") == ["pull the reservation", "check the trip"]
+    # Another site, or another person's ask, is a card of its own.
+    assert alert_store.get_alert(other_site).status == "unread"  # type: ignore[arg-type,union-attr]
+    assert alert_store.get_alert(someone_else).status == "unread"  # type: ignore[arg-type,union-attr]
+
+
+def test_a_folded_ask_keeps_what_it_needed_from_the_person(alerts_db: Path) -> None:
+    browser_tools._handover_card(7, "Approve the Duo push", "", "vrbo.com", "d1")
+    seat = browser_tools._handover_card(7, "Pick your seat", "book the stay", "vrbo.com", "d2")
+    card = alert_store.get_alert(seat)  # type: ignore[arg-type]
+    assert card is not None
+    assert "Approve the Duo push" in card.body and "Approve the Duo push" in (card.suggested_action or "")
+    assert browser_tools._tasks_in(card.suggested_action or "") == ["book the stay"]
+    # The same need asked twice is said once.
+    again = browser_tools._handover_card(7, "Pick your seat", "", "vrbo.com", "d3")
+    last = alert_store.get_alert(again)  # type: ignore[arg-type]
+    assert last is not None and last.body.count("Pick your seat") == 0
+    assert last.body.count("Approve the Duo push") == 1
+
+
+async def test_folding_ends_the_older_hand_over_and_spares_one_a_turn_waits_on(alerts_db: Path) -> None:
+    # An older ask nobody waits on any more (its turn ended): folding it
+    # ends its hand-over too, so nothing is left open on it.
+    stale = browser_handover.start(7, "sign in to Vrbo")
+    stale_card = browser_tools._handover_card(7, "sign in to Vrbo", "check the trip", "vrbo.com", stale.id)
+    browser_handover.place_card(stale, stale_card)
+    # A newer ask its turn is still waiting on stays a card of its own.
+    live = browser_handover.start(7, "sign in to Vrbo")
+    live_future = browser_handover.arm(live)
+    live_card = browser_tools._handover_card(7, "sign in to Vrbo", "pull the reservation", "vrbo.com", live.id)
+    browser_handover.place_card(live, live_card)
+    assert browser_handover.get(stale.id) is None
+    assert alert_store.get_alert(stale_card).status == "dismissed"  # type: ignore[arg-type,union-attr]
+    # Then a third ask: the live one's turn waits, so its card stays.
+    third = browser_tools._handover_card(7, "sign in to Vrbo", "book the car", "vrbo.com", "h9")
+    assert alert_store.get_alert(live_card).status == "unread"  # type: ignore[arg-type,union-attr]
+    assert not live_future.done()
+    # Done on the live card tells its turn about the folded work too.
+    note = browser_tools._done_note(live, "pull the reservation")
+    assert "check the trip" in note and note.startswith(browser_tools.HANDED_DONE)
+    assert browser_tools._done_note(SimpleNamespace(card_id=third), "book the car") == browser_tools.HANDED_DONE
+
+
+def test_an_ask_using_the_cards_own_joins_reads_back_whole(alerts_db: Path) -> None:
+    card_id = browser_tools._handover_card(7, "Sign in with: your passkey", "export; also: the invoices", "x.com", "j1")
+    card = alert_store.get_alert(card_id)  # type: ignore[arg-type]
+    assert card is not None
+    assert browser_tools._needs_in(card.suggested_action or "") == ["Sign in with your passkey"]
+    assert browser_tools._tasks_in(card.suggested_action or "") == ["export, also the invoices"]
+    # Done tells its turn about nothing else: the task is its own.
+    plain = SimpleNamespace(card_id=card_id)
+    assert browser_tools._done_note(plain, "export; also: the invoices") == browser_tools.HANDED_DONE
+
+
+def test_a_task_with_a_semicolon_stays_whole() -> None:
+    action = "Carry on with: check the trip; then pull the receipt; also: book the car"
+    assert browser_tools._tasks_in(action) == ["check the trip; then pull the receipt", "book the car"]

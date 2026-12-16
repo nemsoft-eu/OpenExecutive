@@ -511,6 +511,11 @@ def render_block(messages: list[HeldMessage], *, zone: tzinfo) -> str:
     return "\n".join(lines)
 
 
+def away_line(count: int) -> str:
+    """The line a released batch opens with."""
+    return f"{HEADING}: {'a message' if count == 1 else f'{count} messages'} came in."
+
+
 async def release_due(now: datetime, *, db_path: Path | None = None) -> int:
     """Send each person what is due to them, as one message. Returns how many
     people got one. Never raises."""
@@ -523,7 +528,7 @@ async def release_due(now: datetime, *, db_path: Path | None = None) -> int:
         zone_for,
     )
     from openexecutive.people.store import get_person
-    from openexecutive.scheduler.runner import deliver_to_person
+    from openexecutive.scheduler import notices
 
     try:
         due = _due(now, db_path)
@@ -582,7 +587,13 @@ async def release_due(now: datetime, *, db_path: Path | None = None) -> int:
             text = render_block(messages, zone=zone_for(settings))
             rows = private_rows() if person.is_principal else rows_for_person(person_id)
             with rows:
-                delivery = await deliver_to_person(person, text, label=HEADING)
+                # The line says what it is; the messages follow without
+                # the block's own heading.
+                detail = "\n".join(text.splitlines()[2:])
+                delivery = await notices.tell(
+                    person, notices.Notice(notices.AWAY, HEADING, away_line(len(messages)), detail=detail,
+                                           line=away_line(len(messages))),
+                )
         except Exception:
             logger.warning("held_messages: releasing person %s's failed", person_id, exc_info=True)
             with contextlib.suppress(Exception):

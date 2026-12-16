@@ -202,6 +202,11 @@ COPY fixtures/ ./fixtures/
 # keeps this fast and cache-friendly.
 RUN uv pip install --system --no-deps .
 
+# The outside-content check's list of our own words (orchestrator/own_words.py)
+# is built from this source now, so a server never builds it while someone
+# waits on an answer.
+RUN python -m openexecutive.orchestrator.own_words
+
 RUN W=/app/openexecutive/workflows/python_job_worker.mjs \
     && WHEELS=$(ls /opt/pysandbox/wheels/*.whl | sed 's/.*/"&"/' | paste -sd, -) \
     && printf '{"code":"import pypdf, openpyxl, pandas, matplotlib, docx, pptx, fpdf\\nstr(len(pypdf.__version__) > 0)","pyodide":"/opt/pysandbox/pyodide","wheels":[%s],"files":{}}' "$WHEELS" \
@@ -212,6 +217,12 @@ RUN W=/app/openexecutive/workflows/python_job_worker.mjs \
     && rm -rf /tmp/deno-smoke
 
 ENV PYTHONUNBUFFERED=1
+# glibc gives each thread that allocates its own malloc arena (up to 8 per
+# CPU). The API runs work on many threads (to_thread, SQLite, the embedder),
+# and freed memory in an arena is only reused by that arena, so the process
+# keeps growing after busy turns and rarely shrinks. Two shared arenas keep a
+# long-running instance's memory close to what it actually uses.
+ENV MALLOC_ARENA_MAX=2
 ENV VECTOR_STORE_PATH=/data/chroma_db
 ENV COMPANY_PROFILE_PATH=/data/company/profile.yaml
 # Both embedding models were baked into the image above (sentence-transformers

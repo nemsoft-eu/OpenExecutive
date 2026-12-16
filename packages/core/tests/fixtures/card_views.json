@@ -982,7 +982,7 @@
           "busy_label": "",
           "done": "",
           "href": "",
-          "label": "Skip",
+          "label": "Stop, I can't do it now",
           "memory": "",
           "place": "side",
           "prompt": "",
@@ -1002,7 +1002,7 @@
       "options": [
         {
           "action": "approve",
-          "label": "Done",
+          "label": "I've done it, carry on",
           "plan": "Email Dana to renew for a year."
         }
       ],
@@ -1161,7 +1161,7 @@
           "busy_label": "",
           "done": "",
           "href": "",
-          "label": "Skip",
+          "label": "Don't email Dana",
           "memory": "",
           "place": "side",
           "prompt": "",

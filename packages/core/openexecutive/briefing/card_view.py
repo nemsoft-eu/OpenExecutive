@@ -42,7 +42,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, Field
 
-from openexecutive.orchestrator.card_details import YES
+from openexecutive.orchestrator.card_details import YES, choice_lines
 
 # A meeting the Executive set up for an OK: its card's yes says so.
 BOOKING_TAG = "decision_class:meeting_scheduling"
@@ -496,7 +496,7 @@ def card_view(
     label = (getattr(item, "action_label", "") or "").strip()
     plain = BOOK if decision and BOOKING_TAG in tags else YES
     approve = (
-        ("Done" if handed_over else label or plain)
+        (_done_line(item.headline) if handed_over else label or plain)
         if not no_approve and not artifact and not failed_run
         else None
     )
@@ -512,7 +512,14 @@ def card_view(
         and not decision and not failed_run and not tell_me
         else None
     )
-    dismiss = button("dismiss", "Got it" if got_it else "Skip")
+    # No says what not doing it means: "Don't reply to Dana" beside "Reply
+    # to Dana", and a browser ask's "Stop" (it ends the work waiting on it).
+    no = "Skip"
+    if handed_over:
+        no = HANDOVER_STOP
+    elif approve and approve not in (YES, BOOK):
+        no = choice_lines(approve, approve)[1]
+    dismiss = button("dismiss", "Got it" if got_it else no)
     open_doc = (
         button("open", "Open document", href="/artifacts/" + quote(f"alert:{item.alert_id}", safe=""))
         if artifact
@@ -635,6 +642,18 @@ def card_view(
         clears_on_open=only_to_know,
         buttons=buttons,
     )
+
+
+HANDOVER_STOP = "Stop, I can't do it now"
+
+
+def _done_line(headline: str) -> str:
+    """The yes of a browser hand-over, saying what the person did: "I've
+    signed in, carry on" for a sign-in, else "I've done it, carry on"."""
+    need = " ".join((headline or "").split()).lower().removeprefix("waiting on you:").strip()
+    if need.startswith(("sign in", "log in", "sign into", "log into")):
+        return "I've signed in, carry on"
+    return "I've done it, carry on"
 
 
 def _kind(

@@ -81,11 +81,22 @@ class ChatRequest(BaseModel):
     # changed fields, as its Edit sends them.
     approve_card: int | None = Field(None, ge=1)
     approve_input: dict[str, Any] | None = None
+    # With `approve_card`: also do this kind of step on its own from now on
+    # (an In training card's "on its own next time"), as Today's tick does.
+    approve_allow: bool = False
     # A new chat started inside one of the caller's focus areas (New chat
     # on the area's page): it is filed there, so it reads the area's notes
     # from its first turn. Ignored on a chat that already has a message, and
     # when the area isn't the caller's.
     focus_area_id: int | None = Field(None, ge=1)
+    # The caller tapped "Make it a focus area" on the offer under a reply in
+    # this chat (memory.focus_offer): this turn reads that topic and what its
+    # chats were about, so the Executive can make it one. Ignored when the
+    # chat or the topic isn't the caller's, or they had no offer on it.
+    focus_offer_topic_id: int | None = Field(None, ge=1)
+    # The message is a button's words ("Go ahead"), not something the person
+    # wrote: a chat started alongside this one carries their last own ask.
+    tapped: bool = False
 
 
 class BackgroundChatRequest(BaseModel):
@@ -100,13 +111,19 @@ class BackgroundChatRequest(BaseModel):
     # asked) instead of a new one. An id the caller can't write in starts a
     # new chat, as /chat does; the response says which chat it is.
     session_id: str | None = Field(None, min_length=1, max_length=200)
+    # Start alongside: the caller's chat that is still working, which this
+    # new chat runs beside (``memory.chat_alongside``). It carries the
+    # person's latest ask there, so the new chat knows what it was about.
+    alongside_of: str | None = Field(None, min_length=1, max_length=200)
 
 
 class BackgroundChatResponse(BaseModel):
     """Where the background turn's chat will be: open it from the chat list
-    once the turn has answered."""
+    once the turn has answered. ``waits``: it waits for one of the caller's
+    running turns to end, so the chat has nothing to open until it starts."""
 
     session_id: str
+    waits: bool = False
 
 
 class StopChatRequest(BaseModel):
@@ -115,6 +132,16 @@ class StopChatRequest(BaseModel):
     client_turn_id: str = Field(
         ..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9-]+$"
     )
+
+
+class AwayChatRequest(BaseModel):
+    """Body of POST /chat/away: the person left (or came back to) the chat a
+    turn of theirs is still answering, while its stream stays open."""
+
+    client_turn_id: str = Field(
+        ..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9-]+$"
+    )
+    away: bool = True
 
 
 class AddChatMessageRequest(BaseModel):
@@ -207,8 +234,6 @@ class HealthResponse(BaseModel):
     builtin_knowledge_chunks: int
     company_profile_loaded: bool
     company_name: str | None = None
-    builtin_skills: int = 0
-    company_skills: int = 0
     # The pinned Google tools startup priming could not find. `[]` is the only
     # value that asserts every one is present; `null` means no answer — Google
     # Workspace is not configured, or the probe has not finished, or it failed.
@@ -219,7 +244,7 @@ class HealthResponse(BaseModel):
     # gateway failed to start used to look healthy here while no email went
     # out or came in.
     gateway: GatewayHealth | None = None
-    version: str = "0.8.1"  # x-release-please-version
+    version: str = "0.8.7"  # x-release-please-version
 
 
 class VersionResponse(BaseModel):
@@ -230,61 +255,6 @@ class VersionResponse(BaseModel):
     update_available: bool = False
     release_url: str | None = None
     check_enabled: bool = True
-
-
-class SkillWorkflowRef(BaseModel):
-    name: str
-    title: str
-    is_custom: bool = False
-
-
-class SkillMeta(BaseModel):
-    name: str
-    category: str
-    description: str
-    when_to_use: str
-    source: str
-    filename: str
-    customized: bool = False
-    hidden: bool = False
-    # Workflows whose steps follow this playbook (switched-off custom ones too).
-    used_by: list[SkillWorkflowRef] = []
-
-
-class SkillDetail(SkillMeta):
-    body: str
-
-
-class SkillCreate(BaseModel):
-    name: str
-    category: str
-    description: str
-    when_to_use: str
-    body: str
-
-
-class SkillListResponse(BaseModel):
-    skills: list[SkillMeta]
-
-
-class SkillDeleteResponse(BaseModel):
-    name: str
-    # "deleted" (company skill removed), "reverted" (customization removed,
-    # the built-in is back) or "hidden" (built-in hidden for this company).
-    outcome: Literal["deleted", "reverted", "hidden"]
-
-
-class SkillSearchHit(BaseModel):
-    name: str
-    category: str
-    description: str
-    when_to_use: str
-    source: str
-    score: float
-
-
-class SkillSearchResponse(BaseModel):
-    results: list[SkillSearchHit]
 
 
 class CarriedFrom(BaseModel):
@@ -308,6 +278,14 @@ class MovedOut(BaseModel):
     after_message_id: int
     message_count: int
     moved_at: str
+
+
+class AlongsideOf(BaseModel):
+    """The chat this one was started alongside: its id and title, both
+    absent once it is deleted or can't be opened by the reader."""
+
+    session_id: str | None = None
+    title: str | None = None
 
 
 class SessionSummary(BaseModel):
@@ -347,6 +325,9 @@ class SessionSummary(BaseModel):
     # whose messages went elsewhere says where (`moved_out`).
     carried_from: CarriedFrom | None = None
     moved_out: list[MovedOut] | None = None
+    # Read by id, a chat started alongside another one that was still working
+    # (memory.chat_alongside) names it, for its "Started alongside" line.
+    alongside_of: AlongsideOf | None = None
 
 
 class TargetCustomerData(BaseModel):

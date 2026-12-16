@@ -23,7 +23,7 @@ from typing import Any
 
 from openexecutive.orchestrator import step_icons
 from openexecutive.orchestrator.action_chips import SIDE_EFFECTING_TOOLS
-from openexecutive.orchestrator.activity_labels import FALLBACK_LABEL
+from openexecutive.orchestrator.activity_labels import is_unnamed
 
 # Kept for a turn: the newest steps, and a few findings on each.
 MAX_STEPS = 30
@@ -289,7 +289,9 @@ class Step:
             out["found"] = list(self.found)
         if self.card_id is not None:
             out["card_id"] = self.card_id
-        icon = step_icons.APP if self.app and self.site else step_icons.icon_for(self.tool, self.kind)
+        # A step that reached an app keeps its own picture (an envelope for
+        # Gmail), which the chat shows when the app's icon won't load.
+        icon = step_icons.icon_for(self.tool, self.kind) or (step_icons.APP if self.app and self.site else "")
         if icon:
             out["icon"] = icon
         # Only a step that ran shows the site it was on.
@@ -335,7 +337,7 @@ class TurnTimeline:
         for kind, n in reads.items():
             self.reads[kind] = self.reads.get(kind, 0) + n
         last = self.steps[-1] if self.steps else None
-        unnamed = not label or label == _clean(FALLBACK_LABEL)
+        unnamed = is_unnamed(label) or is_unnamed(f"{label}…")
         if not unnamed and not item.get("tool") and _is_cut_off(label):
             # The executive's own line for a round cut short: no step's.
             return False

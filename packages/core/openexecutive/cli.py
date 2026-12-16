@@ -26,7 +26,6 @@ def ask(question: str) -> None:
 
 async def _ask(question: str) -> None:
     from openexecutive.knowledge.retriever import retrieve
-    from openexecutive.memory.episodic import format_for_prompt
     from openexecutive.onboarding.profile_builder import load_or_create_profile
     from openexecutive.orchestrator.executive import Executive
     from openexecutive.orchestrator.session import Session
@@ -41,7 +40,6 @@ async def _ask(question: str) -> None:
         company_profile=profile if not profile.is_empty() else None, from_cli=True
     )
     retrieved = retrieve(query=question)
-    episodic = format_for_prompt()
 
     executive = Executive()
 
@@ -51,7 +49,6 @@ async def _ask(question: str) -> None:
             user_message=question,
             session=session,
             retrieved_context=retrieved,
-            episodic_context=episodic,
             # Typed by the operator, so all their own words (and fetchable URLs).
             memory_text=question,
         )
@@ -105,7 +102,6 @@ def chat() -> None:
 
 async def _chat() -> None:
     from openexecutive.knowledge.retriever import retrieve
-    from openexecutive.memory.episodic import format_for_prompt
     from openexecutive.onboarding.profile_builder import load_or_create_profile
     from openexecutive.orchestrator.executive import Executive
     from openexecutive.orchestrator.session import Session
@@ -140,7 +136,6 @@ async def _chat() -> None:
             continue
 
         retrieved = retrieve(query=user_input)
-        episodic = format_for_prompt()
 
         console.print("\n[bold blue]Executive[/bold blue]\n")
         await print_reply(
@@ -148,7 +143,6 @@ async def _chat() -> None:
                 user_message=user_input,
                 session=session,
                 retrieved_context=retrieved,
-                episodic_context=episodic,
                 memory_text=user_input,  # typed by the operator, as above
             )
         )

@@ -1486,11 +1486,11 @@ async def run_external_monitor_scan(
         return 0
 
     # Company context for enrichment is the same for every signal this tick, so
-    # load it once (one profile + initiatives read) rather than per signal.
+    # load it once (one profile read) rather than per signal.
     # Empty string when enrichment is globally off — _maybe_enrich short-circuits
     # before it's used, so we skip the load entirely in that case.
     company_ctx = (
-        build_company_context(db_path=db_path)
+        build_company_context()
         if settings.external_monitor_enrichment_enabled
         else ""
     )

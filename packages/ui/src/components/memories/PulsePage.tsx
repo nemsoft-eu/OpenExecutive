@@ -8,6 +8,7 @@ import { isMemoryView, pulseViewFor, type PulseView } from "@/lib/pulseView";
 import { RecentActivity } from "./CadenceSection";
 import SectionTabs, { sectionPanelProps } from "@/components/ui/SectionTabs";
 import KnowsOverview from "./KnowsOverview";
+import { NewSinceCard } from "./MemoryChanges";
 import MemoryList from "./MemorySection";
 import { HeartbeatCard, usePulseData } from "./PulseHeader";
 import { ComingUp, DoneForYou, FocusedScreen } from "./PulseOverview";
@@ -17,8 +18,9 @@ import { getHeldBack, type HeldBackItem } from "@/lib/api";
 import { scheduleHref } from "@/lib/schedule";
 
 // The Memory page (it was Pulse): what the Executive knows and what it does.
-// Two tabs. What it knows: About you, About the company, What you taught it,
-// What it worked out, and Learning (KnowsOverview). What it does: the
+// Two tabs. What it knows: the person's You page and topic pages, What I
+// learned and How I do things, with everything by kind (About you, About the
+// company) a link away (KnowsOverview). What it does: the
 // heartbeat card with its numbers, then Coming up beside Done for you. Each
 // links to a focused screen picked by `?tab=`, so older links still land
 // (lib/pulseView.ts). What it learned about the signed-in person is theirs
@@ -37,9 +39,20 @@ const SCREENS: Record<Exclude<PulseView, "overview" | "does" | "schedule">, { ti
     title: "What it worked out",
     description: "Figures from its own work, with where they came from and when. Only you see these.",
   },
-  initiatives: {
-    title: "Projects",
-    description: "The projects it's tracking, from planned to completed.",
+  topics: {
+    title: "Topics",
+    description:
+      "One page for each thing we work on: what I know, where it stands, and what I've done. I check these first when you ask about something. Only you see your pages.",
+  },
+  everything: {
+    title: "Everything it knows, by kind",
+    description:
+      "What it learned about you and what you said, and what you told it and worked out about the business, as one list. Each also shows on the topic page it's about.",
+  },
+  skills: {
+    title: "How I do things",
+    description:
+      "Ways of doing your jobs that I worked out with you. I read the right one before I start, and fix it when something changes. These never let me do anything on my own: your Approvals still decide every step. Only you see these.",
   },
   advice: {
     title: "Older advice",
@@ -66,12 +79,14 @@ export default function PulsePage() {
   const wanted = useSearchParams().get("tab");
   const view = pulseViewFor(wanted);
   const top = useRef<HTMLDivElement>(null);
-  // The visit before this one, for "New since your last visit"; this visit
-  // becomes the next one's start (and clears the dot on Memory).
+  // The visit before this one, for "New since your last visit". New since
+  // shows on What it does, so a visit counts (and clears the dot on Memory)
+  // only once that tab is open: a look at What it knows leaves them waiting.
   const [lastVisit] = useState<string | null>(() => (typeof window === "undefined" ? null : readLastVisit()));
+  const seesNewSince = view === "does";
   useEffect(() => {
-    writeLastVisit(new Date().toISOString());
-  }, []);
+    if (seesNewSince) writeLastVisit(new Date().toISOString());
+  }, [seesNewSince]);
 
   // The People tab moved to Settings → About you; old links follow it there.
   useEffect(() => {
@@ -102,10 +117,17 @@ export default function PulsePage() {
           {view === "activity" && <RecentActivity />}
           {view === "value" && <ValueScreen />}
           {isMemoryView(view) && <MemoryList view={view} />}
+          {view === "everything" && <Everything />}
         </FocusedScreen>
       )}
     </div>
   );
+}
+
+/** Everything it knows, listed by kind (the link under What it knows). */
+function Everything() {
+  const pulse = usePulseData();
+  return <KnowsOverview pulse={pulse} view="everything" />;
 }
 
 type Tab = "overview" | "does";
@@ -135,9 +157,11 @@ function Overview({ view, lastVisit }: { view: Tab; lastVisit: string | null }) 
       />
       <div {...sectionPanelProps(idBase, view)} className="space-y-6">
         {view === "overview" ? (
-          <KnowsOverview pulse={pulse} lastVisit={lastVisit} />
+          <KnowsOverview pulse={pulse} />
         ) : (
           <>
+            {/* What it kept since the last visit, with Undo, folded to one line. */}
+            <NewSinceCard since={lastVisit} />
             <HeartbeatCard pulse={pulse} />
             <LeftOutOfBrief />
             <div className="grid gap-6 md:grid-cols-2">

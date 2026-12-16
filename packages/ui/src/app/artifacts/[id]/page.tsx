@@ -143,6 +143,11 @@ export default function ArtifactDetailPage() {
                 {formatTimestamp(art.created_at)}
                 {art.archived_at && " · archived"}
               </div>
+              {art.shared_by && (
+                <div className="text-sm text-fg-muted mt-1">
+                  Shared with you by {art.shared_by}. You can read it; only they can change it.
+                </div>
+              )}
               {art.supersedes_id && (
                 <div className="text-sm text-fg-muted mt-1">
                   Replaces an{" "}
@@ -156,9 +161,11 @@ export default function ArtifactDetailPage() {
               )}
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Link href={reviseHref(art)} className={buttonClass("primary", "md")}>
-                Revise in chat
-              </Link>
+              {!art.shared_by && (
+                <Link href={reviseHref(art)} className={buttonClass("primary", "md")}>
+                  Revise in chat
+                </Link>
+              )}
               <Button onClick={handleCopy}>{copied ? "Copied!" : "Copy"}</Button>
               {art.downloads.length > 0 && (
                 <OverflowMenu
@@ -171,6 +178,7 @@ export default function ArtifactDetailPage() {
                   }))}
                 />
               )}
+              {!art.shared_by && (
               <OverflowMenu
                 label="More actions"
                 items={[
@@ -187,6 +195,7 @@ export default function ArtifactDetailPage() {
                   },
                 ]}
               />
+              )}
             </div>
           </div>
 

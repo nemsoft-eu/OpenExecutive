@@ -245,6 +245,27 @@ async def test_memory_decisions_resource_serializes_list() -> None:
     assert json.loads(out) == [{"id": 7, "title": "Pricing"}]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected_reader"),
+    [
+        (mcp_server.McpCaller(5, False), 5),
+        # The principal with no roster id reads as the principal's person id.
+        (mcp_server.McpCaller(None, True), 3),
+    ],
+)
+async def test_memory_initiatives_reads_the_callers_own(
+    caller: mcp_server.McpCaller, expected_reader: int
+) -> None:
+    listing = Mock(return_value=[_Dumpable({"id": 1, "title": "Launch"})])
+    with patch.object(mcp_server, "_require_person", AsyncMock(return_value=caller)), patch(
+        "openexecutive.memory.episodic.list_initiatives", new=listing
+    ), patch("openexecutive.api.routes.today.principal_id", return_value=3):
+        out = await mcp_server.memory_initiatives()
+    assert json.loads(out) == [{"id": 1, "title": "Launch"}]
+    listing.assert_called_once_with(reader=expected_reader)
+
+
 # ---------------------------------------------------------------------------
 # Tool handlers.
 # ---------------------------------------------------------------------------

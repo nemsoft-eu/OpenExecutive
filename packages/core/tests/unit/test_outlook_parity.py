@@ -200,7 +200,6 @@ def test_outlook_turn_puts_the_reply_block_after_the_untrusted_mail() -> None:
     with (
         patch.object(poller, "get_settings", return_value=_settings()),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile",
               return_value=CompanyProfile()),
         patch("openexecutive.orchestrator.executive.Executive", _Executive),

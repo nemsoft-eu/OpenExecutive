@@ -6,6 +6,8 @@ import { useState } from "react";
 
 import Icon, { type IconName } from "@/components/Icon";
 import SidePanel from "@/components/ui/SidePanel";
+import WorkingLine from "@/components/WorkingLine";
+import { SHOW_ELAPSED_AFTER_MS, formatElapsed, plainLabel } from "@/lib/turnStatus";
 import {
   chipText,
   clock,
@@ -39,11 +41,12 @@ const PICTURES: Record<StepIcon, IconName> = {
 };
 const BY_KIND: Record<TimelineStep["kind"], IconName> = { look: "search", work: "sparkles", do: "check-circle" };
 
-// The site whose own icon a step shows: the site it opened, or the connected
-// app it reached (Stripe, HubSpot). A step on a page shows what it did there
-// (an eye, a pointer) instead.
+// The site whose own icon a step shows: the site it opened, or the app it
+// reached (Gmail, Outlook, Stripe), with the step's picture when that icon
+// won't load. A step on a page shows what it did there (an eye, a pointer)
+// instead.
 function siteShown(step: TimelineStep): string {
-  return step.site && (!step.icon || step.icon === "web" || step.icon === "app") ? step.site : "";
+  return step.site && step.icon !== "page" && step.icon !== "click" ? step.site : "";
 }
 
 // A website's own icon, fetched by the server; the step's picture if it has none.
@@ -206,15 +209,16 @@ export function StepsTimelineBody({ timeline, onClose }: { timeline: TurnTimelin
   );
 }
 
-// The chip on a reply, and on a turn while it works: "✓ 8 steps · 52s · See
-// what I did", or the step it is on now with "4 steps · 0:19". Tapping it
-// opens the timeline (StepsPanel), which the chat keeps open from the running
-// turn to its finished reply.
+// Under a finished reply, a small grey "See what I did ›"; on a turn while it
+// works, the plain working line (components/WorkingLine) with the step it is
+// on now. Tapping either opens the timeline (StepsPanel), which the chat keeps
+// open from the running turn to its finished reply.
 export default function StepsChip({
   timeline,
   elapsed,
   nowLabel,
   onOpen,
+  showMark = true,
 }: {
   timeline: TurnTimeline;
   elapsed?: number;
@@ -222,39 +226,38 @@ export default function StepsChip({
   // the answer once its steps are done).
   nowLabel?: string | null;
   onOpen: () => void;
+  // Off where the Executive's working mark already shows beside the line.
+  showMark?: boolean;
 }) {
   const chip = chipText(timeline, elapsed);
-  const now = timeline.done ? null : nowLabel || chip.now;
-  const { count } = chip;
-  const running = !timeline.done;
+  if (timeline.done) {
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-haspopup="dialog"
+        aria-label={`See what I did: ${chip.count}`}
+        className="mb-3 text-xs text-fg-muted hover:text-fg cursor-pointer"
+      >
+        See what I did ›
+      </button>
+    );
+  }
   // The app or site the running step is on, by its own icon.
-  const current = running && !nowLabel ? timeline.steps.find((s) => s.state === "current") : undefined;
+  const current = !nowLabel ? timeline.steps.find((s) => s.state === "current") : undefined;
   const nowSite = current ? siteShown(current) : "";
-  // A step that was stopped or didn't go through: no green tick.
-  const unsettled = timeline.steps.some((s) => s.state === "stopped" || s.state === "tried");
+  const seconds = elapsed ?? timeline.seconds;
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      aria-haspopup="dialog"
-      className="mb-3 inline-flex max-w-full items-center gap-2 rounded-full border border-accent/20 bg-accent/10 py-1 pl-1.5 pr-3 text-xs font-semibold text-accent hover:bg-accent/15 cursor-pointer"
-    >
-      {running ? (
-        <span className="ml-0.5 inline-block h-3.5 w-3.5 flex-shrink-0 rounded-full border-2 border-accent border-r-transparent animate-spin" aria-hidden="true" />
-      ) : unsettled ? (
-        <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-surface-overlay text-[10px] font-bold text-fg-muted" aria-hidden="true">
-          –
-        </span>
-      ) : (
-        <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-emerald-500 text-[10px] text-white" aria-hidden="true">
-          ✓
-        </span>
-      )}
-      {now && nowSite && <SiteIcon key={nowSite} site={nowSite} fallback={null} size="h-3.5 w-3.5" />}
-      {now && <span className="min-w-0 truncate" aria-live="polite">{now}</span>}
-      <span className={`flex-shrink-0 ${now ? "font-medium opacity-80" : ""}`}>{now ? `· ${count}` : count}</span>
-      <span className="flex-shrink-0 font-medium opacity-80">{now ? "›" : "· See what I did ›"}</span>
-    </button>
+    <div className="mb-3">
+      <WorkingLine
+        label={plainLabel(nowLabel || chip.now)}
+        elapsed={seconds * 1000 >= SHOW_ELAPSED_AFTER_MS ? formatElapsed(seconds * 1000) : null}
+        showMark={showMark}
+        icon={nowSite ? <SiteIcon key={nowSite} site={nowSite} fallback={null} size="h-3.5 w-3.5" /> : undefined}
+        onOpen={onOpen}
+        dialog
+      />
+    </div>
   );
 }
 

@@ -57,6 +57,9 @@ Delivery = Literal["instant", "digest"]
 # When Right now changes: a short chat message for a new point that needs
 # them, for any new point, or never (``briefing.right_now_ping``).
 RightNowPings = Literal["off", "important", "everything"]
+# How often their summaries come (``briefing.summary_rhythm``): the briefs
+# every day, or a week-ahead brief on Monday and a wrap-up on Friday.
+Summaries = Literal["daily", "weekly"]
 
 _HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
 
@@ -90,6 +93,9 @@ class NotificationSettings(BaseModel):
     # A teammate's own morning brief (``briefing.teammate_brief``): on by
     # default; the owner's brief is set up with the company.
     morning_brief: bool = True
+    # Daily or weekly summaries (``briefing.summary_rhythm``). Reminders,
+    # follow-ups and alerts are not summaries and are not affected.
+    summaries: Summaries = "daily"
     # IANA zone the quiet hours are read in; "" means the workspace's zone.
     timezone: str = Field(default="", max_length=64)
     updated_at: str = ""
@@ -149,6 +155,32 @@ def get_notification_settings(
     except Exception:
         logger.warning("notifications: malformed settings for person %s", person_id)
         return NotificationSettings()
+
+
+def read_summaries_strict(person_id: int, *, db_path: Path | None = None) -> Summaries | None:
+    """The person's summaries choice, or None when it can't be read (a
+    locked database). ``get_notification_settings`` reads a failure as the
+    defaults; a caller that must not take a failed read for "daily" (the
+    scheduler retiring the weekly review) reads it here instead."""
+    try:
+        conn = _connect(db_path)
+        try:
+            row = conn.execute(
+                f"SELECT settings_json FROM {TABLE} WHERE person_id = ?",  # noqa: S608
+                (person_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("notifications: couldn't read person %s's summaries", person_id, exc_info=True)
+        return None
+    if row is None:
+        return "daily"
+    try:
+        value = json.loads(row[0]).get("summaries", "daily")
+    except Exception:
+        return None
+    return value if value in ("daily", "weekly") else None
 
 
 def save_notification_settings(

@@ -24,7 +24,6 @@ def stub_agents(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, Any
             query: str,
             context: str = "",
             retrieved_knowledge: str = "",
-            episodic_context: str = "",
             failure_cases: str = "",
             department_memory: str = "",
             *,
@@ -38,7 +37,6 @@ def stub_agents(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, Any
                     "query": query,
                     "context": context,
                     "retrieved": retrieved_knowledge,
-                    "episodic": episodic_context,
                     "failures": failure_cases,
                     "department_memory": department_memory,
                 }

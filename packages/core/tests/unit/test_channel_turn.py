@@ -38,7 +38,6 @@ def turn_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr("openexecutive.knowledge.retriever.retrieve", retrieve)
     monkeypatch.setattr("openexecutive.knowledge.retriever.chat_builtin_results", lambda: 4)
-    monkeypatch.setattr("openexecutive.memory.episodic.format_for_prompt", lambda **_: "PROJECTS")
     monkeypatch.setattr(
         "openexecutive.memory.session_store.load_messages", lambda sid: list(seen["history"])
     )
@@ -85,7 +84,7 @@ def test_the_turn_gets_the_session_knowledge_and_the_persons_board(turn_env: dic
     )
     assert session.caller_person_id == 5 and chat["person_id"] == 5
     assert chat["retrieved_context"] == "KNOWLEDGE"
-    assert chat["episodic_context"] == "PROJECTS"
+    assert "episodic_context" not in chat
     assert chat["briefing_context"] == "BOARD"
     assert "Slack" in chat["channel_context_block"]
     assert result.response == "the answer" and result.person_id == 5
@@ -261,12 +260,12 @@ def test_reads_skip_knowledge_when_the_ask_is_not_the_persons_own(turn_env: dict
 
     assert asyncio.run(
         channel_turn.reads(session, query=None, person=person, is_dm=True)
-    ) == ("", "PROJECTS", "BOARD")
+    ) == ("", "BOARD")
     assert turn_env["retrieve"] == []
 
     assert asyncio.run(
         channel_turn.reads(session, query="what changed?", person=person, is_dm=True)
-    ) == ("KNOWLEDGE", "PROJECTS", "BOARD")
+    ) == ("KNOWLEDGE", "BOARD")
     assert turn_env["briefing"] == [(True, person), (True, person)]
 
 

@@ -287,10 +287,15 @@ def add_company_rule(request: Request, body: RuleIn) -> LeadOut:
         )
     except take_the_lead.RuleError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    _audit(
-        "Added an As me rule",
-        {"scope": "company", "kind": rule.kind, "value": rule.value, "effect": rule.effect},
-    )
+    # Whether this call made the rule, for a caller in the same request (the
+    # chat's "Added a rule" vs "Nothing added"): add_rule decided it under
+    # its write lock.
+    request.state.rule_created = rule.created
+    if rule.created:
+        _audit(
+            "Added an As me rule",
+            {"scope": "company", "kind": rule.kind, "value": rule.value, "effect": rule.effect},
+        )
     return _out(principal)
 
 

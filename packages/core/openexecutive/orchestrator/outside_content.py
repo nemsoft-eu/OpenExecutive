@@ -126,6 +126,15 @@ COMPANY = "company"
 # What proven mail from someone on the team quotes or forwards: other people's
 # words, whoever passed them on (``integrations.email_poller._proven_email_text``).
 QUOTED = "quoted"
+# A how-to the Executive kept on a turn that read outside text, opened again
+# (``orchestrator.learned_skill_tools``, ``memory.learned_skills``): checked
+# as a how-to (``content_scan.HOW_TO``), since its steps are written to the
+# assistant by design and only a step beyond its job is someone steering it.
+HOW_TO = "how_to"
+# The Executive's own replies in a chat, read again by the look-back
+# (``memory.chat_review``): checked as its replies (``content_scan.REPLIES``),
+# since only what they quote of someone else's words can steer it.
+REPLIES = "replies"
 # A read of the owner's own mailbox or notes (Act as me): checked like any
 # read (``check_mail_read``), but it decides the Act as me lockdown
 # (``delegation.lockdown.mail_lock_holds``), never ``TurnOutside.sources``.
@@ -203,6 +212,7 @@ _FETCH_TOOLS: dict[str, str] = {
     # server-side search never dispatches, and is marked from its result block.
     "web_search": WEB,
     "web_fetch": WEB,
+    "read_web_page": WEB,
     "read_texts": TEXTS,
 }
 
@@ -298,7 +308,9 @@ class TurnOutside:
     # Reads waiting for their check (``mark_pending``, ``settle``): source and
     # content.
     pending: list[tuple[str, Any]] = field(default_factory=list)
-    # Checks made this turn, a long text's pieces each (``content_scan.checks_a_turn``).
+    # Pieces of long texts and media reads checked this turn
+    # (``content_scan.checks_a_turn``); a text read that fits one check
+    # doesn't count (``_past_budget``).
     scans: int = 0
     # What the check flagged: source, categories and which item it was, in
     # words ("", or a mail's subject and sender) (``content_scan``, ``_flag``).
@@ -473,6 +485,9 @@ STEP_WORDS: dict[str, str] = {
     "upsert_person": "Add or change a contact",
     "read_document": "Open a link",
     "run_executive_research": "Search the web",
+    # The fork's client-side web tools (web_search_tool).
+    "web_search": "Search the web",
+    "web_fetch": "Open a web page",
     "run_script": "Run a script",
     "run_python_job": "Run a script",
     "run_workflow": "Run a workflow",
@@ -489,6 +504,38 @@ STEP_WORDS: dict[str, str] = {
     "microsoft_365__create-draft-email": "Draft an email",
     "microsoft_365__move-mail-message": "Move an email",
     "draft_artifact": "Save a draft",
+    "ack_alert": "Close a card",
+    "add_watchlist_entry": "Start a watch",
+    "answer_card": "Answer a card",
+    "cancel_followup": "Cancel a follow-up",
+    "close_open_loop": "Close a task",
+    "do_in_app": "Change a setting in the app",
+    "draft_workflow": "Draft a workflow",
+    "forget_fact": "Forget something",
+    "ghostwrite_email": "Write an email as you",
+    "keep_figure": "Keep a figure",
+    "leave_out_of_brief": "Leave something out of the brief",
+    "load_mcp_server": "Connect an app",
+    "mark_draft_sent": "Mark a draft as sent",
+    "move_followup": "Move a follow-up",
+    "propose_actions": "Suggest next steps",
+    "propose_form_values": "Fill in a form",
+    "propose_watch": "Suggest a watch",
+    "record_contact_note": "Note something about a contact",
+    "remember_fact": "Remember something",
+    "remind_me": "Set a reminder",
+    "remove_watchlist_entry": "Stop a watch",
+    "reopen_open_loop": "Reopen a task",
+    "resolve_roster_request": "Answer a request about People",
+    "save_file": "Save a file",
+    "save_my_email_attachment": "Save an email attachment",
+    "set_department_head": "Set who runs a department",
+    "suggest_workflow": "Suggest a workflow",
+    "tune_watchlist_entry": "Change a watch",
+    "update_company_profile": "Change the company profile",
+    "update_department_goal": "Update a goal",
+    "update_open_loop": "Update a task",
+    "update_reply_card": "Change a reply card",
     "google_workspace__modify_sheet_values": "Change a sheet",
     "google_workspace__create_spreadsheet": "Create a sheet",
     "google_workspace__create_doc": "Create a doc",
@@ -644,7 +691,12 @@ _SOURCE_WORDS: dict[str, str] = {
     MAIL: "An email I read",
     SENDER: "The email I'm answering",
     TEXTS: "A text I read",
+    HOW_TO: "A How I do things note I opened",
+    REPLIES: "Something in my earlier replies",
 }
+
+# A source whose check is told what it reads (``content_scan.scan``'s ``kind``).
+_KIND_OF: dict[str, str] = {HOW_TO: "how_to", REPLIES: "replies"}
 
 # Put before a read's result under Hands-off when the check couldn't read it:
 # nothing holds the turn, so the model is told to treat it as data.
@@ -764,18 +816,15 @@ def mark_pending(source: str, content: Any) -> None:
     _queue(state, source, content)
 
 
-async def _check(state: TurnOutside, content: Any) -> Any:
+async def _check(state: TurnOutside, content: Any, source: str = "") -> Any:
     from openexecutive.orchestrator import content_scan
 
     state.outside_read = True
-    cost = content_scan.checks_for(content)
-    if state.scans + cost > content_scan.checks_a_turn():
-        # Past the budget a read goes unchecked, and it holds like content
-        # too big to check: otherwise the read after the budget is a way past.
-        state.unvetted = True
+    if _past_budget(state, content_scan.checks_for(content), text=_one_look(content)):
         return content_scan.TOO_BIG
-    state.scans += cost
-    return _noted(state, await _unvetted_on_error(state, content_scan.scan(content)))
+    kind = _KIND_OF.get(source)
+    check = content_scan.scan(content, kind=kind) if kind else content_scan.scan(content)
+    return _noted(state, await _unvetted_on_error(state, check))
 
 
 async def _check_list(state: TurnOutside, entries: list[Any]) -> Any:
@@ -783,12 +832,47 @@ async def _check_list(state: TurnOutside, entries: list[Any]) -> Any:
     from openexecutive.orchestrator import content_scan
 
     state.outside_read = True
-    cost = content_scan.checks_for("\n".join(content_scan._as_text(e) for e in entries))
+    if _past_budget(state, content_scan.checks_for("\n".join(content_scan._as_text(e) for e in entries))):
+        return content_scan.TOO_BIG
+    return _noted(state, await _unvetted_on_error(state, content_scan.scan_list(entries)))
+
+
+def _one_look(content: Any) -> bool:
+    """Whether ``content`` is plain text, or text with at most one picture
+    beside it (a browser look and its screenshot, ``tool_images.content``):
+    the reads ``_past_budget`` lets through without counting."""
+    if isinstance(content, str):
+        return True
+    if not isinstance(content, list):
+        return False
+    pictures = 0
+    for block in content:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "image":
+            pictures += 1
+        elif kind != "text":
+            return False
+    return pictures <= 1
+
+
+def _past_budget(state: TurnOutside, cost: int, *, text: bool = True) -> bool:
+    """Whether a read of ``cost`` checks goes past the turn's budget, which
+    then marks the turn unvetted (it holds like content too big to check:
+    otherwise the long read after the budget is a way past). Only a long
+    text read in pieces counts: a read that fits one check is always
+    checked, so a turn that looks at many pages (a browser session) never
+    runs out and holds its later steps for a check it skipped. A read with
+    documents or more than one picture (an attachment) always counts; text
+    with one screenshot beside it (a look) doesn't (``_one_look``)."""
+    from openexecutive.orchestrator import content_scan
+
+    if cost <= 1 and text:
+        return False
     if state.scans + cost > content_scan.checks_a_turn():
         state.unvetted = True
-        return content_scan.TOO_BIG
+        return True
     state.scans += cost
-    return _noted(state, await _unvetted_on_error(state, content_scan.scan_list(entries)))
+    return False
 
 
 async def _unvetted_on_error(state: TurnOutside, check: Any) -> Any:
@@ -844,7 +928,7 @@ async def settle() -> None:
     # while this runs, and that read waits for the next settle.
     queued = state.pending[:]
     del state.pending[: len(queued)]
-    verdicts = await asyncio.gather(*(_check(state, content) for _, content in queued), return_exceptions=True)
+    verdicts = await asyncio.gather(*(_check(state, content, source) for source, content in queued), return_exceptions=True)
     from openexecutive.orchestrator import content_scan
 
     for (source, _), verdict in zip(queued, verdicts, strict=True):

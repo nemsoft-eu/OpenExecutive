@@ -5,7 +5,7 @@ inbound email's framing, headers and quoted chain, or a briefing card's
 body. Recorded under the person's peer, Honcho derives facts about the
 person from it ("<person> is associated with <the Executive's address>").
 Every entry point must hand ``memory_text`` — not the prompt — to the person
-sync, the per-department sync, episodic extraction and the open-loop pass,
+sync, the per-department sync and the open-loop pass,
 and fall back to ``user_message`` when it is not given.
 """
 from __future__ import annotations
@@ -73,21 +73,17 @@ def _provider() -> SimpleNamespace:
 
 def _drive(entry: str, **kwargs: Any) -> dict[str, list[str]]:
     """Run one turn through ``entry`` and return the text each post-turn pass
-    received: the person sync, the department sync, episodic extraction and
-    the open-loop pass."""
+    received: the person sync, the department sync and the open-loop pass."""
     from openexecutive.orchestrator.executive import Executive
     from openexecutive.orchestrator.session import Session
 
-    seen: dict[str, list[str]] = {"person": [], "dept": [], "extract": [], "loops": []}
+    seen: dict[str, list[str]] = {"person": [], "dept": [], "loops": []}
 
     def _sync_turn(user_message: str, *_a: Any, **_k: Any) -> None:
         seen["person"].append(user_message)
 
     def _dept_sync(_consulted: Any, user_message: str, *_a: Any, **_k: Any) -> None:
         seen["dept"].append(user_message)
-
-    def _extract(user_message: str, *_a: Any, **_k: Any) -> None:
-        seen["extract"].append(user_message)
 
     def _loops(user_message: str, *_a: Any, **_k: Any) -> None:
         seen["loops"].append(user_message)
@@ -112,11 +108,9 @@ def _drive(entry: str, **kwargs: Any) -> dict[str, list[str]]:
             "openexecutive.orchestrator.executive._sync_consulted_departments_to_honcho",
             new=_dept_sync,
         ),
-        patch("openexecutive.memory.episodic.schedule_extraction", new=_extract),
         patch("openexecutive.attunement.open_loops.schedule_open_loop_pass", new=_loops),
         # Person 42 is the principal speaking on a verified surface: this is
-        # about which text each pass reads, not who may be extracted from
-        # (test_extraction_gate).
+        # about which text each pass reads, not who may be remembered.
         patch(
             "openexecutive.orchestrator.content_trust.principal_speaking",
             return_value=True,
@@ -128,28 +122,26 @@ def _drive(entry: str, **kwargs: Any) -> dict[str, list[str]]:
 
 @pytest.mark.parametrize("entry", ["stream_chat", "stream_chat_with_committee", "chat"])
 def test_memory_text_is_what_every_post_turn_pass_reads(entry: str) -> None:
-    """Extraction and open loops only accept an item with a verbatim quote
+    """Open loops only accept an item with a verbatim quote
     from the text they get; the prompt would let a quoted Executive email
     satisfy that quote."""
     seen = _drive(entry, memory_text=MEMORY)
-    assert seen == {"person": [MEMORY], "dept": [MEMORY], "extract": [MEMORY], "loops": [MEMORY]}
+    assert seen == {"person": [MEMORY], "dept": [MEMORY], "loops": [MEMORY]}
 
 
 @pytest.mark.parametrize("entry", ["stream_chat", "stream_chat_with_committee", "chat"])
 def test_without_memory_text_the_message_is_recorded(entry: str) -> None:
     seen = _drive(entry)
-    assert seen == {"person": [PROMPT], "dept": [PROMPT], "extract": [PROMPT], "loops": [PROMPT]}
+    assert seen == {"person": [PROMPT], "dept": [PROMPT], "loops": [PROMPT]}
 
 
 def test_empty_memory_text_is_honoured_not_replaced_by_the_prompt() -> None:
     """An email with no subject, body or attachment yields "" — that must
-    record nothing for the person, not fall back to the framed prompt, and
-    gives extraction nothing to quote from (should_extract skips it)."""
+    record nothing for the person, not fall back to the framed prompt."""
     seen = _drive("stream_chat", memory_text="")
     # Not mirrored to peer memory at all: with no words of theirs, only the
     # reply would go, and it says nothing about them.
     assert seen["person"] == []
-    assert seen["extract"] == []
     assert seen["loops"] == [""]
 
 
@@ -204,7 +196,6 @@ def test_open_loop_pass_gets_the_turns_pinned_mode(
             "openexecutive.orchestrator.executive._sync_consulted_departments_to_honcho",
             new=lambda *a, **k: None,
         ),
-        patch("openexecutive.memory.episodic.schedule_extraction", new=lambda *a, **k: None),
         patch("openexecutive.attunement.open_loops.schedule_open_loop_pass", new=_loops),
     ):
         try:
@@ -252,7 +243,6 @@ def test_open_loop_pass_is_told_when_the_principal_is_verified(
                 "openexecutive.orchestrator.executive._sync_consulted_departments_to_honcho",
                 new=lambda *a, **k: None,
             ),
-            patch("openexecutive.memory.episodic.schedule_extraction", new=lambda *a, **k: None),
             patch(
                 "openexecutive.attunement.open_loops.schedule_open_loop_pass",
                 new=lambda *a, **k: seen.append(k.get("principal_verified")),
@@ -263,3 +253,56 @@ def test_open_loop_pass_is_told_when_the_principal_is_verified(
         set_audit_logger(None)
         people_registry.invalidate()
     assert seen == [True]
+
+
+@pytest.mark.parametrize("entry", ["stream_chat", "stream_chat_with_committee"])
+def test_open_loops_from_an_own_chat_are_that_persons(
+    entry: str, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both turn paths hand the open-loop pass whose chat it was
+    (``private_owner``), so a loop picked up there stays theirs."""
+    from openexecutive.audit import AuditLogger, set_audit_logger
+    from openexecutive.memory import episodic
+    from openexecutive.orchestrator.executive import Executive
+    from openexecutive.orchestrator.session import Session
+
+    monkeypatch.setattr(episodic, "DB_PATH", tmp_path / "turn.db")
+    set_audit_logger(AuditLogger(db_path=tmp_path / "turn.db"))
+    asked: list[Session] = []
+
+    def _owner(session: Session) -> int:
+        asked.append(session)
+        return 77
+
+    monkeypatch.setattr("openexecutive.orchestrator.executive.private_owner", _owner)
+    owners: list[Any] = []
+    session = Session(session_id=f"t-own-{entry}")
+
+    async def _run() -> None:
+        async for _ in getattr(Executive(), entry)(
+            PROMPT, session, person_id=42, peer_memory_context=""
+        ):
+            pass
+
+    with (
+        patch("openexecutive.orchestrator.executive.get_provider", return_value=_provider()),
+        patch("openexecutive.memory.honcho_client.sync_turn", new=lambda *a, **k: None),
+        patch(
+            "openexecutive.orchestrator.executive._sync_consulted_departments_to_honcho",
+            new=lambda *a, **k: None,
+        ),
+        patch(
+            "openexecutive.attunement.open_loops.schedule_open_loop_pass",
+            new=lambda *a, **k: owners.append(k.get("private_to_person_id")),
+        ),
+        patch(
+            "openexecutive.orchestrator.content_trust.principal_speaking",
+            return_value=True,
+        ),
+    ):
+        try:
+            asyncio.run(_run())
+        finally:
+            set_audit_logger(None)
+    assert owners == [77]
+    assert session in asked

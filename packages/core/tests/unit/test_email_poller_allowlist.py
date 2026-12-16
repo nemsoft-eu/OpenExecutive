@@ -145,7 +145,6 @@ def _capture_user_message_from_run_executive(
             return_value=empty_profile,
         ),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch.object(poller, "get_settings", return_value=_settings()),
     ):
         gateway = AsyncMock()
@@ -430,7 +429,6 @@ def _capture_chat_kwargs(from_addr: str) -> dict[str, Any]:
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile",
               return_value=SimpleNamespace(is_empty=lambda: True)),
         patch("openexecutive.knowledge.retriever.retrieve", new=lambda **_k: ""),
-        patch("openexecutive.memory.episodic.format_for_prompt", new=lambda: ""),
         patch.object(poller, "get_settings", return_value=_settings()),
         patch.object(poller, "_note_reply_outcome"),
     ):
@@ -457,7 +455,6 @@ def _capture_user_message_from_run_executive_held(from_addr: str, *, acknowledge
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile",
               return_value=SimpleNamespace(is_empty=lambda: True)),
         patch("openexecutive.knowledge.retriever.retrieve", new=lambda **_k: ""),
-        patch("openexecutive.memory.episodic.format_for_prompt", new=lambda: ""),
         patch.object(poller, "get_settings", return_value=_settings()),
     ):
         asyncio.run(poller._run_executive(

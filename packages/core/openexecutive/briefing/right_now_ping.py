@@ -3,7 +3,7 @@
 Right now (the /today header, ``briefing.right_now``) is rewritten through the
 day, but only someone looking at Home sees it change. When a rewrite adds a
 point, this sends the principal one short message on their own chat app, the
-way the briefs reach them (``scheduler.runner.deliver_to_person``, chat apps
+way the briefs reach them (``scheduler.notices``: their phone or browser, else chat apps
 only: Slack, Discord, Telegram, and any the install adds to
 ``delivery_order``; never email). Their reply lands in the same conversation
 (the scheduler saves what it sends there), so "yes, set it up" has context.
@@ -92,6 +92,15 @@ def plain_point(text: str) -> str:
     return out if len(out) <= _POINT_MAX else out[: _POINT_MAX - 1].rstrip() + "…"
 
 
+def ping_body(points: list[str]) -> str:
+    """The heads-up's one fact: the first point, and how many more."""
+    lines = [p for p in (plain_point(p) for p in points[:_POINTS_MAX]) if p]
+    if not lines:
+        return ""
+    more = len(lines) - 1
+    return lines[0] if not more else f"{lines[0].rstrip('.')} (and {more} more)"
+
+
 def ping_text(points: list[str]) -> str:
     """The message: one point on its own, or a short list; empty when no
     point has words left once links are taken out."""
@@ -172,11 +181,17 @@ async def _maybe_ping(
         return PingResult("quiet"), len(points)
     from openexecutive.attunement.outcomes import tag_proactive
     from openexecutive.orchestrator.people_tools import restrict_to_principal
-    from openexecutive.scheduler.runner import deliver_to_person
+    from openexecutive.scheduler import notices
 
-    # Built from their own mail and chats: only they may get it or read it back.
+    # A heads-up: their phone or browser where they have one, else their
+    # chat app (never email). Built from their own mail and chats: only they
+    # may get it or read it back.
+    note = notices.Notice(
+        notices.NEWS, "Something new on Home", ping_body(points), detail=text.removeprefix("Right now:\n") if "\n" in text else "",
+        line=f"Something new on Home: {ping_body(points)}", label=LABEL,
+    )
     with tag_proactive(SOURCE_RIGHT_NOW), restrict_to_principal():
-        delivery = await deliver_to_person(principal, text, label=LABEL, chat_only=True)
+        delivery = await notices.tell(principal, note, chat_only=True)
     if not delivery.ok:
         status = "no_chat_app" if delivery.reason == "no_channel" else "not_reached"
         return PingResult(status), len(points)

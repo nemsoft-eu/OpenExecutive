@@ -52,6 +52,8 @@ ResolvedVia = Literal["web", "slack", "discord", "telegram", "email", "people_pa
 
 # The alert that puts a pending request on /today.
 ALERT_SOURCE = "roster_request"
+# A note to the rest of the team about a new request (``tell_team``).
+TEAM_NOTE_SOURCE = "roster_note"
 ALERT_TAG_PREFIX = "roster_request:"
 
 # Held messages kept per request; later ones only bump ``message_count``.
@@ -722,6 +724,45 @@ def describe(request: RosterRequest) -> str:
     return f"Someone not on your People list wrote on {where}: {who}"
 
 
+def tell_team(request: RosterRequest, principal: Any, db_path: Path | None = None) -> list[int]:
+    """Tell everyone else on the team, on their Home, that someone not on
+    People wrote to the bot and got no answer: a note with nothing to press
+    (the principal has the card to add them). Never what they wrote. Returns
+    the note ids."""
+    from openexecutive.alerts.store import insert_alert
+    from openexecutive.people.store import list_people
+
+    where = channel_label(request.channel)
+    who = f"“{request.display_name}” (name unverified)" if request.display_name else "Someone"
+    owner = (getattr(principal, "full_name", "") or "The owner").split()[0]
+    ext = alert_external_id(request.id)
+    made: list[int] = []
+    for person in list_people(db_path=_resolve_db_path(db_path)):
+        if person.id is None or person.is_principal or person.archived or person.kind != "team":
+            continue
+        try:
+            note_id = insert_alert(
+                source=TEAM_NOTE_SOURCE,
+                external_id=f"{ext}:p{person.id}",
+                severity="medium",
+                headline=f"Someone not on People wrote on {where}"[:160],
+                body=(
+                    f"{who} sent me a message on {where}. They aren't on the People list, "
+                    f"so I didn't answer. {owner} can add them from Home."
+                ),
+                topic_tags=[ext],
+                dedup_key=f"{ext}:p{person.id}",
+                routed_to_person_id=person.id,
+                db_path=_resolve_db_path(db_path),
+            )
+        except Exception:
+            logger.exception("roster_requests: could not tell person %s about request %d", person.id, request.id)
+            continue
+        if note_id is not None:
+            made.append(int(note_id))
+    return made
+
+
 def surface_card(
     request: RosterRequest,
     principal_id: int | None,
@@ -780,6 +821,17 @@ def _clear_card(request_id: int, status: str, db_path: Path | None = None) -> No
         )
     except Exception:
         logger.warning("roster_requests: clearing the card for %d failed", request_id, exc_info=True)
+    # The team's notes about it ("… can add them from Home") are done too.
+    try:
+        from openexecutive.alerts.store import set_status_by_external
+        from openexecutive.people.store import list_people
+
+        ext = alert_external_id(request_id)
+        for person in list_people(include_archived=True, db_path=_resolve_db_path(db_path)):
+            if person.id is not None:
+                set_status_by_external(TEAM_NOTE_SOURCE, f"{ext}:p{person.id}", status, _resolve_db_path(db_path))
+    except Exception:
+        logger.warning("roster_requests: clearing the team's notes for %d failed", request_id, exc_info=True)
 
 
 def parse_alert_tag(topic_tags: list[str]) -> int | None:

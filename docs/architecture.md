@@ -237,9 +237,9 @@ advice_given      (id, timestamp, domain, query_summary, advice_summary)
 scheduled_actions (id, title, prompt, scheduled_for, status, channel_ref, ...)
 ```
 
-**Read path:** `format_for_prompt()` returns the 8 most recent decisions and all active initiatives as a `<past_decisions>` block, injected into the user turn at session start.
+**Projects:** no longer kept here. What a person is working on is a project topic page (`memory/topics.py`), kept by the conversation review once a chat goes quiet; the morning brief's top three and the weekly review read the principal's own project pages. The `initiatives` rows stay for the API and MCP readers but are not written by chat or read into any prompt.
 
-**Write path — LLM extraction:** After every Executive response, `schedule_extraction()` fires a background task that calls `claude-haiku-5-5` with a structured `store_memories` tool. Haiku decides whether the turn contains anything worth remembering and extracts it into typed fields. Results are written to SQLite without blocking the response stream.
+**Decisions** are standing facts (`memory/facts.py`), rendered in the STANDING FACTS block.
 
 ```
 User message + Executive response
@@ -475,7 +475,6 @@ Output: `company/profile.yaml` (gitignored).
 | `GET/PATCH/POST` | `/items/*` | Knowledge review queue |
 | `GET` | `/audit/logs` | Audit log read |
 | `GET/POST` | `/architecture/sections/*` | Self-documented architecture sections |
-| `GET/POST/PUT` | `/skills/*` | Skill registry |
 | `POST` | `/webhook/telegram` | Telegram webhook receiver |
 | `POST` | `/webhook/google-chat` | Google Chat webhook receiver |
 

@@ -145,7 +145,7 @@ def _teammate_fact(person_id: int, name: str, *, subject: str = "Cedar Court") -
 
 
 def _copied_decision(subject: str) -> int:
-    """A decision copied in from mail, which waits for the principal's OK."""
+    """A decision copied in from mail before nothing waited (set aside on the next open)."""
     row, _ = facts.record_fact(subject=subject, statement=f"{subject} decided.", source_quote="q",
                                decision=True, source_channel="decisions:email")
     with facts._conn() as conn:
@@ -168,7 +168,7 @@ def test_a_teammate_sees_attribution_and_what_they_may_retire(
     assert by_id[sams]["source_quote"] == "Sam Lee said it" and by_id[kims]["source_quote"] == ""
     assert by_id[principals]["source_quote"] == ""
     assert all(f["session_id"] is None and f["recorded_by_person_id"] is None for f in body["facts"])
-    assert body["retirable_ids"] == [sams] and body["can_review"] is False
+    assert body["retirable_ids"] == [sams]
 
 
 def test_a_teammate_retires_only_their_own(monkeypatch: pytest.MonkeyPatch, db: list[dict[str, Any]]) -> None:
@@ -191,22 +191,14 @@ def test_a_teammates_fact_replaces_the_principals_at_once(monkeypatch: pytest.Mo
     assert _as_teammate(monkeypatch, SAM).get("/memories/facts").json()["retirable_ids"] == [sams]
 
 
-def test_the_principal_approves_and_declines_copied_decisions(
-    monkeypatch: pytest.MonkeyPatch, db: list[dict[str, Any]],
-) -> None:
-    first = _copied_decision("Cedar Court")
-    second = _copied_decision("Oak Row")
-    assert _as_teammate(monkeypatch, SAM).post(f"/memories/facts/{first}/approve").status_code == 403
+def test_nothing_waits_for_the_principals_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A decision copied in from mail is set aside, not handed to anyone to
+    approve, and there is no route to approve one."""
+    copied = _copied_decision("Cedar Court")
     client = _client(monkeypatch, principal=True)
-    assert client.get("/memories/facts").json()["can_review"] is True
-    approved = client.post(f"/memories/facts/{first}/approve")
-    assert approved.status_code == 200 and approved.json()["status"] == "active"
-    assert client.post(f"/memories/facts/{first}/approve").status_code == 409
-    declined = client.post(f"/memories/facts/{second}/decline", json={"reason": "not signed yet"})
-    assert declined.json()["status"] == "declined"
-    reviews = [r for r in db if r["event_type"] == "fact_reviewed"]
-    assert [r["details"]["decision"] for r in reviews] == ["approved", "declined"]
-    assert all(r["private"] is True for r in reviews)
+    [row] = [f for f in client.get("/memories/facts").json()["facts"] if f["id"] == copied]
+    assert row["status"] == "declined"
+    assert client.post(f"/memories/facts/{copied}/approve").status_code in (404, 405)
 
 
 def test_an_approved_fact_is_the_principals_to_retire(

@@ -73,9 +73,10 @@ def _asked(mid: str = "s1", thread: str = "t9", *, to: str = DANA, days: float =
 
 
 def _on(person: Any, level: str) -> None:
-    """Handle it for me on, with Approvals at ``level``."""
+    """Handle it for me and follow-ups on, with Approvals at ``level``."""
     _PICKED[0] = _LEVEL[level]
     inbox.set_watch(person.id, True, updated_by="test")
+    inbox.set_follow_ups(person.id, True, updated_by="test")
 
 
 def _cards() -> list[Any]:
@@ -168,6 +169,49 @@ def test_one_follow_up_per_email_ever(owner: Any, models: dict[str, Any]) -> Non
     follow_ups._LAST_LOOK.clear()
     _scan(owner, mailbox, NOW + timedelta(hours=2))
     assert len(mailbox.specs) == 1
+
+
+@pytest.mark.parametrize("level", ["careful", "hands_off"])
+def test_follow_ups_are_off_until_they_turn_them_on(owner: Any, models: dict[str, Any], level: str) -> None:
+    """Draft replies to my inbox alone never brings follow-ups with it: they
+    write to people the person wrote to first, so only they turn them on."""
+    _PICKED[0] = _LEVEL[level]
+    inbox.set_watch(owner.id, True, updated_by="test")
+    assert inbox.get_watch(owner.id).follow_ups is False
+    mailbox = FakeInbox()
+    mailbox.add(_asked())
+    _scan(owner, mailbox)
+    assert "list:sent" not in mailbox.calls and _cards() == [] and mailbox.sent == []
+
+
+def test_it_never_follows_up_on_its_own_follow_up(owner: Any, models: dict[str, Any]) -> None:
+    """A follow-up is itself sent mail that asked something and got no
+    answer: three days on, it must not be chased again."""
+    _on(owner, "hands_off")
+    mailbox = FakeInbox()
+    mailbox.add(_asked(days=4))
+    _scan(owner, mailbox)
+    assert mailbox.sent == ["d1"]
+    # The follow-up as it sits in their Sent mail: the thread's last message,
+    # asking whether they had a chance to look, and still unanswered.
+    nudge = mailbox.threads["t9"].messages[-1]
+    assert nudge.id == "sent-d1" and "SENT" in nudge.labels
+    nudge.text = "Hi Dana, did you get a chance to look at this?"
+    nudge.from_addr = OWNER
+    nudge.to = [DANA]
+    follow_ups._LAST_LOOK.clear()
+    _scan(owner, mailbox, NOW + timedelta(days=4))
+    assert mailbox.sent == ["d1"] and len(_cards()) == 1
+
+
+def test_a_dismissed_follow_up_is_not_written_again(owner: Any, models: dict[str, Any]) -> None:
+    _on(owner, "careful")
+    mailbox = FakeInbox()
+    mailbox.add(_asked())
+    _scan(owner, mailbox)
+    [card] = _cards()
+    assert ledger.close_externally(card.id, reason="dismissed")
+    assert follow_ups.followed_up_threads(owner.id) == {"t9"}
 
 
 def test_it_looks_at_most_once_an_hour(owner: Any, models: dict[str, Any]) -> None:
@@ -285,3 +329,19 @@ def test_on_balanced_only_a_topic_waits(owner: Any, body: str, code: str | None)
 def test_a_long_nudge_is_not_refused_for_its_length(owner: Any) -> None:
     _on(owner, "hands_off")
     assert _check(owner, _nudge(body="Hi Dana, " + "just checking in. " * 300)) is None
+
+
+def test_one_follow_up_per_thread_however_many_other_cards(owner: Any, models: dict[str, Any]) -> None:
+    """Other reply cards, however many, never push an old follow-up out of
+    the count."""
+    _on(owner, "careful")
+    mailbox = FakeInbox()
+    mailbox.add(_asked())
+    _scan(owner, mailbox)
+    for n in range(30):
+        ledger.create_decision_instance(
+            decision_class="delegation_reply", department="", originating_session_id=None,
+            proposed_payload={"thread_id": f"other{n}"}, idempotency_key=None, gate_mode="propose",
+            approver_person_id=owner.id, confidence=None,
+        )
+    assert follow_ups.followed_up_threads(owner.id) == {"t9"}

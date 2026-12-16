@@ -5,7 +5,7 @@ completion). PR-E adds a third: a cron tick that re-runs the workflow
 every ``watchlist_research_interval_minutes`` (default 360). The cost
 shape of a research run is real — 7 LLM calls × web_search — so each
 tick first computes a fingerprint of the inputs the workflow reads
-(company profile, active initiatives, existing watchlist slugs) and
+(company profile, existing watchlist slugs, departments, decisions) and
 SKIPS the run when nothing has changed since the last successful
 research. First tick after any meaningful state change runs
 immediately; quiet days are free.
@@ -85,14 +85,14 @@ def compute_research_state_hash(db_path: Path | None = None) -> str:
     """Hash the inputs the research workflow reads.
 
     The inputs are: the company profile's prompt-form text, the
-    titles + statuses of every active initiative, the slug+target list of
+    slug+target list of
     every enabled, ACTIVE watchlist row, each department's watched
     entities / charter scope / goal key results, and the recent episodic
     decisions that name something in the grounding vocabulary. A change
     to any of these invalidates the prior research; everything else is
     irrelevant.
 
-    Only *matching* decisions count: the chat memory extractor writes
+    Only *matching* decisions count: chat writes
     decisions freely, and one that names nothing the policy knows cannot
     change what the policy would do, so it must not trigger a 7-specialist
     re-run.
@@ -128,23 +128,6 @@ def compute_research_state_hash(db_path: Path | None = None) -> str:
         logger.exception("research.scheduler: profile load failed")
         return "error:profile"
 
-    initiatives: list = []
-    try:
-        from openexecutive.memory.episodic import DB_PATH, get_active_initiatives
-
-        parts.append("INITIATIVES:")
-        # `get_active_initiatives` binds DB_PATH at def time; route
-        # through the resolver so monkeypatched DB_PATH in tests
-        # (and any future multi-DB harness) actually takes effect.
-        initiatives = list(get_active_initiatives(db_path=db_path or DB_PATH))
-        for i in sorted(initiatives, key=lambda x: (getattr(x, "title", "") or "")):
-            parts.append(
-                f"{getattr(i, 'title', '')}::{getattr(i, 'status', '')}"
-            )
-    except Exception:
-        logger.exception("research.scheduler: initiatives load failed")
-        parts.append("INITIATIVES_ERROR")
-
     try:
         from openexecutive.monitoring import store as monitoring_store
         from openexecutive.monitoring.models import MODE_ACTIVE
@@ -176,7 +159,7 @@ def compute_research_state_hash(db_path: Path | None = None) -> str:
         # The same vocabulary the policy grounds with (minus watch labels,
         # which never ground), so a decision moves the hash exactly when it
         # would move a classification.
-        vocabulary = watch_policy.grounding_vocabulary(profile, initiatives, [], departments)
+        vocabulary = watch_policy.grounding_vocabulary(profile, [], departments)
         return [
             f"{getattr(decision, 'id', '')}::{str(getattr(decision, 'summary', '') or '')[:120]}"
             for decision in watch_policy.recent_decisions(db_path=db_path)
@@ -260,7 +243,7 @@ def _research_run_is_stale(last_run_ts: str | None, now: datetime) -> bool:
     """Return True when the staleness floor says "run anyway".
 
     The skip-if-unchanged fingerprint only sees *internal* state (profile,
-    initiatives, watchlist). It is blind to purely-external change — exactly
+    watchlist, departments, decisions). It is blind to purely-external change — exactly
     the thing the research council exists to catch. The staleness floor
     bounds that blindness: once ``watchlist_research_max_staleness_hours``
     have elapsed since the last successful run, the next tick runs even if
@@ -299,7 +282,7 @@ def clear_research_run_history(db_path: Path | None = None) -> int:
 
     The skip-if-unchanged gate (``_last_successful_research_run``) decides
     skip-or-run from the most recent ``EVENT_RAN`` row. Fixture load/unload
-    wipes the profile + initiatives + watchlist that feed the state
+    wipes the profile + watchlist that feed the state
     fingerprint, but deliberately preserves ``audit_log`` (the operator's
     /audit history). Without clearing these three event types on load, a
     freshly-loaded fixture whose fingerprint matches a prior run makes the
@@ -456,7 +439,7 @@ async def run_watchlist_research_scan(
     if state_unchanged and not stale:
         audit_log(
             EVENT_SKIPPED,
-            "Watchlist research skipped — no profile/initiative/watchlist change",
+            "Watchlist research skipped — no profile/watchlist change",
             actor="scheduler",
             details={"state_hash": state_hash},
         )
@@ -605,7 +588,7 @@ async def run_watchlist_research_scan(
         # so skip-if-unchanged could never engage and a full research pass
         # would burn every interval (the "full research every 2h" bug).
         # Storing the post-run state lets an otherwise-unchanged next tick
-        # skip; genuine profile/initiative/user-watchlist edits still
+        # skip; genuine profile/user-watchlist edits still
         # diverge and trigger a fresh run. Caveat: an edit that lands while
         # this run is mid-flight is folded into the post-run baseline, so
         # it's picked up by the staleness-floor run rather than the very

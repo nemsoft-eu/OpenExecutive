@@ -23,7 +23,7 @@ already uses on org-state signals; the only new piece is the upstream
 research phase that produces the findings.
 
 Pipeline:
-  1. ``gather_context`` — load company profile, active initiatives,
+  1. ``gather_context`` — load company profile, the
      existing watchlist (so specialists don't re-propose what's already
      monitored).
   2. ``research_specialists`` — fan out via asyncio.gather to seven
@@ -304,7 +304,7 @@ def _build_watchlist_system(max_direct: int, max_suggest: int) -> str:
         "list trusted.\n\n"
         "## WHAT BELONGS ON THE WATCHLIST\n\n"
         "An ongoing, externally-observable source tied to a NAMED company "
-        "entity — a competitor, vendor, ticker or initiative from the company "
+        "entity — a competitor, vendor or ticker from the company "
         "context, or an entity a department watches or a recent decision "
         "names — that we'd want flagged when it next changes: a public "
         "competitor's ticker or filings, a vendor's status page, a competitor's "
@@ -315,8 +315,8 @@ def _build_watchlist_system(max_direct: int, max_suggest: int) -> str:
         "  - Propose at most a handful of sources; most runs warrant zero or "
         f"one. Policy adds at most {max_direct} on its own and files at most "
         f"{max_suggest} suggestions per run — extra proposals are dropped.\n"
-        "  - `grounding_entity` MUST name the competitor / vendor / ticker / "
-        "initiative from the company context this source is about. For a "
+        "  - `grounding_entity` MUST name the competitor / vendor / ticker "
+        "from the company context this source is about. For a "
         "stock / edgar watch the entity is the ticker itself (e.g. 'ACME').\n"
         "  - `target` MUST be concrete and real: a ticker symbol, or a URL "
         "taken from a finding's `urls` list — do NOT invent feed URLs. If you "
@@ -386,8 +386,7 @@ class ExecutiveResearchWorkflow(Workflow):
                 id="gather_context",
                 title="Gather company context",
                 description=(
-                    "Load company profile, active initiatives, and the "
-                    "existing watchlist."
+                    "Load company profile and the existing watchlist."
                 ),
             ),
             WorkflowStepDef(
@@ -478,7 +477,6 @@ class ExecutiveResearchWorkflow(Workflow):
             step_title="Gather company context",
         )
 
-        from openexecutive.memory.episodic import get_active_initiatives
         from openexecutive.monitoring import store as monitoring_store
         from openexecutive.onboarding.profile_builder import load_or_create_profile
 
@@ -490,12 +488,6 @@ class ExecutiveResearchWorkflow(Workflow):
                 type="error", message="Could not load company profile",
             )
             return
-
-        try:
-            initiatives = get_active_initiatives()
-        except Exception:
-            logger.exception("research: get_active_initiatives failed")
-            initiatives = []
 
         try:
             existing_watchlist = monitoring_store.list_watchlist()
@@ -516,7 +508,6 @@ class ExecutiveResearchWorkflow(Workflow):
 
         research_context = _render_research_context(
             profile=profile,
-            initiatives=initiatives,
             existing_watchlist=existing_watchlist,
             note=inputs.note,
             decisions=decisions,
@@ -528,7 +519,6 @@ class ExecutiveResearchWorkflow(Workflow):
             step_id="gather_context",
             summary=(
                 f"profile_loaded={profile is not None and not profile.is_empty()} "
-                f"initiatives={len(initiatives)} "
                 f"existing_watchlist={len(existing_watchlist)} "
                 f"departments={len(departments)} decisions={len(decisions)}"
             ),
@@ -690,7 +680,7 @@ class ExecutiveResearchWorkflow(Workflow):
         try:
             watchlist_calls = await _watchlist_analysis_loop(
                 deduped, existing_watchlist,
-                profile=profile, initiatives=initiatives,
+                profile=profile,
                 departments=departments, decisions=decisions,
             )
         except Exception:
@@ -972,7 +962,6 @@ async def _watchlist_analysis_loop(
     existing_watchlist: list[Any],
     *,
     profile: Any = None,
-    initiatives: list[Any] | None = None,
     departments: list[Any] | None = None,
     decisions: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1083,7 +1072,7 @@ async def _watchlist_analysis_loop(
 
     ctx = watch_policy.PolicyContext(
         vocabulary=watch_policy.grounding_vocabulary(
-            profile, list(initiatives or []), list(existing_watchlist), list(departments or []),
+            profile, list(existing_watchlist), list(departments or []),
         ),
         priority_terms=watch_policy.priority_terms(profile),
         existing=list(existing_watchlist),
@@ -1151,7 +1140,6 @@ _SYNTHESIS_EXCLUDED_TOOLS = frozenset({
 def _render_research_context(
     *,
     profile: Any,
-    initiatives: list[Any],
     existing_watchlist: list[Any],
     note: str,
     decisions: list[Any] | None = None,
@@ -1191,19 +1179,6 @@ def _render_research_context(
         parts.append(profile_block)
         parts.append("")
 
-    if initiatives:
-        parts.append("ACTIVE INITIATIVES:")
-        for i in initiatives[:20]:
-            title = getattr(i, "title", "")
-            status = getattr(i, "status", "")
-            summary = getattr(i, "summary", "")
-            if title:
-                line = f"- {title} ({status})"
-                if summary:
-                    line = f"{line}: {summary[:120]}"
-                parts.append(line)
-        parts.append("")
-
     if existing_watchlist:
         parts.append("ALREADY ON THE WATCHLIST:")
         for item in existing_watchlist[:50]:
@@ -1220,7 +1195,7 @@ def _render_research_context(
         parts.append("RECENT DECISIONS:")
         for d in decisions[:10]:
             # One line per decision: the summary is free text written by
-            # the chat memory extractor, so an embedded newline must not be
+            # chat, so an embedded newline must not be
             # able to forge another labelled line of this turn.
             summary = " ".join(str(getattr(d, "summary", "") or "").split())
             if not summary:

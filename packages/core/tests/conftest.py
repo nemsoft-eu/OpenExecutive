@@ -24,6 +24,18 @@ os.environ.pop("CALLER_ASSERTION_PUBLIC_KEYS", None)
 # whole suite and fail those tests for a reason nothing in them mentions.
 os.environ.pop("KNOWLEDGE_DISTANCE_THRESHOLD", None)
 os.environ.pop("KNOWLEDGE_BUILTIN_DISTANCE_THRESHOLD", None)
+# Memory matching by meaning (memory/meaning.py) loads the knowledge base's
+# embedding model on first use. Tests match memory by words, as their rows
+# were written for; tests of meaning itself turn it on with a fake model.
+os.environ["MEMORY_MEANING_MATCH"] = "false"
+# Topic pages (memory/topics.py) add a model call to every look-back; the
+# look-back's own tests script that model one call at a time. Tests of the
+# pages turn them on.
+os.environ["TOPIC_PAGES_ENABLED"] = "false"
+# The app's startup doesn't load the own-words list in a thread: a build
+# still running after a TestClient closes would set the list under the
+# own_words tests that reset it (test_content_scan.py).
+os.environ["OWN_WORDS_WARM_AT_START"] = "false"
 
 # The same trap, one layer down. `Settings` reads the deployment's `.env`, so
 # the suite inherits whatever the developer's machine happens to be running.
@@ -115,7 +127,7 @@ def _content_scan_unchecked(monkeypatch: pytest.MonkeyPatch):
     and the level tests give it verdicts of their own."""
     from openexecutive.orchestrator import content_scan
 
-    async def unchecked(content: object, *, model: str | None = None) -> content_scan.Verdict:
+    async def unchecked(content: object, *, model: str | None = None, kind: str = "") -> content_scan.Verdict:
         return content_scan.UNCHECKED
 
     async def list_unchecked(entries: list[object], *, model: str | None = None) -> content_scan.Verdict:

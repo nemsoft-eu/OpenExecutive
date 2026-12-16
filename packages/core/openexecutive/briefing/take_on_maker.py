@@ -245,13 +245,17 @@ WATCHING = "watching news and pages"
 
 class OnItsOwn:
     """What the Executive already does for one person without being asked,
-    so the list never offers it: As you's replies to their inbox and its
-    follow-ups on their unanswered email (one setting, ``handle_it.get``),
-    and the watches it checks (``watched``: what each one checks, while the
+    so the list never offers it: As you's replies to their inbox
+    (``handle_it.get``), its follow-ups on their unanswered email (only when
+    they also turned follow-ups on, ``InboxWatch.follow_ups``), and the watches it checks (``watched``: what each one checks, while the
     background ``monitor`` job runs)."""
 
-    def __init__(self, *, inbox: bool = False, watched: list[str] | None = None) -> None:
+    def __init__(
+        self, *, inbox: bool = False, follow_ups: bool | None = None, watched: list[str] | None = None,
+    ) -> None:
         self.inbox = inbox
+        # Follow-ups need the inbox too; None means "as the inbox".
+        self.follow_ups = inbox if follow_ups is None else inbox and follow_ups
         self.watched = watched or []
 
     @property
@@ -259,7 +263,10 @@ class OnItsOwn:
         return bool(self.watched)
 
     def lines(self) -> list[str]:
-        return ([REPLIES, FOLLOW_UPS] if self.inbox else []) + ([WATCHING] if self.watching else [])
+        return (
+            ([REPLIES] if self.inbox else []) + ([FOLLOW_UPS] if self.follow_ups else [])
+            + ([WATCHING] if self.watching else [])
+        )
 
     def watches(self, text: str) -> bool:
         """Whether ``text`` (a watch offer) names something already watched."""
@@ -279,13 +286,16 @@ def on_its_own(person: Any) -> OnItsOwn:
     """What runs on its own for ``person`` (a People row, or None). Never
     raises: unreadable is off, so the list offers it."""
     inbox = False
+    follow_ups = False
     watched: list[str] = []
     person_id = getattr(person, "id", None)
     if person_id is not None:
         try:
             from openexecutive.delegation import handle_it
+            from openexecutive.delegation import inbox as inbox_watch
 
             inbox = handle_it.get(person_id).enabled
+            follow_ups = inbox and inbox_watch.get_watch(person_id).follow_ups
         except Exception:
             logger.warning("take_on_maker: As you unreadable", exc_info=True)
     try:
@@ -297,7 +307,7 @@ def on_its_own(person: Any) -> OnItsOwn:
             ]
     except Exception:
         logger.warning("take_on_maker: watches unreadable", exc_info=True)
-    return OnItsOwn(inbox=inbox, watched=watched)
+    return OnItsOwn(inbox=inbox, follow_ups=follow_ups, watched=watched)
 
 
 def _goals() -> list[str]:
@@ -574,7 +584,7 @@ def check(
     apps = {a.casefold() for a in inputs.apps}
     team = [(n.casefold(), e) for n, e in inputs.team]
     senders = [(n.casefold(), e) for n, e in inputs.senders] if inputs.own.inbox else []
-    unanswered = [(n.casefold(), e) for n, e in inputs.unanswered] if inputs.own.inbox else []
+    unanswered = [(n.casefold(), e) for n, e in inputs.unanswered] if inputs.own.follow_ups else []
     me = [(_clean_name(n).casefold(), e) for n, e in inputs.me if _clean_name(n) or e]
     # Everyone named with an address in what the pass read (a meeting's
     # guests, a stuck thread), so a namesake there isn't taken for the reader.
@@ -861,7 +871,11 @@ def due(email: str, inputs: Inputs, now: datetime | None = None, *, short: bool 
 
 async def run_pass(email: str, inputs: Inputs) -> int:
     """Write and keep this person's offers. Returns how many were new; 0 on
-    any failure (the pass is recorded either way, so a failure waits a day)."""
+    any failure. A pass that got an answer is recorded, so the same inputs
+    aren't asked about again; one that got none (the call failed, or the
+    reply held no list) is forgotten and may run again after
+    ``CHECK_AGAIN`` (Test lab 12-05: a list left empty for hours, three runs
+    in a row, because one failed pass counted as done)."""
     from openexecutive.agents.utility_fast import get_fast_model
     from openexecutive.audit.usage import log_model_usage
     from openexecutive.providers import get_provider
@@ -870,18 +884,35 @@ async def run_pass(email: str, inputs: Inputs) -> int:
     if not person or person in _in_flight:
         return 0
     _in_flight.add(person)
+    answered = False
     try:
         await asyncio.to_thread(take_on.record_pass, person, inputs.hash)
         model = take_on.hooks.background_model() or get_fast_model()
         response = await get_provider(model).messages_create(
             model=model,
-            max_tokens=1200,
+            # Room for four offers in a wordier model's hand: a reply cut off
+            # mid-list holds no list at all.
+            max_tokens=2000,
             system=SYSTEM,
             messages=[{"role": "user", "content": inputs.text}],
         )
+        answered = True
         log_model_usage(response, model=model, actor="take_on")
         raw = "".join(getattr(b, "text", "") for b in response.content if getattr(b, "type", "") == "text")
         items = _parse(raw)
+        cut_off = getattr(response, "stop_reason", "") == "max_tokens"
+        # A reply that ran out of room holds no whole answer, even an empty
+        # list somewhere inside it.
+        if not items and (cut_off or not _answered_none(raw)):
+            # A reply with no list (whole or cut off) tends to come back the
+            # same over the same inputs, and is paid for: it counts toward
+            # GIVE_UP. A failed call doesn't.
+            await asyncio.to_thread(_retry_later, person, inputs.hash, unparsed=True)
+            logger.warning(
+                "take_on_maker: the pass got no list to read%s; it runs again later",
+                " (the reply was cut off)" if getattr(response, "stop_reason", "") == "max_tokens" else "",
+            )
+            return 0
         dropped: dict[str, int] = {}
         turned_down = await asyncio.to_thread(take_on.turned_down_kinds, person)
         offers = mixed(check(items, inputs, turned_down, dropped), inputs.listed, dropped)
@@ -890,12 +921,87 @@ async def run_pass(email: str, inputs: Inputs) -> int:
             len(items) if isinstance(items, list) else 0, len(offers), dropped or "none",
             " (the reply was cut off)" if getattr(response, "stop_reason", "") == "max_tokens" else "",
         )
-        return await asyncio.to_thread(take_on.put_made, person, offers)
+        kept = await asyncio.to_thread(take_on.put_made, person, offers)
+        _misses.pop(person, None)
+        _unparsed.pop(person, None)
+        return kept
     except Exception:
-        logger.warning("take_on_maker: the pass failed", exc_info=True)
+        logger.warning("take_on_maker: the pass failed; it runs again later", exc_info=True)
+        # After a paid reply, a failure reading or keeping it tends to happen
+        # the same way each time over the same inputs, so it counts toward
+        # GIVE_UP; a failed call doesn't.
+        await asyncio.to_thread(_retry_later, person, inputs.hash, unparsed=answered)
         return 0
     finally:
         _in_flight.discard(person)
+
+
+def _answered_none(raw: str) -> bool:
+    """Whether a whole reply (not cut off) is the model saying there is
+    nothing to offer: an empty array, or words with no list at all ("Nothing
+    here calls for a step"), as against nothing back or an offer that didn't
+    parse (an empty ``"preview": []`` inside a broken offer is not an answer:
+    a reply with any object, or a list of plain strings, in it never is)."""
+    return bool(raw.strip()) and "{" not in raw and not _STRING_LIST.search(raw)
+
+
+# A list of plain strings (offers written without their fields) is a list
+# that didn't parse, not an answer of none.
+_STRING_LIST = re.compile(r'\[\s*"')
+
+
+# Passes in a row that got no answer, per person: past ``RETRIES`` the pass
+# backs off to the usual spacing (``TOP_UP_EVERY`` while the list is short,
+# else ``PASS_EVERY``) instead of calling every ``CHECK_AGAIN``, but is
+# never recorded as done over those inputs, so a long outage doesn't leave
+# the list empty until what it reads changes.
+RETRIES = 2
+# Past this many replies in a row with no list (offers that never parse, or
+# a reply always cut off), the failure is taken to be the same every time:
+# the pass counts as done over its inputs, as it did before, and waits until
+# what it reads changes. Failed calls never count here, so an outage never
+# gets there; a failure after the reply came back (reading or keeping it)
+# does.
+GIVE_UP = 5
+_misses: dict[str, int] = {}
+_unparsed: dict[str, int] = {}
+# The inputs those counts are about: new inputs start the counts over.
+_miss_inputs: dict[str, str] = {}
+
+
+def _retry_later(person: str, input_hash: str, *, unparsed: bool = False) -> None:
+    """A pass that got no answer runs again on a read after ``CHECK_AGAIN``,
+    not after a day, up to ``RETRIES`` times in a row; then at the usual
+    spacing, over the same inputs too. ``unparsed``: a reply with no list,
+    which ``GIVE_UP`` of in a row settle. Never raises."""
+    if _miss_inputs.get(person) != input_hash:
+        _misses.pop(person, None)
+        _unparsed.pop(person, None)
+        _miss_inputs[person] = input_hash
+    misses = _misses.get(person, 0) + 1
+    _misses[person] = misses
+    streak = _unparsed.get(person, 0) + 1 if unparsed else 0
+    _unparsed[person] = streak
+    if misses > RETRIES:
+        # The count stays until a pass gets a list, so a failure that keeps
+        # happening runs once each usual spacing, not RETRIES more times.
+        try:
+            # Under GIVE_UP: when it ran, but over nothing, so ``due`` waits
+            # the usual spacing, then runs it whatever the inputs. At it:
+            # over its inputs, as a pass that got an answer.
+            take_on.record_pass(person, input_hash if streak >= GIVE_UP else "")
+            if streak >= GIVE_UP:
+                # Settled over these inputs: new ones start with fresh retries.
+                _misses.pop(person, None)
+                _unparsed.pop(person, None)
+        except Exception:  # noqa: BLE001 - the pass row stays as it was
+            logger.warning("take_on_maker: couldn't mark the failed pass", exc_info=True)
+        return
+    try:
+        take_on.forget_pass(person)
+    except Exception:  # noqa: BLE001 - at worst it waits for the usual pass
+        logger.warning("take_on_maker: couldn't forget the failed pass", exc_info=True)
+    _checked[person] = datetime.now(UTC)
 
 
 def soon(email: str, now: datetime | None = None, *, short: bool = False) -> bool:

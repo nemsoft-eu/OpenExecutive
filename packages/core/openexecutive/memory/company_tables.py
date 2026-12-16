@@ -82,6 +82,24 @@ PER_COMPANY_TABLES: tuple[str, ...] = (
     "knowledge_gaps",
     "knowledge_gap_asks",
     "worked_out",
+    # How the Executive did a job, per person (memory.learned_skills), and the
+    # topic pages that replaced the projects list (memory.topics), with the
+    # lines someone asked it to forget.
+    "learned_skills",
+    "learned_skill_changes",
+    "learned_skill_outside_chats",
+    "topic_pages",
+    "topic_lines",
+    "topic_forgotten",
+    # A chat started alongside a busy one (memory.chat_alongside), and the
+    # offers to focus on a topic made in a reply (memory.focus_offer).
+    "chat_alongside",
+    "focus_offers",
+    # Documents shared with a teammate (orchestrator.artifact_shares), and a
+    # run's private copy for its principal's Documents page
+    # (workflows.persistence).
+    "artifact_people",
+    "private_run_artifacts",
     # Episodic memory and standing facts. Decisions live in ``facts`` now
     # (``decisions`` is the older table), and ``facts_meta`` holds the
     # copied-once marker, so emptying both also does what
@@ -162,6 +180,7 @@ PER_COMPANY_TABLES: tuple[str, ...] = (
     "chat_asks",
     "chat_card_pushes",
     "telegram_chats",
+    "telegram_topics",
     # Fingerprints of the mail answered for a day (integrations.email_repeats)
     # and the mail the Executive sent for someone (orchestrator.teammate_mail).
     "email_repeats",
@@ -252,6 +271,11 @@ COMPANY_INDEPENDENT_TABLES: dict[str, str] = {
     "app_migrations": "markers of the one-shot data sweeps already run on this database file",
     "monitoring_migrations": "markers of the monitoring store's one-shot migrations on this file",
     "review_meta": "markers of the review store's one-shot backfills on this database file",
+    "learned_skill_meta": (
+        "markers of the learned-skill tables' one-shot column steps on this database "
+        "file (memory.learned_skills), and when chats started being marked as having "
+        "read outside text, which only dates chats made after it"
+    ),
     "dynamic_workflows_meta": (
         "marker of the one-shot move of workflow cadences to company time "
         "(workflows.dynamic_store); emptied, it would shift the next company's again"

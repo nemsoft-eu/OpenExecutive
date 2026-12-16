@@ -1,5 +1,5 @@
 """What chat can do in the app (``app_control``): chats, topics, documents,
-files, alerts, watch suggestions, workflows, memory, departments, skills,
+files, alerts, watch suggestions, workflows, memory, departments,
 the person's own settings and the three checks (Approvals, Your rules, In
 training), plus links to screens.
 
@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import weakref
 from collections.abc import Callable
 from functools import partial
 from typing import Any
 
 from openexecutive.memory import workspace_settings
+from openexecutive.memory.chat_topics import MAX_NOTES_CHARS as _NOTES_MAX
 from openexecutive.orchestrator.app_control import (
     Action,
     Item,
@@ -106,7 +108,31 @@ async def _file_chat(request: Any, session_id: str, value: str) -> str:
     summary = await _call(
         sessions.update_session, session_id, sessions.SessionUpdate(topic_name=value), request,
     )
-    return f"Moved {_q(summary.title)} to the topic {_q(value)}"
+    from openexecutive.memory import chat_topics
+
+    # By the id it was filed under (the route cleans the name), read straight
+    # from the store: listing topics would start the backfill's model calls.
+    caller = sessions._require_caller(request)
+    topic = (
+        await asyncio.to_thread(chat_topics.owned_topic, caller, summary.topic_id)
+        if summary.topic_id is not None else None
+    )
+    kind = "focus area" if topic is not None and topic["focus"] else "topic"
+    return f"Moved {_q(summary.title)} to the {kind} {_q(topic['name'] if topic else value)}"
+
+
+async def _unfile_chat(request: Any, session_id: str, value: str) -> str:
+    from openexecutive.api.routes import sessions
+    from openexecutive.memory.session_store import get_session_metadata
+
+    meta = await asyncio.to_thread(get_session_metadata, session_id)
+    if meta is not None and meta.get("topic_id") is None:
+        raise Refused(f"{_q(str(meta.get('title') or ''))} isn't under a topic or focus area.")
+
+    summary = await _call(
+        sessions.update_session, session_id, sessions.SessionUpdate(topic_id=None), request,
+    )
+    return f"Took {_q(summary.title)} out of its topic"
 
 
 async def _delete_chat(request: Any, session_id: str, value: str) -> str:
@@ -174,7 +200,11 @@ async def _topics(request: Any) -> list[Any]:
 async def _find_topics(request: Any) -> list[Item]:
     return [
         Item(id=str(t.id), title=t.name, detail=", ".join(
-            x for x in ((f"in {t.area}" if t.area else ""), ("pinned" if t.pinned_at else "")) if x
+            x for x in (
+                ("focus area" if t.focus else ""),
+                (f"in {t.area}" if t.area else ""),
+                ("pinned" if t.pinned_at else ""),
+            ) if x
         ), private=True)
         for t in await _topics(request)
     ]
@@ -228,6 +258,236 @@ async def _remove_topic(request: Any, topic_id: str, value: str) -> str:
     name = await _topic_name(request, tid)
     await _call(sessions.ungroup_topic, tid, request)
     return f"Removed the topic {_q(name)}. Its chats are still there"
+
+
+# Focus areas: a topic the person made one (memory.chat_topics), with notes,
+# documents and people its chats keep in mind. Each action calls the route the
+# focus area's page calls, so it is the caller's own, as there.
+
+
+async def _make_focus_area(request: Any, item_id: str, value: str) -> str:
+    from openexecutive.api.routes import sessions
+    from openexecutive.memory.chat_topics import MAX_TOPIC_CHARS
+
+    if len(value) > MAX_TOPIC_CHARS:
+        raise Refused(f"A focus area's name is at most {MAX_TOPIC_CHARS} characters. Pick a shorter one.")
+    area = await _call(sessions.create_focus_area, sessions.FocusAreaCreate(name=value), request)
+    return f"Made the focus area {_q(area.name)}"
+
+
+async def _set_focus(request: Any, topic_id: str, focus: bool) -> str:
+    from openexecutive.api.routes import sessions
+
+    tid = await _topic_id(request, topic_id)
+    area = await _call(sessions.update_focus_area, tid, sessions.FocusAreaUpdate(focus=focus), request)
+    if focus:
+        return f"Made {_q(area.name)} a focus area"
+    return f"Made {_q(area.name)} a plain topic again"
+
+
+# A turn runs its tool calls together, so "add Ben and Alice" is two calls at
+# once: each add or remove reads the list and writes it back under its topic's
+# lock, or one would overwrite the other.
+# Weak: a lock lives only while a call holds or waits on it. Per event loop:
+# the chat apps' bots run their own, and a lock can only be awaited on one.
+_FOCUS_LOCKS: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _focus_lock(topic_id: str) -> asyncio.Lock:
+    topic = topic_id.strip()
+    topic = str(int(topic)) if topic.isdigit() else topic
+    key = (id(asyncio.get_running_loop()), topic)
+    lock = _FOCUS_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _FOCUS_LOCKS[key] = lock
+    return lock
+
+
+async def _focus_area(request: Any, topic_id: str) -> Any:
+    from openexecutive.api.routes import sessions
+
+    return await _call(sessions.get_focus_area, await _topic_id(request, topic_id), request)
+
+
+async def _update_focus_area(request: Any, area: Any, promote: bool = False, **change: Any) -> Any:
+    """One PATCH, so a refused input changes nothing. ``promote``: notes,
+    documents and people are what a focus area is, so adding them to a plain
+    topic makes it one, in the same write, so its chats read them. Taking
+    something off never does."""
+    from openexecutive.api.routes import sessions
+
+    if promote and not area.focus:
+        change["focus"] = True
+    return await _call(sessions.update_focus_area, area.id, sessions.FocusAreaUpdate(**change), request)
+
+
+async def _add_focus_notes(request: Any, topic_id: str, value: str) -> str:
+    async with _focus_lock(topic_id):
+        return await _add_focus_notes_locked(request, topic_id, value)
+
+
+async def _add_focus_notes_locked(request: Any, topic_id: str, value: str) -> str:
+    area = await _focus_area(request, topic_id)
+    from openexecutive.memory import chat_topics
+
+    notes = "\n\n".join(n for n in (area.notes.strip(), value.strip()) if n)
+    # set_notes cuts at the limit, which would drop what was just added.
+    if len(notes) > max(chat_topics.MAX_NOTES_CHARS, len(area.notes)):
+        raise Refused(
+            f"The notes on {_q(area.name)} have no room for that. Ask the person what to cut, or show "
+            "them a shorter version and replace the notes (replace_focus_area_notes) once they agree."
+        )
+    await _update_focus_area(request, area, promote=True, notes=notes)
+    return f"Added notes to {_q(area.name)}"
+
+
+async def _set_focus_notes(request: Any, topic_id: str, value: str) -> str:
+    async with _focus_lock(topic_id):
+        area = await _focus_area(request, topic_id)
+        await _update_focus_area(request, area, promote=True, notes=value)
+    return f"Changed the notes on {_q(area.name)}"
+
+
+def _focus_person(request: Any, name: str) -> Any:
+    """The one person ``name`` names whom the caller may put on a focus area
+    (the team, and for the principal their contacts: ``person_for``), or
+    Refused. Nobody else is named back, matched or not."""
+    from openexecutive.api.routes import sessions
+    from openexecutive.memory import chat_topics
+    from openexecutive.people.store import list_people
+
+    caller = sessions._require_caller(request)
+    wanted = " ".join(name.lower().split())
+    named = [
+        p for p in list_people(include_contacts=True)
+        if p.id is not None and not p.archived
+        and (wanted == (p.email or "").lower() or (wanted and wanted in p.full_name.lower()))
+    ]
+    # Who they may see is checked only for the few the name matched.
+    seen = [p for p in named if p.id is not None and chat_topics.person_for(caller, p.id) is not None]
+    exact = [p for p in seen if p.full_name.lower() == wanted or (p.email or "").lower() == wanted]
+    found = exact or seen
+    if not found:
+        raise Refused(f"There's nobody on People called {_q(name)}.")
+    if len(found) > 1:
+        raise Refused(f"More than one person matches {_q(name)}: {', '.join(p.full_name for p in found[:5])}. Say which.")
+    return found[0]
+
+
+async def _add_focus_person(request: Any, topic_id: str, value: str) -> str:
+    async with _focus_lock(topic_id):
+        return await _add_focus_person_locked(request, topic_id, value)
+
+
+async def _add_focus_person_locked(request: Any, topic_id: str, value: str) -> str:
+    area = await _focus_area(request, topic_id)
+    person = await asyncio.to_thread(_focus_person, request, value)
+    ids = [p.id for p in area.people]
+    if person.id not in ids or not area.focus:
+        await _update_focus_area(request, area, promote=True, people=sorted({*ids, person.id}))
+    return f"Added {person.full_name} to {_q(area.name)}"
+
+
+async def _remove_focus_person(request: Any, topic_id: str, value: str) -> str:
+    async with _focus_lock(topic_id):
+        return await _remove_focus_person_locked(request, topic_id, value)
+
+
+async def _remove_focus_person_locked(request: Any, topic_id: str, value: str) -> str:
+    area = await _focus_area(request, topic_id)
+    wanted = " ".join(value.lower().split())
+    gone = [p for p in area.people if p.name.lower() == wanted] or [p for p in area.people if wanted in p.name.lower()]
+    if len(gone) != 1:
+        on = ", ".join(p.name for p in area.people) or "nobody"
+        raise Refused(f"Say which person to take off {_q(area.name)}. It has {on}.")
+    ids = [p.id for p in area.people if p.id != gone[0].id]
+    await _update_focus_area(request, area, people=ids)
+    return f"Took {gone[0].name} off {_q(area.name)}"
+
+
+async def _add_focus_file(request: Any, topic_id: str, value: str) -> str:
+    async with _focus_lock(topic_id):
+        return await _add_focus_file_locked(request, topic_id, value)
+
+
+def _same_name(a: str) -> str:
+    return " ".join(a.lower().split())
+
+
+def _stored_name(value: str, names: Any) -> str:
+    """The stored file name ``value`` means, matched as the model writes it
+    (case and spacing aside); ``value`` itself when none matches."""
+    return next((n for n in names if _same_name(n) == _same_name(value)), value)
+
+
+async def _add_focus_file_locked(request: Any, topic_id: str, value: str) -> str:
+    from openexecutive.api.routes import sessions
+
+    area = await _focus_area(request, topic_id)
+    files = [f.filename for f in area.files]
+    value = _stored_name(value, [*files, *await asyncio.to_thread(sessions._company_doc_names)])
+    if value not in files or not area.focus:
+        # The route checks it is one of the company's documents before it
+        # writes anything.
+        await _update_focus_area(request, area, promote=True, files=[*files, value] if value not in files else files)
+    return f"Added {_q(value)} to {_q(area.name)}"
+
+
+async def _remove_focus_file(request: Any, topic_id: str, value: str) -> str:
+    async with _focus_lock(topic_id):
+        return await _remove_focus_file_locked(request, topic_id, value)
+
+
+async def _remove_focus_file_locked(request: Any, topic_id: str, value: str) -> str:
+    area = await _focus_area(request, topic_id)
+    files = [f.filename for f in area.files]
+    value = _stored_name(value, files)
+    if value not in files:
+        raise Refused(f"{_q(area.name)} has no document called {_q(value)}. It has {', '.join(files) or 'none'}.")
+    await _update_focus_area(request, area, files=[f for f in files if f != value])
+    return f"Took {_q(value)} off {_q(area.name)}"
+
+
+async def _not_a_focus_area(request: Any, topic_id: str, value: str) -> str:
+    """Before any card: a focus area goes with its notes, documents and
+    people, which is a delete (``delete_focus_area``), so the one gate weighs
+    it as one."""
+    area = await _focus_area(request, topic_id)
+    if area.focus:
+        raise Refused(f"{_q(area.name)} is a focus area. Use delete_focus_area: it removes its notes too.")
+    return value
+
+
+async def _plain_keeps_it(request: Any, topic_id: str, value: str) -> str:
+    """Before any card: a focus area with no chat, made plain, is dropped with
+    its notes the next time topics are listed, so that is delete_focus_area."""
+    area = await _focus_area(request, topic_id)
+    if area.focus and area.chat_count == 0:
+        raise Refused(
+            f"{_q(area.name)} has no chats, so as a plain topic it would go with its notes. "
+            "Use delete_focus_area for that."
+        )
+    return value
+
+
+async def _remove_plain_topic(request: Any, topic_id: str, value: str) -> str:
+    # Checked again at the run: a card tapped later may find it a focus area now.
+    await _not_a_focus_area(request, topic_id, value)
+    return await _remove_topic(request, topic_id, value)
+
+
+async def _make_plain(request: Any, topic_id: str, value: str) -> str:
+    await _plain_keeps_it(request, topic_id, value)
+    return await _set_focus(request, topic_id, False)
+
+
+async def _delete_focus_area(request: Any, topic_id: str, value: str) -> str:
+    from openexecutive.api.routes import sessions
+
+    area = await _focus_area(request, topic_id)
+    await _call(sessions.ungroup_topic, area.id, request)
+    return f"Deleted the focus area {_q(area.name)}. Its chats are still there"
 
 
 async def _find_areas(request: Any) -> list[Item]:
@@ -523,8 +783,11 @@ async def _find_memories(request: Any) -> list[Item]:
         for d in await _call(episodic.get_decisions, request)
     ]
     items += [
-        Item(id=f"initiative:{i.id}", title=i.title[:120], detail=f"initiative, {i.status}")
-        for i in await _call(episodic.get_initiatives)
+        Item(
+            id=f"initiative:{i.id}", title=i.title[:120], detail=f"initiative, {i.status}",
+            private=bool(i.private),
+        )
+        for i in await _call(episodic.get_initiatives, request)
     ]
     # Advice from someone's own chat is theirs (``api.own_rows``): only they see it.
     owners = _Owners()
@@ -599,30 +862,8 @@ async def _share_decision(request: Any, item_id: str, shared: bool) -> str:
     return "Shared the decision with the team"
 
 
-async def _find_suggested_facts(request: Any) -> list[Item]:
-    from openexecutive.api.routes import episodic
-
-    page = await _call(episodic.get_facts, request, include_inactive=True, limit=200)
-    return [
-        Item(id=str(f.id), title=f"{f.subject}: {f.statement}"[:160], detail="waiting for your OK")
-        for f in page.facts if f.status == "proposed"
-    ]
-
-
-async def _review_fact(request: Any, fact_id: str, approve: bool) -> str:
-    from openexecutive.api.routes import episodic
-
-    if not fact_id.isdigit():
-        raise Refused("That isn't a fact id.")
-    if approve:
-        fact = await _call(episodic.approve_standing_fact, int(fact_id), request)
-        return f"Approved the fact {_q(fact.subject)}"
-    fact = await _call(episodic.decline_standing_fact, int(fact_id), request, None)
-    return f"Declined the fact {_q(fact.subject)}"
-
-
 # --------------------------------------------------------------------------- #
-# Departments and skills
+# Departments
 # --------------------------------------------------------------------------- #
 
 
@@ -652,27 +893,6 @@ async def _delete_department(request: Any, slug: str, value: str) -> str:
     title = (await _call(departments.get_department, slug)).config.title
     await _call(departments.delete_department, slug)
     return f"Deleted the department {_q(title)}"
-
-
-async def _find_skills(request: Any) -> list[Item]:
-    from openexecutive.api.routes import skills
-
-    listed = await skills.list_all_skills(include_hidden=True)
-    return [Item(id=s.name, title=s.name, detail="hidden" if s.hidden else s.source) for s in listed.skills]
-
-
-async def _delete_skill(request: Any, name: str, value: str) -> str:
-    from openexecutive.api.routes import skills
-
-    await skills.delete_skill_endpoint(name, request)
-    return f"Removed the skill {_q(name)}"
-
-
-async def _restore_skill(request: Any, name: str, value: str) -> str:
-    from openexecutive.api.routes import skills
-
-    await skills.restore_skill_endpoint(name, request)
-    return f"Restored the skill {_q(name)}"
 
 
 # --------------------------------------------------------------------------- #
@@ -917,11 +1137,16 @@ async def _add_rule(request: Any, item_id: str, value: str, *, effect: str) -> s
     from openexecutive.orchestrator import take_the_lead
 
     kind, what = _rule_parts(value)
-    await _signed(lead_route.add_company_rule, request, lead_route.RuleIn(kind=kind, value=what, effect=effect))
     rule = take_the_lead.Rule(id=0, scope=take_the_lead.SCOPE_COMPANY, kind=kind, value=what, created_at="",
                               effect=effect)
-    said = take_the_lead.rule_text(rule)
-    return f"Added a rule: {said} {'goes on its own' if effect == take_the_lead.EFFECT_GO else 'always waits'}"
+    said = f"{take_the_lead.rule_text(rule)} {'goes on its own' if effect == take_the_lead.EFFECT_GO else 'always waits'}"
+    # The route does the write (and its own checks); the reply says "added"
+    # only when that write made the rule. Already there (someone asked for
+    # it before), add_rule keeps the one rule and says so (Rule.created).
+    await _signed(lead_route.add_company_rule, request, lead_route.RuleIn(kind=kind, value=what, effect=effect))
+    if getattr(request.state, "rule_created", True) is False:
+        return f"Nothing added: Your rules already had this rule: {said}"
+    return f"Added a rule: {said}"
 
 
 async def _remove_rule(request: Any, rule_id: str, value: str) -> str:
@@ -994,7 +1219,8 @@ async def _nothing(request: Any) -> list[Item]:
 # team, and Approvals decides whether a change runs or waits.
 _KINDS = (
     Kind("chat", "chat", _find_chats),
-    Kind("topic", "chat topic", _find_topics),
+    Kind("topic", "chat topic or focus area", _find_topics),
+    Kind("new_focus_area", "new focus area", _nothing, no_item=True),
     Kind("topic_area", "topic area", _find_areas),
     Kind("document", "document", _find_documents),
     Kind("file", "uploaded file", _find_files),
@@ -1005,11 +1231,9 @@ _KINDS = (
     Kind("workflow", "workflow", _find_workflows),
     Kind("workflow_run", "workflow run", _find_runs),
     Kind("memory", "memory (decision, initiative or advice)", _find_memories, principal_only=True),
-    Kind("suggested_fact", "suggested fact", _find_suggested_facts, principal_only=True),
     Kind("decision", "decision you made (private to you, or one you shared)", _find_decisions),
     Kind("department", "department", _find_departments),
     Kind("new_department", "new department", _nothing, no_item=True),
-    Kind("skill", "skill", _find_skills),
     Kind("setting", "setting", _find_settings),
     Kind("approvals", "Approvals (the level for what goes on its own)", _find_approvals),
     Kind("rule", "rule in Your rules", _find_rules),
@@ -1024,7 +1248,10 @@ _ACTIONS = (
     Action("pin_chat", "chat", "Pin a chat to the top of the chat list", _fixed(_pin_chat, True)),
     Action("unpin_chat", "chat", "Unpin a chat", _fixed(_pin_chat, False)),
     Action("rename_chat", "chat", "Rename a chat", _rename_chat, value="the new name"),
-    Action("move_chat_to_topic", "chat", "File a chat under a topic (made if new)", _file_chat, value="the topic's name"),
+    Action("move_chat_to_topic", "chat",
+           "File a chat under a topic or focus area (a new name makes a plain topic: make a focus area first)",
+           _file_chat, value="the topic's or focus area's name"),
+    Action("remove_chat_from_topic", "chat", "Take a chat out of its topic or focus area", _unfile_chat),
     Action("delete_chat", "chat", "Delete a chat for good", _delete_chat, topic="delete",
            card="Delete the chat {title}"),
     Action("share_chat", "chat", "Share a chat with a team member, who can then read and write in it",
@@ -1036,7 +1263,33 @@ _ACTIONS = (
     Action("unpin_topic", "topic", "Unpin a chat topic", _fixed(_pin_topic, False)),
     Action("merge_topic", "topic", "Move every chat in a topic into another topic", _merge_topic,
            value="the other topic's name"),
-    Action("remove_topic", "topic", "Remove a topic; its chats stay, under no topic", _remove_topic),
+    Action("remove_topic", "topic", "Remove a topic (not a focus area); its chats stay, under no topic",
+           _remove_plain_topic, prepare=_not_a_focus_area),
+    # Focus areas (a topic the person made one; rename, pin and merge are the topic's)
+    Action("make_focus_area", "new_focus_area",
+           "Make a focus area: chats in it keep its notes, documents and people in mind. A topic of the "
+           "same name becomes one, chats and all (use id \"new\")",
+           _make_focus_area, value="the focus area's name"),
+    Action("make_topic_a_focus_area", "topic", "Make a topic a focus area, chats and all", _fixed(_set_focus, True)),
+    Action("make_focus_area_a_topic", "topic", "Make a focus area with chats a plain topic again; its chats stay",
+           _make_plain, prepare=_plain_keeps_it),
+    Action("delete_focus_area", "topic", "Delete a focus area with its notes, documents and people; its chats stay",
+           _delete_focus_area, topic="delete", card="Delete the focus area {title} and its notes"),
+    Action("add_focus_area_notes", "topic",
+           "Add to a focus area's notes, what its chats keep in mind (a plain topic becomes a focus area)",
+           _add_focus_notes, value="the notes to add", long_value=_NOTES_MAX),
+    Action("replace_focus_area_notes", "topic",
+           "Replace a focus area's notes with what the person asked for (their old notes are gone)", _set_focus_notes,
+           value="the whole new notes", long_value=_NOTES_MAX,
+           topic="delete", card="Replace the notes on {title} with: {value}"),
+    Action("add_person_to_focus_area", "topic", "Add someone on People to a focus area", _add_focus_person,
+           value="the person's name"),
+    Action("remove_person_from_focus_area", "topic", "Take someone off a focus area", _remove_focus_person,
+           value="the person's name"),
+    Action("add_document_to_focus_area", "topic", "Add a company document to a focus area", _add_focus_file,
+           value="the document's file name"),
+    Action("remove_document_from_focus_area", "topic", "Take a document off a focus area", _remove_focus_file,
+           value="the document's file name"),
     Action("rename_topic_area", "topic_area", "Rename an area that groups topics", _rename_area,
            value="the new name"),
     Action("ungroup_topic_area", "topic_area", "Take the topics out of an area", _ungroup_area),
@@ -1081,8 +1334,6 @@ _ACTIONS = (
            _fixed(_share_decision, True), topic="share", card="Share with the team: {title}"),
     Action("unshare_decision", "decision", "Make a decision the speaker shared private to them again",
            _fixed(_share_decision, False)),
-    Action("approve_fact", "suggested_fact", "Approve a fact a teammate suggested", _fixed(_review_fact, True)),
-    Action("decline_fact", "suggested_fact", "Decline a fact a teammate suggested", _fixed(_review_fact, False)),
     # Departments
     Action("add_department", "new_department", "Add a department (use id \"new\")", _add_department,
            value="its name"),
@@ -1090,9 +1341,6 @@ _ACTIONS = (
     Action("delete_department", "department", "Delete a department", _delete_department, topic="delete",
            card="Delete the department {title}"),
     # Skills
-    Action("delete_skill", "skill", "Delete a company skill, undo a change to one, or hide a built-in one",
-           _delete_skill, topic="delete", card="Remove the skill {title}"),
-    Action("restore_skill", "skill", "Bring back a hidden built-in skill", _restore_skill),
     # Settings
     Action("change_setting", "setting",
            "Change one of the person's own settings: quiet_hours (start-end or off), delivery "
@@ -1151,7 +1399,6 @@ _SCREENS = (
     ("documents", "/artifacts", "Work, Made for you"),
     ("knowledge", "/knowledge", "Knowledge (uploaded files)"),
     ("memories", "/memories", "Memory"),
-    ("skills", "/skills", "Skills"),
     ("workflows", "/jobs", "Workflows"),
     ("guide", "/guide", "User guide"),
 )

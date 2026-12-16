@@ -34,7 +34,7 @@ const GONE = "gone";
 /** Hand `message` to the Executive in the background and keep a row for it
  * on `page`. Resolves once the server has taken it; throws its refusal. */
 export async function askInBackground(page: string, who: string, what: string, message: string): Promise<void> {
-  const session = await startBackgroundChat(message);
+  const { sessionId: session } = await startBackgroundChat(message);
   const owner = (await getSession().catch(() => null))?.user?.email ?? "";
   keepAsk({ owner, session, page, who: who.trim(), what: what.trim(), at: new Date().toISOString() });
   window.dispatchEvent(new Event(ASKS_CHANGED));
@@ -231,7 +231,7 @@ function AskRow({
       } catch {
         /* keep the last look's count */
       }
-      const session = await startBackgroundChat(text, ask.session);
+      const { sessionId: session } = await startBackgroundChat(text, ask.session);
       if (session !== ask.session) {
         // Not the chat it was (gone, or no longer theirs): the row follows the new one.
         keepAsk({ ...ask, session, at: new Date().toISOString(), before: 0, answer: undefined });

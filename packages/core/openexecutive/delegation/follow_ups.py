@@ -2,12 +2,17 @@
 from their own mailbox, under Handle it for me.
 
 Part of the inbox watcher's scan (``inbox._scan``), at most once every
-``LOOK_EVERY`` and only while Handle it for me is on. Plain code picks the
+``LOOK_EVERY``, only while Handle it for me is on and only for someone who
+turned follow-ups on themselves (``InboxWatch.follow_ups``, off by default:
+replies to the inbox no longer bring it with them). Plain code picks the
 emails (``unanswered``): the person's own sent mail, ``AFTER`` to ``WITHIN``
 old, that asked something (a question mark in their own words), went to at
 most ``MAX_RECIPIENTS`` people other than the Executive, and is still the last
-message in its thread. Each gets one follow-up, ever: the inbox ledger's row
-for that sent message (``inbox._claim``) records it.
+message in its thread. Each thread gets one follow-up, ever
+(``followed_up_threads``): a follow-up is itself sent mail that asks
+something and nobody answered, so without this it would chase its own
+follow-up three days later, and again after that. The inbox ledger's row for
+the sent message (``inbox._claim``) keeps one scan from drafting it twice.
 
 The ghostwriter writes a short nudge in their voice, from the thread; as for
 replies it has no tools, so the thread's text can at most change the words.
@@ -53,6 +58,16 @@ def _parse(value: str) -> datetime | None:
         return None
 
 
+def followed_up_threads(person_id: int) -> set[str]:
+    """Every thread ``person_id`` already had a follow-up card on, whatever
+    became of it (sent, sent on its own, dismissed, still waiting) and
+    however long ago. A thread is followed up once, ever."""
+    from openexecutive.delegation import inbox
+    from openexecutive.memory.decision_ledger import threads_with_source
+
+    return threads_with_source(inbox.DECISION_CLASS, person_id, inbox.FOLLOW_UP_SOURCE)
+
+
 def recipients(sent: Any, own: set[str], exec_address: str) -> list[str]:
     """Everyone ``sent`` went to, but the person and the Executive."""
     skip = own | ({exec_address} if exec_address else set())
@@ -86,13 +101,13 @@ async def look(person: Any, client: Any, *, own: set[str], exec_address: str, no
     from openexecutive.delegation import handle_it, inbox
     from openexecutive.delegation.gmail import GmailError
 
-    if not handle_it.get(person.id).enabled:
+    if not handle_it.get(person.id).enabled or not inbox.get_watch(person.id).follow_ups:
         return
     last = _LAST_LOOK.get(person.id)
     if last is not None and now - last < LOOK_EVERY:
         return
     _LAST_LOOK[person.id] = now
-    carded = inbox.card_threads(inbox.open_cards(person.id))
+    carded = inbox.card_threads(inbox.open_cards(person.id)) | followed_up_threads(person.id)
     picked = 0
     seen: set[str] = set()
     for sent in await client.list_sent(limit=SENT_LOOKED_AT):

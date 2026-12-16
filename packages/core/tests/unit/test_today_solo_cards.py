@@ -139,9 +139,9 @@ def picked(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     real = top_three.build_top_three
     handed: list[list[dict[str, Any]]] = []
 
-    async def _pinned(due_soon: list[dict[str, Any]], **_kw: Any) -> Any:
+    async def _pinned(due_soon: list[dict[str, Any]], **kw: Any) -> Any:
         handed.append(due_soon)
-        return await real(due_soon, now=NOW)
+        return await real(due_soon, now=NOW, **kw)
 
     monkeypatch.setattr(top_three, "build_top_three", _pinned)
     return SimpleNamespace(handed=handed, real=real)
@@ -195,6 +195,27 @@ def test_a_calendar_failure_gives_items_without_slots(
     assert gw.calls == 1
     assert len(body["items"]) == 2
     assert all(i["slot"] is None for i in body["items"])
+
+
+def test_the_principals_own_project_page_shows_in_the_top_three(
+    client: TestClient, picked: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openexecutive.memory import topics
+
+    ids = _roster()
+    _connect(monkeypatch, None)
+    monkeypatch.setattr(topics, "enabled", lambda: True)
+    topics.save_update(ids["principal"], title="Northwind renewal", kind="project",
+                       stands="Waiting on Dana.")
+    # A teammate's project page is theirs alone and never shows here.
+    topics.save_update(ids["teammate"], title="Sam's offsite", kind="project",
+                       stands="Venue booked.")
+    body = _get(client, "/today/top-three", PRINCIPAL_EMAIL)
+    assert [(i["kind"], i["text"]) for i in body["items"]] == [
+        ("commitment", "Maya Lindqvist committed to: send the revised invoice"),
+        ("goal", "Finance: Build a cash buffer"),
+        ("project", "Northwind renewal"),
+    ]
 
 
 def test_nothing_to_pick_is_an_empty_list(
@@ -288,6 +309,21 @@ def test_the_latest_completed_review_wins(client: TestClient, _isolated: Path) -
             ],
             "excerpt": "",
         }
+
+
+def test_a_review_kept_private_shows_the_principals_own_copy(
+    client: TestClient, _isolated: Path
+) -> None:
+    """A review that listed the principal's own project pages keeps its text
+    out of the shared run history; their card reads their own copy."""
+    _mode("solo")
+    _roster()
+    _run(_isolated, "private", status="done", updated_at="2026-09-18T16:02:00+00:00",
+         artifact=persistence.PRIVATE_RUN_ARTIFACT)
+    persistence.keep_private_artifact("private", _REVIEW, private_to_principal=True, db_path=_isolated)
+    body = _get(client, "/today/weekly-review", PRINCIPAL_EMAIL)
+    assert body["period"] == "Week of Sep 21" and len(body["top_three"]) == 3
+    assert _get(client, "/today/weekly-review", TEAMMATE_EMAIL) is None
 
 
 def test_a_review_with_nothing_to_pick_shows_its_note(
