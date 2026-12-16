@@ -122,6 +122,15 @@ async def test_stopping_or_archiving_takes_it_away(db: dict[str, Any]) -> None:
         artifact_shares.open_for(deck, viewer=OWNER)
 
 
+async def test_stopping_the_link_keeps_the_teammates_it_was_shared_with(db: dict[str, Any]) -> None:
+    deck = _deck(db)
+    artifact_shares.share(deck, viewer=ALEX)
+    artifact_shares.share_with(deck, 1, viewer=ALEX)
+    assert artifact_shares.stop_share(deck, viewer=ALEX) is True
+    assert deck in await _listed(db, OWNER)
+    artifact_shares.open_for(deck, viewer=OWNER)
+
+
 async def test_a_stale_sharer_ends_only_their_own_shares(db: dict[str, Any]) -> None:
     team = _deck(db, owner=None)
     artifact_shares.share_with(team, 2, viewer=OWNER)

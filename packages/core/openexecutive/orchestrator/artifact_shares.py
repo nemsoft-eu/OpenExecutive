@@ -185,7 +185,8 @@ def stop_share(composite_id: str, *, viewer: Viewer) -> bool:
     rec = load_artifact(composite_id, viewer=viewer)
     if not may_share(rec, viewer):
         raise ArtifactNotFound(f"Artifact {composite_id!r} not found")
-    stopped = forget(rec.id)
+    # Only the link: the teammates it was shared with keep it.
+    stopped = _forget_link(rec.id)
     if stopped:
         _audit("document_share_stopped", f"Stopped sharing a document by link: {rec.title}", rec, viewer)
     return stopped
@@ -195,6 +196,11 @@ def forget(artifact_id: str) -> bool:
     """Drop a document's link and every person it was shared with, whoever
     shared it (the document is being deleted). True when there was a link."""
     _forget_people(artifact_id)
+    return _forget_link(artifact_id)
+
+
+def _forget_link(artifact_id: str) -> bool:
+    """Drop a document's link. True when there was one."""
     try:
         with _get_conn() as conn:
             cur = conn.execute("DELETE FROM artifact_shares WHERE artifact_id = ?", (artifact_id,))

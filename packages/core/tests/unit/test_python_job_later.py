@@ -998,3 +998,24 @@ def test_held_finds_a_job_card_still_waiting_that_posts_into_the_chat(db: Path) 
     card({"tool": python_job.TOOL_NAME, "steps": [{"code": "a"}, {"code": "b", key: "chat-1"}]})
     assert python_job_later.held("chat-1", db_path=db) is True
     assert python_job_later.held("chat-2", db_path=db) is False
+
+
+def test_held_counts_an_approved_job_not_yet_running_and_only_job_cards(db: Path) -> None:
+    # Approved (executing) waits for its files before its running row is
+    # written, so it still posts into the chat; another tool's input keeps
+    # whatever the model wrote, so its `_chat` says nothing.
+    from openexecutive.memory import episodic
+
+    def card(payload: dict[str, Any], status: str) -> None:
+        with episodic._get_conn(db) as conn:
+            conn.execute(
+                "INSERT INTO decision_instances (decision_class, created_at, proposed_payload_json, status) "
+                "VALUES ('department_action', '2026-12-03T10:00:00+00:00', ?, ?)",
+                (json.dumps(payload), status),
+            )
+
+    key = python_job.HELD_CHAT_KEY
+    card({"tool": "send_email", "input": {"to": "x", key: "chat-5"}}, "proposed")
+    assert python_job_later.held("chat-5", db_path=db) is False
+    card({"tool": python_job.TOOL_NAME, "input": {"code": "x", key: "chat-6"}}, "executing")
+    assert python_job_later.held("chat-6", db_path=db) is True
