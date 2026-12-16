@@ -15,12 +15,12 @@ NOTES_TABLE = "history_notes"
 COMPANY_TABLE = "history_settings"
 PERSON_TABLE = "history_person_settings"
 EXCLUDED_TABLE = "history_excluded"
-PASSES_TABLE = "history_chat_passes"
+WAITING_TABLE = "history_chat_waiting"
 REMINDERS_TABLE = "history_reminders"
 SHARING_TABLE = "history_work_style_sharing"
 
 TABLES: tuple[str, ...] = (
-    NOTES_TABLE, COMPANY_TABLE, PERSON_TABLE, EXCLUDED_TABLE, PASSES_TABLE, REMINDERS_TABLE,
+    NOTES_TABLE, COMPANY_TABLE, PERSON_TABLE, EXCLUDED_TABLE, WAITING_TABLE, REMINDERS_TABLE,
     SHARING_TABLE,
 )
 
@@ -80,14 +80,22 @@ _DDL: tuple[str, ...] = (
     "  created_at TEXT NOT NULL,"
     "  PRIMARY KEY (person_id, conversation_key)"
     ")",
-    # Note passes run on someone's chat messages per UTC day, against the
-    # daily cap (memory.history_chat). Older days are pruned on write.
-    f"CREATE TABLE IF NOT EXISTS {PASSES_TABLE} ("
+    # What someone typed in a chat, waiting for the chat to go quiet, when
+    # one pass takes notes on all of it (memory.history_chat). Gone once
+    # read, or with the chat.
+    f"CREATE TABLE IF NOT EXISTS {WAITING_TABLE} ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  person_id INTEGER NOT NULL,"
-    "  day TEXT NOT NULL,"
-    "  passes INTEGER NOT NULL DEFAULT 0,"
-    "  PRIMARY KEY (person_id, day)"
+    "  conversation_ref TEXT NOT NULL,"
+    "  channel TEXT NOT NULL,"
+    "  text TEXT NOT NULL,"
+    "  context TEXT NOT NULL DEFAULT '',"
+    "  said_at TEXT NOT NULL,"
+    "  turn_id TEXT NOT NULL DEFAULT ''"
     ")",
+    f"CREATE INDEX IF NOT EXISTS idx_{WAITING_TABLE}_ref ON {WAITING_TABLE}(conversation_ref, said_at)",
+    # The daily count of note passes a per-turn pass once kept: no longer used.
+    "DROP TABLE IF EXISTS history_chat_passes",
     # The days someone was reminded of what their notes say is due
     # (memory.history_reminders): one reminder a person a day.
     f"CREATE TABLE IF NOT EXISTS {REMINDERS_TABLE} ("

@@ -350,7 +350,6 @@ def test_telegram_picks_the_conversation_again_under_the_chat_lock() -> None:
         patch("openexecutive.people.store.find_person_by_telegram_chat_id", return_value=None),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.memory.session_store.load_messages", return_value=[]),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile",
               side_effect=RuntimeError("stop here")),

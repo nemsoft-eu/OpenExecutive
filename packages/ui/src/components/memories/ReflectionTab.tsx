@@ -1,23 +1,20 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import Icon from "@/components/Icon";
 import Button from "@/components/ui/Button";
-import SectionTabs, { sectionPanelProps } from "@/components/ui/SectionTabs";
 import {
   forgetReflectionLesson,
-  forgetReflectionMiss,
   getReflection,
   type ReflectionLesson,
-  type ReflectionMiss,
   type ReflectionReplay,
   type ReflectionState,
 } from "@/lib/api";
-import { DeferredForget, learningStats, nowRight, thirdStat, toggleAll, unhelpfulLessonIds } from "@/lib/learning";
+import { DeferredForget, toggleAll, unhelpfulLessonIds } from "@/lib/learning";
 
-import { EmptyState, STAT_VALUE_TONE, formatDate, formatRunAt, type StatTone } from "./shared";
+import { EmptyState, formatDate, formatRunAt } from "./shared";
 import { PageSpinner } from "@/components/ui/Spinner";
 
 // Learning (the Reflection screen). After a chat goes quiet, the conversation
@@ -27,20 +24,16 @@ import { PageSpinner } from "@/components/ui/Spinner";
 // one-line lessons in the person's own words that reach later turns, and at
 // night it replays the misses with today's lessons, in a dry run nobody
 // receives, where a judge says whether each would now go right.
-// This screen shows only what came of that: the lessons in use, with how many
-// chats they reached, and the misses the nightly recheck now gets right. What
-// fell short is never listed or counted here; it feeds the lessons and the
-// recheck. Each person sees their own; the owner also the ones from channels
+// This screen shows only what came of that: the lessons, each with how many
+// chats it reached. What fell short is never listed or counted here; it feeds
+// the lessons and the recheck. Each person sees their own; the owner also the ones from channels
 // and group chats (never a teammate's own chat).
 // A lesson that doesn't help retires on its own; Stop saying retires it by
 // hand. Several rows can be cleared at once, and clearing waits a few
 // seconds for Undo before it is sent, since a forgotten row is deleted.
 // Nothing here notifies anyone: it is a record, opened on purpose.
 
-type View = "lessons" | "misses";
-
 const EMPTY_LESSONS = "No lessons yet. After a chat goes quiet, I look back at it and keep what I learn here.";
-const EMPTY_FIXED = "Nothing here yet. When a nightly recheck shows I now get something right, it shows here.";
 
 const RETIRED_LABEL: Record<NonNullable<ReflectionLesson["retired_reason"]>, string> = {
   unhelpful: "stopped: the chats it reached went worse",
@@ -52,32 +45,22 @@ const RETIRED_LABEL: Record<NonNullable<ReflectionLesson["retired_reason"]>, str
 /** How long a forget waits for Undo before it is sent. */
 const UNDO_MS = 6000;
 
-/** One forgotten row, waiting for Undo. */
-interface Forget {
-  view: View;
-  id: number;
-}
-
-const keyOf = (f: Forget) => `${f.view === "misses" ? "m" : "l"}:${f.id}`;
-
-function sendForget(f: Forget, keepalive: boolean): Promise<void> {
-  return f.view === "misses" ? forgetReflectionMiss(f.id, { keepalive }) : forgetReflectionLesson(f.id, { keepalive });
+function sendForget(id: number, keepalive: boolean): Promise<void> {
+  return forgetReflectionLesson(id, { keepalive });
 }
 
 export default function ReflectionTab() {
   const [state, setState] = useState<ReflectionState | null | undefined>(undefined);
   const [failed, setFailed] = useState(false);
-  const [view, setView] = useState<View>("lessons");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [open, setOpen] = useState<Set<number>>(new Set());
   const [showRetired, setShowRetired] = useState(false);
-  // Forgotten here but not yet sent ("m:<id>" / "l:<id>"), and the toast.
-  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  // Lessons stopped here but not yet sent, and the toast.
+  const [hidden, setHidden] = useState<Set<number>>(new Set());
   const [toast, setToast] = useState<string | null>(null);
-  const [queue] = useState(() => new DeferredForget<Forget>(sendForget, UNDO_MS));
+  const [queue] = useState(() => new DeferredForget<number>(sendForget, UNDO_MS));
   // A forget sent after leaving the screen (unmount, page close) reports nothing.
   const mounted = useRef(true);
-  const tabsId = useId();
 
   const refresh = useCallback(async () => {
     try {
@@ -106,40 +89,27 @@ export default function ReflectionTab() {
     };
   }, [queue]);
 
-  // "Now gets right" shows only once the nightly recheck has closed a miss:
-  // an empty tab with a 0 reads as getting nothing right. Until then the
-  // screen is the lessons alone (also after forgetting the last one).
-  const hasFixed =
-    state != null && nowRight(state.misses.filter((m) => !hidden.has(`m:${m.id}`))).length > 0;
-  const activeView: View = hasFixed ? view : "lessons";
-
-  const pick = useCallback((next: View) => {
-    setView(next);
-    setSelected(new Set());
-    setOpen(new Set());
-  }, []);
-
   const forgetSelected = useCallback(() => {
     if (selected.size === 0) return;
-    const items = [...selected].map((id) => ({ view: activeView, id }));
-    setHidden((h) => new Set([...h, ...items.map(keyOf)]));
+    const items = [...selected];
+    setHidden((h) => new Set([...h, ...items]));
     setSelected(new Set());
     const n = items.length;
-    setToast(activeView === "misses" ? `Forgot ${n}.` : `Stopped saying ${n === 1 ? "it" : n}.`);
+    setToast(`Stopped saying ${n === 1 ? "it" : n}.`);
     queue.hold(items, (sent, failedSends) => {
       if (!mounted.current) return;
       // Drop the toast unless a newer forget is waiting, then reload.
       setToast((t) => (queue.waiting.length ? t : null));
       if (failedSends > 0) window.alert("Some of them couldn't be forgotten.");
       void refresh().then(() => {
-        const done = new Set(sent.map(keyOf));
+        const done = new Set(sent);
         setHidden((h) => new Set([...h].filter((k) => !done.has(k))));
       });
     });
-  }, [activeView, queue, refresh, selected]);
+  }, [queue, refresh, selected]);
 
   const undo = useCallback(() => {
-    const back = new Set(queue.undo().map(keyOf));
+    const back = new Set(queue.undo());
     setHidden((h) => new Set([...h].filter((k) => !back.has(k))));
     setToast(null);
   }, [queue]);
@@ -155,12 +125,11 @@ export default function ReflectionTab() {
   }
 
   const { replay, sees_everyone: seesEveryone } = state;
-  const misses = nowRight(state.misses.filter((m) => !hidden.has(`m:${m.id}`)));
-  const lessons = state.lessons.filter((l) => !hidden.has(`l:${l.id}`));
+  const lessons = state.lessons.filter((l) => !hidden.has(l.id));
   const live = lessons.filter((l) => l.retired_at === null);
   const retired = lessons.filter((l) => l.retired_at !== null);
-  const shownIds = activeView === "misses" ? misses.map((m) => m.id) : live.map((l) => l.id);
-  const quick = activeView === "misses" ? [] : unhelpfulLessonIds(live);
+  const shownIds = live.map((l) => l.id);
+  const quick = unhelpfulLessonIds(live);
   const allSelected = shownIds.length > 0 && shownIds.every((id) => selected.has(id));
   const toggle = (id: number) =>
     setSelected((s) => {
@@ -179,24 +148,11 @@ export default function ReflectionTab() {
 
   return (
     <div className="space-y-5">
-      <GettingBetter lessons={lessons} misses={misses} replay={replay} wentRight={state.went_right ?? 0} />
+      <GettingBetter replay={replay} />
 
-      {hasFixed && (
-        <SectionTabs<View>
-          label="Show"
-          idBase={tabsId}
-          active={activeView}
-          onChange={pick}
-          tabs={[
-            { id: "lessons", label: "What I learned", count: live.length },
-            { id: "misses", label: "Now gets right", count: misses.length },
-          ]}
-        />
-      )}
-
-      <Card {...(hasFixed ? sectionPanelProps(tabsId, activeView) : {})}>
-        {shownIds.length === 0 && (activeView === "misses" || retired.length === 0) ? (
-          <EmptyState message={activeView === "misses" ? EMPTY_FIXED : EMPTY_LESSONS} />
+      <Card>
+        {shownIds.length === 0 && retired.length === 0 ? (
+          <EmptyState message={EMPTY_LESSONS} />
         ) : (
           <>
             {shownIds.length > 0 && (
@@ -221,70 +177,52 @@ export default function ReflectionTab() {
                 )}
               </div>
             )}
-            {activeView === "misses" && (
-              <div className="pb-2">
-                {misses.map((m, i) => (
-                  <FixedRow
-                    key={m.id}
-                    miss={m}
-                    first={i === 0}
-                    seesEveryone={seesEveryone}
-                    selected={selected.has(m.id)}
-                    onToggle={() => toggle(m.id)}
-                    expanded={open.has(m.id)}
-                    onExpand={() => toggleOpen(m.id)}
-                  />
-                ))}
-              </div>
-            )}
-            {activeView === "lessons" && (
-              <div className="pb-2">
-                {live.length > 0 && seesEveryone && (
-                  <p className="text-sm text-fg-muted pt-3">
-                    Each lesson applies only to the chats of the person it came from.
-                  </p>
-                )}
-                {live.map((l, i) => (
-                  <LessonRow
-                    key={l.id}
-                    lesson={l}
-                    first={i === 0}
-                    seesEveryone={seesEveryone}
-                    selected={selected.has(l.id)}
-                    onToggle={() => toggle(l.id)}
-                    expanded={open.has(l.id)}
-                    onExpand={() => toggleOpen(l.id)}
-                  />
-                ))}
-                {retired.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setShowRetired((v) => !v)}
-                      aria-expanded={showRetired}
-                      className="mt-1 min-h-[44px] text-sm text-fg-muted hover:text-fg"
-                    >
-                      {showRetired ? "Hide stopped lessons" : `Show ${retired.length} stopped`}
-                    </button>
-                    {showRetired && (
-                      <div>
-                        <GroupHeading title="Stopped saying it" count={retired.length} />
-                        {retired.map((l, i) => (
-                          <LessonRow
-                            key={l.id}
-                            lesson={l}
-                            first={i === 0}
-                            seesEveryone={seesEveryone}
-                            expanded={open.has(l.id)}
-                            onExpand={() => toggleOpen(l.id)}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
+            <div className="pb-2">
+              {live.length > 0 && seesEveryone && (
+                <p className="text-sm text-fg-muted pt-3">
+                  Each lesson applies only to the chats of the person it came from.
+                </p>
+              )}
+              {live.map((l, i) => (
+                <LessonRow
+                  key={l.id}
+                  lesson={l}
+                  first={i === 0}
+                  seesEveryone={seesEveryone}
+                  selected={selected.has(l.id)}
+                  onToggle={() => toggle(l.id)}
+                  expanded={open.has(l.id)}
+                  onExpand={() => toggleOpen(l.id)}
+                />
+              ))}
+              {retired.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowRetired((v) => !v)}
+                    aria-expanded={showRetired}
+                    className="mt-1 min-h-[44px] text-sm text-fg-muted hover:text-fg"
+                  >
+                    {showRetired ? "Hide stopped lessons" : `Show ${retired.length} stopped`}
+                  </button>
+                  {showRetired && (
+                    <div>
+                      <GroupHeading title="Stopped saying it" count={retired.length} />
+                      {retired.map((l, i) => (
+                        <LessonRow
+                          key={l.id}
+                          lesson={l}
+                          first={i === 0}
+                          seesEveryone={seesEveryone}
+                          expanded={open.has(l.id)}
+                          onExpand={() => toggleOpen(l.id)}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           </>
         )}
       </Card>
@@ -313,7 +251,7 @@ export default function ReflectionTab() {
                 Cancel
               </Button>
               <Button variant="danger" size="sm" onClick={forgetSelected}>
-                {activeView === "misses" ? `Forget ${selected.size}` : `Stop saying ${selected.size}`}
+                {`Stop saying ${selected.size}`}
               </Button>
             </div>
           )}
@@ -362,39 +300,10 @@ const STEPS: { title: string; body: string; when?: string }[] = [
   },
 ];
 
-/** What came of the learning so far, with the four steps of how it learns behind a link. */
-function GettingBetter({
-  lessons,
-  misses,
-  replay,
-  wentRight,
-}: {
-  lessons: ReflectionLesson[];
-  misses: ReflectionMiss[];
-  replay: ReflectionReplay;
-  wentRight: number;
-}) {
+/** The four steps of how it learns, behind a link. No numbers. */
+function GettingBetter({ replay }: { replay: ReflectionReplay }) {
   const [how, setHow] = useState(false);
-  const stats = learningStats(lessons, misses, wentRight);
   const lastRun = replay.last_run_at ? formatRunAt(replay.last_run_at).absolute : null;
-  const numbers: { value: string; label: string; tone: StatTone }[] = [
-    { value: String(stats.lessons), label: stats.lessons === 1 ? "lesson in use" : "lessons in use", tone: "accent" },
-    { value: String(stats.uses), label: stats.uses === 1 ? "time used in a chat" : "times used in chats", tone: "default" },
-  ];
-  const third = thirdStat(stats);
-  if (third?.kind === "now_right") {
-    numbers.push({
-      value: String(third.value),
-      label: third.value === 1 ? "thing I now get right" : "things I now get right",
-      tone: "emerald",
-    });
-  } else if (third?.kind === "went_right") {
-    numbers.push({
-      value: String(third.value),
-      label: third.value === 1 ? "reply that went right with a lesson" : "replies that went right with a lesson",
-      tone: "emerald",
-    });
-  }
   return (
     <section aria-labelledby="learning-getting-better" className="rounded-2xl border border-line bg-surface-elevated p-4 sm:p-6">
       <div className="flex items-center justify-between gap-3 mb-3">
@@ -411,16 +320,6 @@ function GettingBetter({
           <Icon name="chevron-right" size="w-4 h-4" className={how ? "rotate-90" : ""} />
         </button>
       </div>
-      <dl className={`grid ${numbers.length === 3 ? "grid-cols-3" : "grid-cols-2"} gap-4 sm:gap-6`}>
-        {numbers.map((n) => (
-          <div key={n.label} className="min-w-0 flex flex-col-reverse">
-            <dt className="text-sm text-fg-muted mt-1">{n.label}</dt>
-            <dd className={`text-2xl sm:text-3xl font-bold tabular-nums leading-tight ${STAT_VALUE_TONE[n.tone]}`}>
-              {n.value}
-            </dd>
-          </div>
-        ))}
-      </dl>
       {how && (
         <div className="mt-5 border-t border-line pt-5">
           <ol className="grid grid-cols-1 lg:grid-cols-4 gap-3">
@@ -502,57 +401,6 @@ function Row({
       </div>
       {expanded && <div className="ml-[30px] -mt-1 pb-3.5 space-y-1 text-sm text-fg-muted">{children}</div>}
     </div>
-  );
-}
-
-/** A miss the nightly recheck now gets right: what was asked, and since when. */
-function FixedRow({
-  miss,
-  first,
-  seesEveryone,
-  selected,
-  onToggle,
-  expanded,
-  onExpand,
-}: {
-  miss: ReflectionMiss;
-  first: boolean;
-  seesEveryone: boolean;
-  selected: boolean;
-  onToggle: () => void;
-  expanded: boolean;
-  onExpand: () => void;
-}) {
-  return (
-    <Row
-      first={first}
-      title={miss.message}
-      selected={selected}
-      onToggle={onToggle}
-      expanded={expanded}
-      onExpand={onExpand}
-      meta={
-        <>
-          <span className="text-emerald-500">
-            Gets it right{miss.closed_at ? ` since ${formatDate(miss.closed_at)}` : " now"}
-          </span>
-          {seesEveryone && miss.person_name && ` · ${miss.person_name}`}
-        </>
-      }
-    >
-      {miss.wanted && (
-        <p className="text-fg">
-          <span className="font-medium text-fg-muted">Wanted: </span>
-          {miss.wanted}
-        </p>
-      )}
-      <Link
-        href={`/?session=${encodeURIComponent(miss.session_id)}`}
-        className="inline-flex min-h-[40px] items-center font-semibold text-accent hover:underline"
-      >
-        See the conversation
-      </Link>
-    </Row>
   );
 }
 

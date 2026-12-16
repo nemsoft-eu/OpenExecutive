@@ -68,9 +68,6 @@ def test_triage_returns_parsed_decision_and_passes_context() -> None:
                 }
             ],
             mute_patterns=["weekly_newsletter"],
-            active_initiatives=[
-                SimpleNamespace(title="Reduce churn", status="active", summary="Lower 6m churn to <2%")
-            ],
             client=client,
         )
     )
@@ -91,8 +88,7 @@ def test_triage_returns_parsed_decision_and_passes_context() -> None:
     assert "Other thing" in user_msg
     assert "<muted_topics>" in user_msg
     assert "weekly_newsletter" in user_msg
-    assert "<active_initiatives>" in user_msg
-    assert "Reduce churn" in user_msg
+    assert "<active_initiatives>" not in user_msg
 
     # Verify forced tool-use was requested.
     assert call.kwargs["tool_choice"] == {"type": "tool", "name": "emit_alert_decision"}

@@ -653,8 +653,9 @@ import hashlib  # noqa: E402
 
 from openexecutive.memory import workspace_settings as ws  # noqa: E402
 
-# sha256 of the team extraction prompt before solo existed — team is unchanged.
-_TEAM_SYSTEM_SHA256 = "37a9be531f3175994bdb3af8f71e447ff36accc3c78160a8d091f540fec263f3"
+# sha256 of the team extraction prompt (it opens the principal's own dated
+# commitments since projects stopped being kept).
+_TEAM_SYSTEM_SHA256 = "52e0b26e9343c2236f40404731e8a79d90c9ec8974a1bf59eb3f98554a6d99a8"
 
 
 def _dated_commitment(due: str | None, quote: str = "I'll send Northwind the proposal by Friday",
@@ -759,16 +760,31 @@ async def test_solo_unparseable_due_date_is_not_a_stated_one(
     assert counts["opened"] == 0 and counts["dropped"] == 1
 
 
-async def test_team_still_drops_a_dated_principal_commitment(
-    team: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, _isolated: list[tuple[str, dict]]
+async def test_team_opens_a_dated_principal_commitment_as_their_own_loop(
+    team: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     due = (date.today() + timedelta(days=3)).isoformat()
     fake = _install_provider(monkeypatch, _dated_commitment(due))
     counts = await _run_mode("I'll send Northwind the proposal by Friday.", team.principal, "team")
-    assert counts == {"opened": 0, "closed": 0, "dropped": 1}
+    assert counts == {"opened": 1, "closed": 0, "dropped": 0}
     assert fake.calls[0]["system"] == open_loops._SYSTEM
-    [extract] = [d for _s, d in _isolated if d.get("op") == "extract"]
-    assert extract["dropped_items"] == [{"kind": "open", "reason": "principal_commitment"}]
+    [loop] = open_loops.list_open_loops(person_id=team.principal)
+    assert loop.owner_person_id == team.principal
+
+
+async def test_team_principal_commitment_needs_a_date_and_a_verified_surface(
+    team: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, _isolated: list[tuple[str, dict]]
+) -> None:
+    _install_provider(monkeypatch, _dated_commitment(
+        None, quote="I'll look into pricing", text="look into pricing"))
+    assert (await _run_mode("I'll look into pricing.", team.principal, "team"))["opened"] == 0
+    due = (date.today() + timedelta(days=3)).isoformat()
+    _install_provider(monkeypatch, _dated_commitment(due))
+    counts = await _run_mode("I'll send Northwind the proposal by Friday.", team.principal, "team",
+                             verified=False)
+    assert counts["opened"] == 0
+    reasons = [i["reason"] for _s, d in _isolated if d.get("op") == "extract" for i in d["dropped_items"]]
+    assert reasons == ["principal_commitment_undated", "principal_commitment_unverified"]
 
 
 async def test_solo_teammate_loops_behave_as_in_team(
@@ -794,10 +810,10 @@ async def test_pass_reads_the_workspace_when_no_mode_is_passed(
     assert fake.calls[0]["system"] == open_loops._SYSTEM_SOLO
 
 
-def test_team_extraction_prompt_is_unchanged_and_solo_differs() -> None:
+def test_team_extraction_prompt_is_pinned_and_solo_differs() -> None:
     assert hashlib.sha256(open_loops._SYSTEM.encode()).hexdigest() == _TEAM_SYSTEM_SHA256
     assert open_loops._SYSTEM_SOLO != open_loops._SYSTEM
-    assert "or the principal's own commitments." in open_loops._SYSTEM
+    assert "principal's own that does not say when it is due." in open_loops._SYSTEM
     assert "does not say when it is due" in open_loops._SYSTEM_SOLO
     assert "{" not in open_loops._SYSTEM_SOLO  # a constant, never formatted
 

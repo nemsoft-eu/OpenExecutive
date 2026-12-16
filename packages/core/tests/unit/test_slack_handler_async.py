@@ -126,17 +126,12 @@ class _Harness:
         self.retrieve_threads: list[str] = []
         self.chat = AsyncMock(return_value="the reply")
         self.store = _FakeSessionStore()
-        self.episodic_kwargs: list[dict[str, Any]] = []
         self.person = _person()
         # Which conversation of a stream a message lands in
         # (integrations.conversations); identity unless a test cuts one.
         self.conversation: dict[str, str] = {}
         self.titled: list[str] = []
         self.fresh = MagicMock(return_value="Started a fresh conversation.")
-
-    def _record_episodic(self, *_: Any, **kwargs: Any) -> str:
-        self.episodic_kwargs.append(kwargs)
-        return "epi"
 
     def _record_retrieve(self, *_: Any, **kwargs: Any) -> str:
         self.retrieve_threads.append(threading.current_thread().name)
@@ -153,8 +148,6 @@ class _Harness:
             audit_patch,
             patch("openexecutive.knowledge.retriever.retrieve",
                   side_effect=self._record_retrieve),
-            patch("openexecutive.memory.episodic.format_for_prompt",
-                  side_effect=self._record_episodic),
             patch("openexecutive.memory.session_store.load_messages",
                   side_effect=self.store.load_messages),
             patch("openexecutive.memory.session_store.create_session",
@@ -445,19 +438,6 @@ async def test_second_dm_turn_sees_the_first_turns_history() -> None:
             # One rolling session for the DM, owned by the sender.
             assert list(h.store.created) == ["slack:dm:U123"]
             assert h.store.created["slack:dm:U123"]["caller_person_id"] == 7
-
-
-@pytest.mark.asyncio
-async def test_episodic_memory_is_scoped_to_the_session() -> None:
-    """An unscoped format_for_prompt() mixes every other conversation's
-    episodes into this turn. discord_bot already passes session_id."""
-    async with _listeners() as listeners:
-        with _Harness() as h:
-            await listeners["handle_message"](
-                event=dict(DM_EVENT), say=h.say, client=h.client
-            )
-
-    assert h.episodic_kwargs == [{"session_id": "slack:dm:U123"}]
 
 
 @pytest.mark.asyncio

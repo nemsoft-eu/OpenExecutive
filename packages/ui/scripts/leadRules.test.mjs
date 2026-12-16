@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { describeRule, kindGoes, rulesChangeLine, rulesSummary } from "../src/lib/leadRules.ts";
+import { describeRule, kindGoes, ruleAfterYes, rulesChangeLine, rulesSummary } from "../src/lib/leadRules.ts";
 
 test("Your rules line: none yet, then what each kind does", () => {
   assert.match(rulesSummary([]), /^None yet\. Approvals decides everything\./);
@@ -50,4 +50,17 @@ test("a topic rule names the topic, and every topic can go or wait", async () =>
     TOPICS.map((t) => t.value),
     ["money", "contracts", "people_decisions", "delete", "share", "someone_new", "big_send"],
   );
+});
+
+test("a Next time choice adds its own offer, and only once the yes went", async () => {
+  const offers = [{ kind: "topic", value: "money" }, { kind: "person", value: "Dana" }];
+  // The second choice adds the second offer, ahead of the box's pick.
+  assert.deepEqual(await ruleAfterYes(offers, true, 1, 0, () => true), offers[1]);
+  assert.deepEqual(await ruleAfterYes(offers, true, undefined, 0, () => true), offers[0]);
+  // The plain yes adds nothing.
+  assert.equal(await ruleAfterYes(offers, true, undefined, -1, () => true), null);
+  // Not carried out (an Approve through the chat came back waiting): nothing.
+  assert.equal(await ruleAfterYes(offers, true, 1, -1, async () => false), null);
+  // Not shown (changed, or not the owner): nothing.
+  assert.equal(await ruleAfterYes(offers, false, 1, -1, () => true), null);
 });

@@ -100,7 +100,10 @@ def test_result_files_need_a_real_id_and_name(company: Path) -> None:
     assert python_job.result_file("0" * 32, "../../profile.yaml") is None
 
 
-def test_the_download_route_is_the_principals(company: Path, sandbox: list, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_job_with_no_one_on_the_team_is_the_owners(company: Path, sandbox: list, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openexecutive.workflows import work_folder
+
+    monkeypatch.setattr(work_folder, "here", lambda: work_folder.Here(None, (), "chat", ""))
     out = _run({"code": "1"})
     job_id, name = out["files"][0]["link"].split("/")[-2:]
     owner = {"is": True}
@@ -114,7 +117,7 @@ def test_the_download_route_is_the_principals(company: Path, sandbox: list, monk
     assert "attachment" in resp.headers["content-disposition"]
     assert client.get(f"/python-jobs/{job_id}/nope.txt").status_code == 404
     owner["is"] = False
-    assert client.get(f"/python-jobs/{job_id}/{name}").status_code == 403
+    assert client.get(f"/python-jobs/{job_id}/{name}").status_code == 404
 
 
 def test_a_picture_goes_out_as_an_image_and_nothing_else_does(
@@ -139,16 +142,35 @@ def test_a_picture_goes_out_as_an_image_and_nothing_else_does(
     assert resp.headers["content-security-policy"] == "sandbox"
 
 
-def test_the_tool_is_principal_only_and_withheld_where_scripts_are() -> None:
+def test_the_team_and_their_background_work_get_the_tool() -> None:
+    """Someone on the team, their background work and workflow steps run
+    jobs; a turn from outside the team, or private to the owner, is not
+    offered one."""
+    from types import SimpleNamespace
+
     from openexecutive.delegation.lockdown import MAIL_TOUCHED_ALLOWED_TOOLS
-    from openexecutive.orchestrator.content_trust import PRINCIPAL_ONLY_TOOLS
+    from openexecutive.orchestrator.content_trust import (
+        PRINCIPAL_ONLY_TOOLS,
+        principal_only_withheld,
+    )
     from openexecutive.orchestrator.schedule_tools import (
         PRIVATE_TURN_WITHHELD_TOOLS,
         UNATTENDED_WITHHELD_TOOLS,
     )
+    from openexecutive.workflows import chat_tools
 
-    for group in (PRINCIPAL_ONLY_TOOLS, PRIVATE_TURN_WITHHELD_TOOLS, UNATTENDED_WITHHELD_TOOLS):
+    for group in (PRINCIPAL_ONLY_TOOLS, PRIVATE_TURN_WITHHELD_TOOLS):
         assert python_job.TOOL_NAME in group
+    assert python_job.TOOL_NAME not in UNATTENDED_WITHHELD_TOOLS
+    assert python_job.TOOL_NAME not in principal_only_withheld(SimpleNamespace(unattended=True))
+    # The rest of the set stays withheld from unattended runs.
+    assert "load_mcp_server" in principal_only_withheld(SimpleNamespace(unattended=True))
+    assert python_job.TOOL_NAME in principal_only_withheld(SimpleNamespace(unattended=True, from_host=True))
+    # Where others' words drive the run, it stays withheld.
+    for driven in ({"shared_chat": True}, {"others_spoke_last": True}, {"sender_off_team": True}):
+        assert python_job.TOOL_NAME in principal_only_withheld(SimpleNamespace(unattended=True, **driven))
+    assert chat_tools.label(python_job.TOOL_NAME) == chat_tools.USE
+    assert chat_tools.TIMEOUT_S[python_job.TOOL_NAME] > python_job._runner_deadline_s(900)
     # No network, so a turn that read the owner's mail still works on its files.
     assert python_job.TOOL_NAME in MAIL_TOUCHED_ALLOWED_TOOLS
 
@@ -529,6 +551,26 @@ def test_a_runner_failure_is_a_job_error(monkeypatch: pytest.MonkeyPatch, respon
     _runner(monkeypatch, answer)
     body = asyncio.run(python_job.run_job("1", {}, timeout_s=30))
     assert message in body["error"]
+    assert body["_usage"] == {"peak_mb": None, "cpu_ms": None}
+
+
+def test_a_runner_that_never_finishes_is_given_up_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Test lab 12-03: "I'll post the link when it's done", then nothing came.
+    # httpx's limit is per read, so a reply that never ends needs a whole one.
+    monkeypatch.setenv("PYTHON_JOB_RUNNER_URL", "https://runner.example.com/run")
+    monkeypatch.setenv("PYTHON_JOB_RUNNER_KEY", "k-123")
+    monkeypatch.setattr(python_job, "_runner_deadline_s", lambda timeout_s: 0.1)
+
+    async def never(*a: Any, **k: Any) -> dict[str, Any]:
+        await asyncio.Event().wait()
+        return {}
+
+    monkeypatch.setattr(python_job, "_run_remote", never)
+    body = asyncio.run(python_job.run_job("1", {}, timeout_s=0.05))
+    assert "didn't finish in time" in body["error"]
+    # The real deadline leaves room to stream the most a job may send back.
+    monkeypatch.undo()
+    assert python_job._runner_deadline_s(900) >= 900 + python_job._MAX_STREAMED_BYTES / (256 * 1024)
     assert body["_usage"] == {"peak_mb": None, "cpu_ms": None}
 
 

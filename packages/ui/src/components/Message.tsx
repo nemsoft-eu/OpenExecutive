@@ -9,6 +9,7 @@ import AnswerSourcesFooter from "@/components/AnswerSourcesFooter";
 import BrandMark from "@/components/BrandMark";
 import OverflowMenu from "@/components/ui/OverflowMenu";
 import type { AnswerSources } from "@/lib/answerSources";
+import { changesMarkdown } from "@/lib/answerChanges";
 import { htmlLinks, opensInNewTab } from "@/lib/htmlLinks";
 import type { ActionTaken } from "@/lib/api";
 import { dropReplaced, groupActions, heldCardIds, opensDetails, type ChipGroup } from "@/lib/actionChips";
@@ -99,11 +100,18 @@ interface MessageProps {
   memory?: ReactNode;
   // Approve a card under this reply from the chat itself: the chat carries
   // on from there (ChatHeldActionCard). Off while a turn runs.
-  onApproveCard?: (id: number, input?: Record<string, string>) => Promise<void> | void;
+  onApproveCard?: (id: number, input?: Record<string, string>, allow?: boolean) => Promise<void> | void;
   approveDisabled?: boolean;
   // The chat shows this reply's cards itself, under it (a reply still
   // streaming: the cards stay put from before its first words).
   cardsShownBelow?: boolean;
+  // The Executive is taking a second look at this reply (`second_look`):
+  // it stays as it is, with the usual working dots under it and no label.
+  secondLook?: boolean;
+  // What this reply said before the second look wrote it again: the new
+  // reply shows clean, a fact it got wrong crossed out next to the right one,
+  // with an "Edited" pill under it.
+  editedFrom?: string;
 }
 
 // The small text buttons under a message (Copy, Try again, Edit).
@@ -335,6 +343,8 @@ export default function Message({
   onApproveCard,
   approveDisabled,
   cardsShownBelow,
+  secondLook,
+  editedFrom,
 }: MessageProps) {
   const executiveName = useExecutiveName();
   // Approval cards this reply left, shown under it (ActionCards).
@@ -347,6 +357,12 @@ export default function Message({
   // A chip marked failed only ties a line to its step (a text that didn't
   // go): never shown.
   const shownChips = useMemo(() => dropReplaced(actions ?? []).filter((a) => !a.failed), [actions]);
+  // Links and card numbers are made first, so a crossed-out fact never
+  // lands inside a link.
+  const shown = useMemo(() => {
+    const now = linkCardMentions(htmlLinks(content));
+    return editedFrom && !isStreaming ? changesMarkdown(linkCardMentions(htmlLinks(editedFrom)), now) : now;
+  }, [editedFrom, isStreaming, content]);
   if (role === "user" && author && !author.mine) {
     return (
       <div className="flex gap-2.5 mb-6">
@@ -434,6 +450,8 @@ export default function Message({
                     {children}
                   </a>
                 ),
+              // A fact a second look corrected: the wrong one, crossed out.
+              del: ({ children }) => <del className="text-fg-muted">{children}</del>,
               // An image from another site never loads by itself: its URL
               // could carry what the reply quotes (see loadsInline).
               img: ({ src, alt }) =>
@@ -447,12 +465,25 @@ export default function Message({
                 ) : null,
             }}
           >
-            {linkCardMentions(htmlLinks(content))}
+            {shown}
           </ReactMarkdown>
           {isStreaming && !paused && (
             <span className="inline-block w-0.5 h-4 bg-accent cursor-blink ml-0.5 align-text-bottom rounded-full" />
           )}
         </div>
+
+        {secondLook && (
+          <div className="mt-2 flex gap-1" role="status" aria-label="Still working">
+            {[0, 1, 2].map((i) => (
+              <span
+                key={i}
+                aria-hidden
+                className="h-1.5 w-1.5 rounded-full bg-fg-muted/60 animate-pulse motion-reduce:animate-none"
+                style={{ animationDelay: `${i * 200}ms` }}
+              />
+            ))}
+          </div>
+        )}
 
         {status && <div className="mt-3">{status}</div>}
 
@@ -468,6 +499,12 @@ export default function Message({
 
         {stopped && !isStreaming && (
           <p className="mt-2 text-xs text-fg-muted">Stopped by you</p>
+        )}
+
+        {editedFrom && !isStreaming && (
+          <span className="mt-2 inline-flex items-center rounded-full border border-line px-2 py-0.5 text-[11px] text-fg-muted">
+            Edited
+          </span>
         )}
 
         {!isStreaming && (content.trim() || onRetry || onFeedback) && (

@@ -205,8 +205,54 @@ def test_a_failed_acknowledgement_can_be_retried(roster: SimpleNamespace) -> Non
         raise RuntimeError("send failed")
 
     with patch.object(roster_intake, "notify_principal", new=AsyncMock()):
-        asyncio.run(roster_intake.intake("slack", "U1", external_id="1", payload={}, send_ack=_broken))
-    assert rr.claim_ack("slack", "U1")
+        asyncio.run(roster_intake.intake(
+            "email", STRANGER, external_id="m1", payload={"message_id": "m1"}, send_ack=_broken,
+        ))
+    assert rr.claim_ack("email", STRANGER)
+
+
+def test_a_chat_message_from_someone_not_on_people_gets_no_answer_and_the_team_hears(
+    roster: SimpleNamespace,
+) -> None:
+    from openexecutive.alerts.store import list_alerts
+
+    dan = people_store.upsert_person(full_name="Dan Teammate", email="dan@acme.com")
+    gone = people_store.upsert_person(full_name="Gone Teammate", email="gone@acme.com")
+    people_store.archive_person(gone)
+    contact = people_store.upsert_person(full_name="Quinn Contact", kind="contact", email="q@client.example")
+    acks: list[str] = []
+
+    async def _ack(text: str) -> None:
+        acks.append(text)
+
+    with patch.object(roster_intake, "notify_principal", new=AsyncMock()) as told_owner:
+        request = asyncio.run(roster_intake.intake(
+            "slack", "U_STRANGER", external_id="1.1", payload={}, preview="what's our revenue?",
+            display_name="Stranger", send_ack=_ack,
+        ))
+    assert request is not None and request.ack_sent_at is None
+    assert acks == []  # no answer at all
+    told_owner.assert_awaited_once()
+    notes = [a for a in list_alerts(limit=50) if a.source == rr.TEAM_NOTE_SOURCE]
+    assert sorted(a.routed_to_person_id for a in notes) == sorted([roster.anna, dan])
+    assert contact not in {a.routed_to_person_id for a in notes}
+    assert all("revenue" not in (a.body or "") and "didn't answer" in (a.body or "") for a in notes)
+    card = [a for a in list_alerts(limit=50) if a.source == rr.ALERT_SOURCE]
+    assert [a.routed_to_person_id for a in card] == [roster.owner]
+    # A second message from them tells no one again.
+    with patch.object(roster_intake, "notify_principal", new=AsyncMock()):
+        asyncio.run(roster_intake.intake("slack", "U_STRANGER", external_id="1.2", payload={}, send_ack=_ack))
+    assert len([a for a in list_alerts(limit=50) if a.source == rr.TEAM_NOTE_SOURCE]) == 2 and acks == []
+    # Each note is that teammate's own: nobody else sees it, the owner included.
+    from openexecutive.alerts.models import visible_alert
+    from openexecutive.orchestrator.artifact_records import Viewer
+
+    owner = Viewer(person_id=roster.owner, is_principal=True)
+    assert [a for a in notes if visible_alert(a, owner)] == []
+    assert [a.routed_to_person_id for a in notes if visible_alert(a, Viewer(person_id=dan))] == [dan]
+    # Once the owner answers the card, the notes are done too.
+    rr._clear_card(request.id, "ack")
+    assert {a.status for a in list_alerts(limit=50) if a.source == rr.TEAM_NOTE_SOURCE} == {"ack"}
 
 
 @pytest.mark.parametrize("error", [

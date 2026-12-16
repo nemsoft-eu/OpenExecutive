@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+from collections.abc import Callable
 from datetime import datetime, tzinfo
 from typing import Any
 
@@ -56,9 +57,10 @@ _HIDDEN = frozenset({
     # How sure the model was, and whether the owner is invited: not what it does.
     "confidence", "include_principal",
 })
-# A browser step's own plumbing: where on the page it clicks, and its line
-# for what it is doing, which is the card's title.
-_BROWSER_PLUMBING = frozenset({"x", "y", "doing"})
+# A browser step's own plumbing: where on the page it clicks or the number
+# its last look gave the element (the title names the element in words), and
+# its line for what it is doing, which is in the card's title.
+_BROWSER_PLUMBING = frozenset({"x", "y", "ref", "doing"})
 # An event's times, shown as one "When" in the company's time zone.
 _STARTS = ("start", "start_time")
 _ENDS = ("end", "end_time")
@@ -87,7 +89,13 @@ _LABELS: dict[str, str] = {
     "start": "Start", "end": "End", "start_time": "Start", "end_time": "End",
     "attendees": "Guests", "description": "Description", "location": "Where",
     "attachments": "Attachments", "content": "Content",
+    "query": "Looking for", "q": "Looking for",
 }
+# How many results a look-up asks for, and which page: how, not what.
+_LOOK_PLUMBING = frozenset({"page_size", "page_token", "include_headers", "max_results", "include_spam_trash"})
+# A mail search's groups of addresses it leaves out ("-{from:a to:a}").
+_LEFT_OUT = re.compile(r"\s*-\{[^{}]*\}")
+_ADDRESS = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 # A Google Sheets or Docs call's own fields; another app's "range" or
 # "start_index" may mean something else (a quarter, a page offset).
@@ -117,6 +125,357 @@ _KINDS: dict[str, str] = {
 _MIME_KINDS: dict[str, str] = {
     "application/pdf": "PDF", "text/csv": "CSV", "text/plain": "Text", "application/zip": "Zip",
 }
+
+# Our own steps that never wait on a card: they read, or they are the
+# Executive's own record-keeping in a pass no one asked in (a review's
+# grades, a check's verdict), or they only pass another step on (a
+# connected app's call, a tool group's). Every other own step has card
+# words: a plain title (``take_the_lead.summarize``) and a plain label, or
+# none, for each of its fields (``OWN_FIELDS``). A test checks both, so a
+# new step or field never shows on a card as its raw name.
+NO_CARD_TOOLS: set[str] = {
+    # Reads and look-ups.
+    "ask_about_person", "ask_clarifying_question", "consult_specialist", "find_alerts", "find_in_app",
+    "get_artifact", "list_artifacts", "list_department_goals", "list_followups", "list_my_activity",
+    "list_open_loops", "list_people", "list_saved_tools", "list_watchlist", "list_workflows", "look_up",
+    "lookup_person", "my_calendar", "my_email_awaiting_reply", "my_email_read_before", "open_in_app",
+    "open_skill", "read_my_email", "read_my_email_attachment", "read_texts", "read_user_guide", "recall",
+    "recall_history", "search_available_tools", "search_knowledge", "search_my_email", "search_past_chats",
+    "search_tools", "what_came_in", "show_progress",
+    "browser_look", "browser_tabs", "browser_scroll", "browser_switch_tab", "browser_show_page",
+    "browser_point", "browser_hand_over",
+    # Which goal or standing job the next steps are for: a note to itself.
+    "for_goal", "for_standing_job",
+    # Another step, passed on: its own card words show.
+    "call_tool", "use_tool",
+    # A pass's own answers, read by the code that asked for them.
+    "classify_email", "compose_reply", "emit_alert_decision", "emit_alert_reviews", "emit_company_draft",
+    "emit_fixture", "emit_query_results", "emit_relevance", "emit_research_findings", "emit_workflow_draft",
+    "grade_turns", "keep_skill", "learn_lesson", "learn_reply_style", "learn_writing_style", "note_emails",
+    "propose_clusters", "raise_in_brief", "record_claim_check", "record_first_look", "record_rewrite_check", "record_followup_decision",
+    "record_notes", "record_open_loops", "record_signature", "record_voice_profile", "record_working_style",
+    "report_content_check", "report_email_check", "report_understanding", "rewrite_reply", "update_topics",
+}
+
+# Each field of our own steps as its card shows it: a plain label, or None
+# to leave it off (how it's done, not what it does). Fields every step
+# shares (``_LABELS``), and people, departments and goals by number
+# (``_own_ref``), need no line here.
+OWN_FIELDS: dict[str, dict[str, str | None]] = {
+    "ack_alert": {"status": "Mark it"},
+    "add_watchlist_entry": {
+        "slug": None, "signal_type": "Kind", "target": "Watching", "display_label": "Name", "trigger": "Tell you when",
+        "cadence": "How often", "route_to_specialist": None, "mode": "Mode", "notes": "Notes",
+        "quiet_by": "Quiet by",
+    },
+    "answer_card": {"reply": "Reply", "answer": "Answer", "allow": "Allow"},
+    "assign_open_loop": {"task": "Task", "due_date": "Due"},
+    "browser_click": {},
+    "browser_click_at": {},
+    "browser_type": {"submit": "Then press Enter"},
+    "browser_select": {"option": "Pick"},
+    "browser_key": {"key": "Key"},
+    "browser_navigate": {"url": "Page"},
+    "browser_open_tab": {"url": "Page", "new_window": "In a new window"},
+    "cancel_followup": {"booking": "Follow-up"},
+    "close_open_loop": {"reason": "Why"},
+    "create_alert": {
+        "source": None, "from_address": "From", "department": "Department", "needs": "Needs",
+        "question": "Question", "choices": "Answers", "joins_card": None,
+    },
+    "create_calendar_event": {"add_video_link": "Video link"},
+    "create_goal": {
+        "area": "Area", "key_result": "Goal", "target": "Target", "period_type": None, "period_value": "Period",
+        "current": "Now at", "status": "Status", "rationale": "Why",
+    },
+    "create_instant_meeting": {"duration_minutes": "Minutes"},
+    "do_in_app": {"action": "Change", "id": None, "value": "To"},
+    "draft_artifact": {
+        "format": None, "document": "Document", "sheets": "Sheets", "url": "Link", "link_label": None,
+        "why_interesting": "Why", "source_urls": "Sources", "supersedes": None, "severity": None,
+    },
+    "draft_workflow": {"definition": "Steps"},
+    "forget_fact": {"about": "About", "rationale": "Why", "source_quote": "You said"},
+    "ghostwrite_email": {
+        "intent": "What to write", "find": "Reply to", "reply_all": "Reply to all", "forward": "Forward",
+        "files": "Attach", "drive_files": "Attach from Drive", "replaces": None, "mailbox": "From mailbox",
+    },
+    "keep_figure": {"figure": "Figure", "source": "From", "as_of": "As of", "life": "Good for"},
+    "leave_out_of_brief": {"item": "Leave out", "source_quote": "You said"},
+    "load_mcp_server": {"url": "App address"},
+    "mark_draft_sent": {},
+    "move_followup": {"booking": "Follow-up"},
+    "propose_actions": {"why": "Why", "actions": "Steps"},
+    "propose_form_values": {"fields": "Fill in", "rationale": "Why"},
+    "propose_watch": {
+        "slug": None, "signal_type": "Kind", "target": "Watching", "grounding_entity": None, "rationale": "Why",
+        "finding_index": None, "certainty": None, "display_label": "Name", "card_line": None,
+        "trigger": "Tell you when", "route_to_specialist": None,
+    },
+    "read_document": {"path": "File", "file": "File", "pages": "Pages"},
+    "read_web_page": {"url": "Page"},
+    "web_fetch": {"url": "Page"},
+    "record_contact_note": {"note": "Note", "topics": "Topics"},
+    "record_decision_outcome": {"outcome": "Outcome", "rationale": "Why"},
+    "remember_fact": {
+        "about_me": "About you", "decision": "Decision", "department": "Department", "statement": "Remember",
+        "previous_value": "Was", "source_quote": "You said",
+        # Its working is written into the statement the card shows.
+        "worked_out": None,
+    },
+    "remind_me": {"when": "When"},
+    "remove_watchlist_entry": {"slug": "Watch", "reason": "Why"},
+    "reopen_open_loop": {},
+    "resolve_roster_request": {"decision": "Answer", "full_name": "Name", "kind": "Kind", "role": "Role"},
+    "run_executive_research": {"note": "Look into"},
+    "run_python_job": {
+        "code": "Script", "tool": "Saved script", "inputs": "Inputs", "files": "Files",
+        "attachment_files": "Attachments", "knowledge_files": "Company files", "text_files": "Text files",
+        "work_files": "Work files", "keep_in_work_folder": "Keep in work folder", "save_as": "Save as",
+        "label": None,
+    },
+    "run_script": {"script": "Script", "save_as": "Save as", "tool": "Saved script", "inputs": "Inputs"},
+    "run_workflow": {"workflow": "Workflow", "inputs": "Inputs"},
+    "save_file": {"file": "File", "folder": "Folder"},
+    "save_my_email_attachment": {"index": None, "mailbox": "Mailbox"},
+    "save_workflow": {"definition": "Steps", "confirm_token": None, "overwrite": "Replace the saved one"},
+    "schedule_followup": {
+        "channel": None, "channel_ref": None, "intent": None, "repeat": None, "until": None, "department": None,
+        "required_scope": None,
+    },
+    "send_company_broadcast": {"integration": None},
+    "send_department_message": {"integration": None},
+    "send_text": {"me": None, "at": "When"},
+    "set_department_head": {},
+    "suggest_workflow": {
+        "workflow_name": "Workflow", "run_at": "When", "channel": None, "channel_ref": None, "reason": "Why",
+        "prefilled_inputs": "Inputs",
+    },
+    "tune_watchlist_entry": {
+        "slug": "Watch", "enabled": "On", "mode": "Mode", "cadence": "How often", "trigger": "Tell you when",
+        "quiet_by": "Quiet by", "notes": "Notes",
+    },
+    "update_company_profile": {
+        "field": "Part of the profile", "operation": "Change", "value": "To", "metric": "Figure",
+        "source_quote": "You said",
+    },
+    "update_department_goal": {"status": "Status", "current": "Now at", "rationale": "Why"},
+    "update_open_loop": {"task": "Task", "notes": "Notes", "status": "Status", "due_date": "Due"},
+    "update_reply_card": {"note": "Note", "files": "Files", "send_from": "Send from", "choices": "Answers"},
+    "upsert_person": {
+        "full_name": "Name", "kind": "Kind", "role": "Role", "company": "Company", "relationship": "Relationship",
+        "department_slugs": "Departments", "email": "Email", "email_aliases": "Other emails", "details": "Details",
+        "preferred_channel": "Reach them by", "authority_scopes": "Can decide on",
+        "response_sla_hours": "Answers within (hours)", "on_leave_until": "On leave until",
+    },
+}
+# How a field of a step defined elsewhere reads ("(407) 864-4111" for a
+# phone number), by step and field (``card_words``).
+_OWN_FORMATS: dict[str, dict[str, Callable[[Any], str]]] = {}
+
+
+def card_words(
+    tool: str, *, title: str = "", fields: dict[str, str | None] | None = None,
+    formats: dict[str, Callable[[Any], str]] | None = None,
+) -> None:
+    """Give a step defined outside this package its card words: its plain
+    title, its fields' labels (None leaves a field off) and how a field's
+    value reads, added to what it has. Call it where the step is defined,
+    beside its schema."""
+    from openexecutive.orchestrator.outside_content import STEP_WORDS
+
+    if title:
+        STEP_WORDS[tool] = title
+    if fields:
+        OWN_FIELDS.setdefault(tool, {}).update({k.strip().lower(): v for k, v in fields.items()})
+    if formats:
+        _OWN_FORMATS.setdefault(tool, {}).update({k.strip().lower(): f for k, f in formats.items()})
+
+
+def no_card(*tools: str) -> None:
+    """Mark steps defined outside this package as ones that never wait on a
+    card (``NO_CARD_TOOLS``): they read, or are a pass's own record-keeping."""
+    NO_CARD_TOOLS.update(tools)
+
+
+# What a browser step says it is doing, under its title.
+_WHAT_FOR = "What for"
+# A follow-up's way of reaching someone, as its line says it.
+_FOLLOWUP_VERBS: dict[str, str] = {
+    "email": "email {who}", "slack_dm": "message {who} on Slack", "telegram": "message {who} on Telegram",
+    "discord_dm": "message {who} on Discord", "chat": "tell {who} in the chat",
+}
+
+
+def own_field(tool: str, key: str) -> tuple[bool, str | None]:
+    """How the card shows one field of our own step: (known, label), the
+    label None for a field it leaves off. Not known: the field has no card
+    words, and would show as its raw name."""
+    norm = key.strip().lower()
+    fields = OWN_FIELDS.get(tool, {})
+    if norm in fields:
+        return True, fields[norm]
+    if norm in _LABELS:
+        return True, _LABELS[norm]
+    if norm in _HIDDEN or (tool.startswith("browser_") and norm in _BROWSER_PLUMBING):
+        return True, None
+    return False, None
+
+
+def _followup_to(channel: str, ref: str) -> str:
+    """Who a follow-up goes to: the person that address or app id belongs
+    to, by name, else the address or id as it is."""
+    if channel not in ("email", "slack_dm", "telegram", "discord_dm"):
+        return ""
+    try:
+        from openexecutive.people import store as people
+
+        person = people.find_person_by_channel_ref(channel, ref, include_contacts=True)
+    except Exception:
+        person = None
+    if person is not None and person.full_name:
+        return person.full_name
+    # Not someone on People: the address or id itself, so the approver
+    # sees exactly where it goes.
+    return ref.split("|", 1)[0].strip() if channel == "email" else ref.strip()
+
+
+def _only_looks(tool: str) -> bool:
+    """Whether a connected app's step only reads (fails closed)."""
+    try:
+        from openexecutive.orchestrator.take_the_lead import mcp_tool_acts
+
+        return not mcp_tool_acts(tool)
+    except Exception:
+        return False
+
+
+def _repeat_words(repeat: Any) -> str:
+    """How often a follow-up repeats, in words: "every day", "every 15
+    minutes", "every hour"; "again" for a repeat it can't read; "" for none."""
+    spec = str(repeat or "").strip().lower()
+    if not spec:
+        return ""
+    try:
+        from openexecutive.departments.cadence import every_minutes, every_words
+
+        step = every_minutes(spec)
+        if step is not None:
+            return every_words(step)
+    except Exception:
+        pass
+    kind = spec.split("@", 1)[0]
+    return {"daily": "every day", "weekly": "every week", "monthly": "every month", "quarterly": "every quarter"}.get(
+        kind, "again"
+    )
+
+
+_CHANNEL_APPS = {"slack_dm": "Slack", "telegram": "Telegram", "discord_dm": "Discord", "chat": "this chat"}
+
+
+def _send_to(tool_input: dict[str, Any]) -> str:
+    """Who a message goes to, by name where they are on People, else the
+    address or id itself, with the app it goes through: "Dana Ruiz on
+    Slack", "investor@fund.example"."""
+    channel = str(tool_input.get("channel") or "").strip().lower()
+    ref = " ".join(str(tool_input.get("channel_ref") or "").split())[:120]
+    if not ref:
+        return ""
+    who = _followup_to(channel, ref) or ref
+    app = _CHANNEL_APPS.get(channel, "")
+    return f"{who} on {app}" if app and app != "this chat" else who
+
+
+def _followup_lines(tool_input: dict[str, Any]) -> list[dict[str, Any]]:
+    """A follow-up in one sentence of what will happen, then what it says:
+    "On Dec 14, 9:00 AM I'll email rufus@co.example." and the reminder.
+    Never the raw fields it is set with."""
+    from openexecutive.orchestrator.take_the_lead import _when_words
+
+    at = _when_words(tool_input.get("run_at"))
+    channel = str(tool_input.get("channel") or "").strip().lower()
+    ref = " ".join(str(tool_input.get("channel_ref") or "").split())[:120]
+    verb = _FOLLOWUP_VERBS.get(channel, "remind {who}")
+    # Who it reaches is who it's sent to (channel_ref); whom it's assigned
+    # to only names it when it goes nowhere else.
+    who = _followup_to(channel, ref) if ref else ""
+    assigned = tool_input.get("assigned_to_person_id")
+    if not who and assigned not in (None, ""):
+        who = _names(assigned) or ""
+    if not who and tool_input.get("department"):
+        who = f"the {_department(tool_input.get('department'))} department"
+    if channel == "chat":
+        line = "I'll come back to it in this chat"
+    else:
+        line = "I'll " + verb.format(who=who or "you")
+    often = _repeat_words(tool_input.get("repeat"))
+    until = _when_words(tool_input.get("until")) if tool_input.get("until") else ""
+    # The same day as the first one: only the time it stops.
+    day, _, hour = until.partition(", ")
+    if hour and at.startswith(day + ","):
+        until = hour
+    sentence = f"On {at} {line}" if at else line[:1].upper() + line[1:]
+    if often:
+        sentence += f", then {often}" + (f" until {until}" if until else "")
+    out: list[dict[str, Any]] = [{"field": "What I'll do", "value": sentence + "."}]
+    intent = " ".join(str(tool_input.get("intent") or "").split())
+    if intent:
+        out.append({"field": "What it says", "value": intent})
+    return out
+
+
+def _post_lines(tool: str, tool_input: dict[str, Any]) -> list[dict[str, Any]]:
+    """A post to a team room: which room, who reads it there, then the
+    message. The app it goes through is in the title, never its raw name."""
+    from openexecutive.orchestrator import take_the_lead
+
+    out: list[dict[str, Any]] = []
+    room = take_the_lead._google_chat_space_named(tool, tool_input) if tool_input.get("integration") == "google_chat" else ""
+    if tool == "send_department_message":
+        slug = str(tool_input.get("department_slug") or "").strip()
+        out.append({"field": "Room", "value": room or f"The {_department(slug)} room"})
+        readers = department_people(slug)
+        if readers:
+            out.append({"field": "Who reads it", "value": readers})
+    else:
+        out.append({"field": "Room", "value": room or "The company's room for everyone"})
+    text = tool_input.get("text")
+    if isinstance(text, str) and text.strip():
+        out.append({"field": "Message", "value": text})
+    return out
+
+
+def department_people(slug: str, *, most: int = 8) -> str:
+    """Who is in a department, by name ("Dana Ruiz, Leo Park and 3 more"),
+    whoever runs it first; "" when no one is or it can't be read."""
+    try:
+        from openexecutive.departments.store import get_department
+        from openexecutive.people.store import list_people
+
+        dept = get_department(slug)
+        head = getattr(getattr(dept, "config", None), "head_person_id", None)
+        people = [p for p in list_people() if slug in (p.department_slugs or [])]
+    except Exception:
+        return ""
+    people.sort(key=lambda p: p.id != head)
+    names = [p.full_name or p.email or "" for p in people]
+    names = [n for n in names if n]
+    if not names:
+        return ""
+    shown = names[:most]
+    rest = len(names) - len(shown)
+    if rest:
+        return f"{', '.join(shown)} and {rest} more"
+    return shown[0] if len(shown) == 1 else f"{', '.join(shown[:-1])} and {shown[-1]}"
+
+
+# Steps whose card says what will happen in its own lines, not field by field.
+_OWN_LINES = {
+    "schedule_followup": lambda tool, tool_input: _followup_lines(tool_input),
+    "send_department_message": _post_lines,
+    "send_company_broadcast": _post_lines,
+}
+
 
 _BASE64 = re.compile(r"[A-Za-z0-9+/_\-\r\n]+={0,2}")
 _DRIVE_ID = re.compile(r"^[A-Za-z0-9_\-]{10,}$")
@@ -405,13 +764,25 @@ def plain(tool: str, tool_input: Any) -> list[dict[str, Any]]:
     google = isinstance(tool, str) and tool.startswith("google_workspace__")
     # One of our own tools, not a connected app's ("server__tool").
     own = isinstance(tool, str) and "__" not in tool
+    # A connected app's look-up: its paging and left-out addresses are
+    # folded away. A step that acts shows every field as it will run.
+    look = not own and isinstance(tool, str) and _only_looks(tool)
     out: list[dict[str, Any]] = []
     refs: list[dict[str, Any]] = []
     seen: set[str] = set()
 
+    if own and tool in _OWN_LINES:
+        lines = _OWN_LINES[tool](tool, tool_input)
+        if lines:
+            return lines
+
     def label(key: str) -> str:
-        own = _GOOGLE_LABELS.get(key.strip().lower()) if google else None
-        return own or _label(key)
+        if own:
+            known, word = own_field(tool, key)
+            if known and word:
+                return word
+        mine = _GOOGLE_LABELS.get(key.strip().lower()) if google else None
+        return mine or _label(key)
 
     start_key = next((k for k in _STARTS if k in tool_input), None)
     end_key = next((k for k in _ENDS if k in tool_input), None)
@@ -424,7 +795,23 @@ def plain(tool: str, tool_input: Any) -> list[dict[str, Any]]:
                 out.append({"field": "When", "value": shown_when})
                 seen.add("When")
             continue
-        if own and tool.startswith("browser_") and norm in _BROWSER_PLUMBING:
+        if own and tool.startswith("browser_") and norm == "doing":
+            # What the step says it is for, in its own few words.
+            from openexecutive.orchestrator.take_the_lead import _own_line
+
+            said = _own_line(tool_input)
+            if said:
+                out.append({"field": _WHAT_FOR, "value": said})
+                seen.add(_WHAT_FOR)
+            continue
+        if own and own_field(tool, key) == (True, None) and norm not in _LABELS:
+            continue
+        if own and norm == "url" and isinstance(value, str) and value.startswith(("http://", "https://")):
+            # A page as a link, by its site and path: never a bare address.
+            from openexecutive.orchestrator.take_the_lead import _page_words
+
+            out.append({"field": label(key), "value": _page_words(value) or value, "href": value})
+            seen.add(label(key))
             continue
         if own and norm == "run_at":
             # A follow-up's time as a person reads it, in the company's zone.
@@ -463,6 +850,18 @@ def plain(tool: str, tool_input: Any) -> list[dict[str, Any]]:
             continue
         if (google and norm in _GOOGLE_ACCOUNT) or norm in _HIDDEN or value is None or value == "" or value == [] or value == {}:
             continue
+        if look and norm in _LOOK_PLUMBING:
+            continue
+        if look and norm in ("query", "q") and isinstance(value, str) and _LEFT_OUT.search(value):
+            # The search itself, then how many addresses it skips.
+            skipped = _LEFT_OUT.findall(value)
+            emails = {e.lower() for group in skipped for e in _ADDRESS.findall(group)}
+            count = len(emails) or len(skipped)
+            kept = " ".join(_LEFT_OUT.sub("", value).split())
+            noun = "address" if count == 1 else "addresses"
+            out.append({"field": label(key), "value": f"{kept} (leaving out mail to or from {count} {noun})"})
+            seen.add(label(key))
+            continue
         if norm in _SHOWN_UNLESS_DEFAULT and str(value).strip().lower() in _SHOWN_UNLESS_DEFAULT[norm]:
             continue
         extra: dict[str, Any] = {}
@@ -490,6 +889,8 @@ def plain(tool: str, tool_input: Any) -> list[dict[str, Any]]:
             start = _CELLS.fullmatch(str(area).rpartition("!")[2].strip())
             header = start is not None and start["r1"] == "1"
             extra = {"table": rows, "header": header}
+        elif own and norm in _OWN_FORMATS.get(tool, {}):
+            field, text = label(key), _OWN_FORMATS[tool][norm](value)
         else:
             # Words are shown whole: Approve does exactly what the card shows.
             field, text = label(key), _text(value)
@@ -502,6 +903,11 @@ def plain(tool: str, tool_input: Any) -> list[dict[str, Any]]:
         # The line says which characters: the bare positions go.
         out = [d for d in out if d["field"] not in ("From character", "To character")]
         out.insert(0, {"field": "Change", "value": change})
+    if own and tool == "suggest_workflow":
+        # Who the suggestion (with its link and inputs) goes to.
+        to = _send_to(tool_input)
+        if to:
+            out.insert(0, {"field": "Send to", "value": to})
     # A call that names only what it acts on (send this draft, delete this
     # message) still shows that, never an empty card.
     return out or refs
@@ -560,6 +966,11 @@ def _record_number(value: Any) -> bool:
     card's): never a yes/no or an account a step sets, which show."""
     values = value if isinstance(value, list) else [value]
     return bool(values) and all(isinstance(v, int) and not isinstance(v, bool) for v in values)
+
+
+def department_name(slug: Any) -> str:
+    """A department's name as the company calls it (``_department``)."""
+    return _department(slug)
 
 
 def _department(slug: Any) -> str:
@@ -693,6 +1104,31 @@ def yes_word(line: str, *, steps: int = 1, tool: str = "") -> str:
     return word
 
 
+# A choice longer than this reads as a paragraph, not a button: the card's
+# own verb says it instead.
+CHOICE_MAX = 60
+
+
+def choice_lines(title: str, yes: str) -> tuple[str, str]:
+    """The card's two plain choices as sentences: what pressing yes does
+    (its title: "Email Leo Park", "Post to the Marketing room on Slack")
+    and what not doing it means ("Don't email Leo Park"). A title too long
+    for a button, or none, keeps the verb (``yes``) and "Skip"."""
+    line = " ".join((title or "").split()).rstrip(".")
+    # A quoted message is never part of the choice: "Text Leo: “ok”" says
+    # "Text Leo", however short.
+    line = line.split(": \u201c", 1)[0]
+    if ": " in line and len(line) > CHOICE_MAX:
+        # "Follow up Dec 14, 9:00 AM: Pay the bill": the step, not its subject.
+        line = line.split(": ", 1)[0]
+    low = line.lower()
+    if not line or len(line) > CHOICE_MAX or low.startswith(("waiting on you", "don't ")) or re.match(r"(yes|ok|okay)\b", low):
+        return yes, NO
+    # "Email Dana" -> "Don't email Dana"; an acronym keeps its case ("RSVP").
+    first = line[:1].lower() if line[1:2].islower() else line[:1]
+    return line, f"Don't {first}{line[1:]}"
+
+
 def yes_for(count: int) -> str:
     """The yes button of a card that does ``count`` things at once (a card of
     actions): "Do it", "Do all 3"."""
@@ -729,10 +1165,13 @@ def served(payload: dict[str, Any], *, reader_id: int | None = None, waiting: bo
     steps = held_steps(payload)
     out["details"] = plain_steps(str(payload.get("tool") or ""), steps) + _why(payload, steps)
     to_words = payload.get("to_words")
-    if isinstance(to_words, str) and to_words.strip():
-        # Who it reaches, named on the turn that held it (a text).
+    reach = {(str(s.get("conversation_id") or ""), str(s.get("to") or "")) for s in steps}
+    if isinstance(to_words, str) and to_words.strip() and len(reach) == 1:
+        # Who it reaches, named on the turn that held it (a text): named
+        # for the first step, so only where every step reaches the same one.
         out["details"] = [
-            {**d, "value": to_words.strip()} if isinstance(d, dict) and d.get("field") == "To" else d
+            {**d, "value": to_words.strip()}
+            if isinstance(d, dict) and re.fullmatch(r"(\d+\. )?To", str(d.get("field") or "")) else d
             for d in out["details"]
         ]
     if since.strip():
@@ -747,6 +1186,8 @@ def served(payload: dict[str, Any], *, reader_id: int | None = None, waiting: bo
     out["yes"] = yes_word(
         str(payload.get("headline") or payload.get("summary") or ""), steps=len(steps), tool=str(payload.get("tool") or ""),
     )
+    # Its choices spelled out: what yes does, and what no means.
+    out["yes_line"], out["no_line"] = choice_lines(str(out.get("headline") or out.get("summary") or ""), out["yes"])
 
     def short(step: dict[str, Any]) -> dict[str, Any]:
         return {k: ("" if isinstance(v, str) and len(v) > SERVED_MAX else v) for k, v in step.items()}
@@ -863,10 +1304,12 @@ def top(payload: dict[str, Any], *, approver_id: int | None, viewer_id: int | No
         str(payload.get("headline") or payload.get("summary") or ""), steps=len(held_steps(payload)) or 1,
         tool=str(payload.get("tool") or ""),
     )
+    # The card's choices spelled out: what yes does, and what no means.
+    yes_line, no_line = choice_lines(title, yes)
     return {
         "waiting_on": waiting_on, "started": started, "waits": waits, "title": title, "because": because,
         "stack": stack, "says": says, "quick": "yes" if quick_on_row(payload, stack, says, title) else "",
-        "yes": yes,
+        "yes": yes, "yes_line": yes_line, "no_line": no_line,
     }
 
 

@@ -32,8 +32,8 @@ calls: a saved workflow is its creator's own instruction, approved tool by
 tool when they saved it, as for the gateway tools, whether the owner or a
 teammate made it.
 
-**Long and nested runs.** ``run_workflow`` and ``run_executive_research``
-get a longer timeout than other calls (``TIMEOUT_S``), and a workflow may not
+**Long and nested runs.** ``run_workflow``, ``run_executive_research`` and
+``run_python_job`` get a longer timeout than other calls (``TIMEOUT_S``), and a workflow may not
 start itself or one already running above it, nor go more than
 ``MAX_DEPTH`` workflows deep.
 
@@ -65,8 +65,6 @@ WEB_SEARCH = "web_search"
 # Every tool the chat can offer: (label, why). Grouped by label.
 ACCESS: dict[str, tuple[str, str]] = {
     # USE: runs in a step through the chat's own handler.
-    "search_skills": (USE, "find a playbook"),
-    "load_skill": (USE, "read a playbook"),
     "search_knowledge": (USE, "search the company knowledge base"),
     "read_document": (USE, "read an uploaded document"),
     WEB_SEARCH: (USE, "search the web (the model's server tool)"),
@@ -74,7 +72,7 @@ ACCESS: dict[str, tuple[str, str]] = {
     "list_workflows": (USE, "list workflows"),
     "run_workflow": (USE, "run another workflow"),
     "save_file": (CHAT_ONLY, "saves files into the company's Drive for the person who asked"),
-    "run_python_job": (CHAT_ONLY, "reads the principal's Knowledge files; unattended runs never get it"),
+    "run_python_job": (USE, "run a Python job on the workbench, with the work folder"),
     "draft_artifact": (USE, "publish a document, sheet or report"),
     "get_artifact": (USE, "read a past deliverable"),
     "list_artifacts": (USE, "list past deliverables"),
@@ -120,6 +118,7 @@ ACCESS: dict[str, tuple[str, str]] = {
     "recall_history": (AS_ME, "the person's own conversation notes"),
     "search_past_chats": (AS_ME, "the person's own earlier chats"),
     "look_up": (AS_ME, "what the person's own memory links to a name"),
+    "recall": (AS_ME, "the person's own memory"),
     # COVERED: workflows have their own way.
     "consult_specialist": (COVERED, "a specialist step"),
     "search_tools": (COVERED, "a step names gateway tools directly"),
@@ -135,6 +134,8 @@ ACCESS: dict[str, tuple[str, str]] = {
     "forget_fact": (CHAT_ONLY, "changes what the Executive takes as fact"),
     "update_company_profile": (CHAT_ONLY, "changes the company profile"),
     "keep_figure": (CHAT_ONLY, "keeps a figure for the person in their own conversation"),
+    "keep_skill": (CHAT_ONLY, "keeps how a job was done for the person in their own conversation"),
+    "open_skill": (CHAT_ONLY, "reads the person's own skills in their own conversation"),
     "create_goal": (CHAT_ONLY, "only the principal starts a goal"),
     "record_decision_outcome": (CHAT_ONLY, "only the principal records an outcome"),
     "assign_open_loop": (CHAT_ONLY, "takes the task in the speaker's own words"),
@@ -165,7 +166,13 @@ ACCESS: dict[str, tuple[str, str]] = {
 # now runs. Not offered for new steps.
 LEGACY_NAMES: dict[str, str] = {"oe__read_file": "read_document"}
 
-TIMEOUT_S: dict[str, float] = {"run_workflow": 900.0, "run_executive_research": 900.0}
+# A Python job may take as long as the job runner path allows it
+# (python_job._runner_deadline_s at the 900 s most a job runs: 900 + 180 s
+# margin + 800 s to stream 200 MB back on a slow link), plus a minute to keep
+# its files.
+TIMEOUT_S: dict[str, float] = {
+    "run_workflow": 900.0, "run_executive_research": 900.0, "run_python_job": 1940.0,
+}
 MAX_DEPTH = 3
 
 
@@ -180,12 +187,13 @@ def chat_tool_definitions() -> dict[str, dict[str, Any]]:
     from openexecutive.orchestrator.knowledge_tools import KNOWLEDGE_TOOLS
     from openexecutive.orchestrator.links_tools import LINKS_TOOLS
     from openexecutive.orchestrator.mcp_gateway import MCP_TOOLS
+    from openexecutive.orchestrator.recall_tools import RECALL_TOOLS
     from openexecutive.orchestrator.router import SPECIALIST_TOOLS
     from openexecutive.workflows import step_script
 
     tools = [
         *SPECIALIST_TOOLS, *_offered_skill_tools(), *MCP_TOOLS, *DELEGATION_TOOLS,
-        *HISTORY_TOOLS, *CHAT_SEARCH_TOOLS, *LINKS_TOOLS, *KNOWLEDGE_TOOLS, tool_groups.USE_TOOL_TOOL,
+        *HISTORY_TOOLS, *CHAT_SEARCH_TOOLS, *LINKS_TOOLS, *RECALL_TOOLS, *KNOWLEDGE_TOOLS, tool_groups.USE_TOOL_TOOL,
         {"name": tool_groups.OPEN_TOOLS},
         {"name": turn_progress.SHOW_PROGRESS},
         {"name": step_script.RUN_SCRIPT_TOOL}, {"name": step_script.LIST_SAVED_TOOLS_TOOL},

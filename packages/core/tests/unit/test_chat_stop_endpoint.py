@@ -260,3 +260,38 @@ def test_a_stale_entry_does_not_block_reusing_its_id() -> None:
     event = chat_route._register_stop("recycled-00001", "person:7", "t-new00000000")
     assert event is not None
     assert chat_route._active_stops["recycled-00001"].turn_id == "t-new00000000"
+
+
+def test_away_marks_the_owners_turn_and_back_clears_it(client: TestClient) -> None:
+    """POST /chat/away: the person left the chat their turn answers (its
+    reply stays new), or came back to it (read again)."""
+    chat_route._turns_away.clear()
+    _seed("live-turn-0002", "person:7")
+
+    resp = client.post("/chat/away", json={"client_turn_id": "live-turn-0002"})
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "away", "turn_id": "t-abc123456789"}
+    assert "t-abc123456789" in chat_route._turns_away
+
+    resp = client.post("/chat/away", json={"client_turn_id": "live-turn-0002", "away": False})
+    assert resp.json() == {"status": "back", "turn_id": "t-abc123456789"}
+    assert "t-abc123456789" not in chat_route._turns_away
+
+
+def test_away_is_404_for_an_unknown_or_someone_elses_turn(client: TestClient) -> None:
+    chat_route._turns_away.clear()
+    _seed("someone-elses-2", "person:99")
+
+    assert client.post("/chat/away", json={"client_turn_id": "no-such-turn-2"}).status_code == 404
+    assert client.post("/chat/away", json={"client_turn_id": "someone-elses-2"}).status_code == 404
+    assert not chat_route._turns_away
+
+
+def test_a_turns_away_mark_goes_with_its_entry() -> None:
+    chat_route._turns_away.clear()
+    _seed("live-turn-0003", "person:7")
+    chat_route._turns_away.add("t-abc123456789")
+
+    chat_route._release_stop("live-turn-0003", "t-abc123456789")
+
+    assert not chat_route._turns_away

@@ -7,11 +7,14 @@ one of the principal's contacts — calls ``intake``. That:
 2. on a new request, puts a private card on the principal's /today and tells
    the principal on their preferred channel (a chat DM they can answer in
    place, or an email carrying a one-time token they can reply to);
-3. acknowledges the sender with a fixed text — never the model, never an
-   echo of what they wrote — at most once per sender per
-   ``ROSTER_ACK_WINDOW_DAYS`` and ``ROSTER_ACK_DAILY_CAP`` a day overall. The
-   adapter delivers it where only the sender sees it (a DM, an ephemeral
-   Slack message, a private Telegram chat, an email to that one address).
+3. tells the rest of the team, on their Home (``roster_requests.tell_team``),
+   that someone not on People wrote and got no answer;
+4. acknowledges an email sender with a fixed text — never the model, never
+   an echo of what they wrote — at most once per sender per
+   ``ROSTER_ACK_WINDOW_DAYS`` and ``ROSTER_ACK_DAILY_CAP`` a day overall, to
+   that one address. Someone who messages the bot in a chat app (Slack,
+   Discord, Telegram, Google Chat) gets no answer at all until they are on
+   People (the owner's call, 2026-12-04).
 
 When the principal answers (``answer``: the web card, their chat tool, their
 email reply — ``try_email_roster_answer``), the held messages are replayed
@@ -176,6 +179,9 @@ async def _intake(
     # database lock, even a cancelled send — since a later message from this
     # sender finds the request already open and never surfaces it.
     told = False
+    if channel != "email":
+        # A chat message from someone not on People gets no answer at all.
+        send_ack = None
     try:
         request = await _acknowledge(channel, request, send_ack)
         told = request.ack_sent_at is not None
@@ -188,6 +194,11 @@ async def _intake(
                 rr.surface_card(request, principal.id, acknowledged=told)
             except Exception:
                 logger.exception("roster_intake: surfacing request %d failed", request.id)
+            if channel != "email":
+                try:
+                    rr.tell_team(request, principal)
+                except Exception:
+                    logger.exception("roster_intake: telling the team about request %d failed", request.id)
             _audit(
                 "roster_request_created",
                 f"Roster request {request.id} opened ({channel})",

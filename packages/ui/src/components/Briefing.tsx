@@ -39,6 +39,7 @@ import {
   clearAll,
   clearNotice,
   groupByRequest,
+  keepOpenCards,
   newestAnchor,
   splitOlder,
   waitedOnFirst,
@@ -52,7 +53,7 @@ import { REPLIES_WAITING_TIP, ReplyCardItem, useReplyCards } from "./RepliesWait
 import { CouncilMark } from "./BrandMark";
 import Icon from "./Icon";
 import MicButton from "./MicButton";
-import { joinDictation } from "@/lib/dictation";
+import { betterDictation, joinDictation, type PlacedDictation } from "@/lib/dictation";
 import { MonitoringPanelBody } from "./briefing/AwarenessPanels";
 import DoneForYou from "./briefing/DoneForYou";
 import TakeOn from "./briefing/TakeOn";
@@ -63,6 +64,8 @@ import { RightNowItem } from "./briefing/RightNow";
 import WaitingElsewhereRow from "./briefing/WaitingElsewhere";
 import HandMeSomething from "./briefing/HandMeSomething";
 import WatchingNext from "./briefing/WatchingNext";
+import { WorkingNowHome } from "./sessions/WorkingNow";
+import { stillWorking, useWorkingNow } from "@/lib/workingNow";
 import ProposalCard from "./briefing/ProposalCard";
 import RequestGroupCard from "./briefing/RequestGroupCard";
 import { TONE_TEXT, type ContinueHandler } from "./briefing/shared";
@@ -129,6 +132,10 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
   // them from the rendered lists so the click feels instant; the canonical
   // state is picked up by the next /today fetch.
   const [actedAlertIds, setActedAlertIds] = useState<Set<number>>(new Set());
+  // Cards opening read (`view.clears_on_open`) that are open right now, and
+  // where each was: the server has them in Tidied up, but one being read
+  // stays in its place until it is closed or Home is left (keepOpenCards).
+  const [readOpen, setReadOpen] = useState<Map<number, { card: ProposalItem; at: number }>>(new Map());
   // "Needs you" shows NEEDS_YOU_VISIBLE cards; the rest sit behind one toggle.
   const [showAllNeedsYou, setShowAllNeedsYou] = useState(false);
   // Cards untouched for a few days fold into one "Older (N)" line.
@@ -144,6 +151,8 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
   // started listening, the browser's guess at the latest words, and a
   // message when the mic can't hear.
   const askBaseRef = useRef<string | null>(null);
+  // Where the live words went, for the written-out version that follows.
+  const askPlacedRef = useRef<PlacedDictation | null>(null);
   const [askDictating, setAskDictating] = useState(false);
   const [askHeardPending, setAskHeardPending] = useState("");
   const [askMicError, setAskMicError] = useState<string | null>(null);
@@ -194,6 +203,26 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
       clearInterval(interval);
     };
   }, [refreshToday]);
+
+  // A card opening reads was opened (`open`) or closed again here. Opened, it
+  // keeps its place while the reader reads it; closed, it goes the way the
+  // server already has it (Tidied up).
+  const dropOpen = useCallback((alertId: number) => {
+    setReadOpen((m) => {
+      if (!m.has(alertId)) return m;
+      const next = new Map(m);
+      next.delete(alertId);
+      return next;
+    });
+  }, []);
+  const handleRead = useCallback(
+    (proposal: ProposalItem, open: boolean) => {
+      if (!open) return dropOpen(proposal.alert_id);
+      const at = Math.max((today?.proposals ?? []).findIndex((p) => p.alert_id === proposal.alert_id), 0);
+      setReadOpen((m) => new Map(m).set(proposal.alert_id, { card: proposal, at }));
+    },
+    [today, dropOpen],
+  );
 
   // Approve carries the card out on the server. Decision-backed cards
   // (gated calendar bookings, held actions) go through /decisions, which
@@ -248,6 +277,7 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
   }, []);
   const handleDismiss = useCallback(async (proposal: ProposalItem) => {
     const prev = actedAlertIds;
+    dropOpen(proposal.alert_id);
     setActedAlertIds(new Set(prev).add(proposal.alert_id));
     try {
       // A roster request, a Take the lead training card or a held chat
@@ -269,7 +299,7 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
       setActedAlertIds(prev);
       console.error("Dismiss failed", e);
     }
-  }, [actedAlertIds, refreshToday]);
+  }, [actedAlertIds, refreshToday, dropOpen]);
 
   // Snooze: the card leaves now and the server brings it back at `until`.
   // Undo clears the snooze and shows the card again.
@@ -472,7 +502,7 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
   const callerId = today?.caller_person_id ?? null;
   const isPrincipalCaller =
     callerId == null ? false : today?.people.find((p) => p.id === callerId)?.is_principal ?? false;
-  const liveProposals = (today?.proposals ?? []).filter((p) => !actedAlertIds.has(p.alert_id));
+  const liveProposals = keepOpenCards(today?.proposals ?? [], readOpen).filter((p) => !actedAlertIds.has(p.alert_id));
   const monitoringProposals = liveProposals.filter((p) => p.category === "monitoring");
   const actionProposals = liveProposals.filter((p) => p.category !== "monitoring");
   // Solo: everything is yours, so nothing goes to an "Across the team" lane.
@@ -526,7 +556,10 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
   // "Already on my own", from Ideas' list, shown under What I'm doing.
   const [ownWork, setOwnWork] = useState<string[]>([]);
   const watchingItems = today?.watching ?? [];
-  const showDoing = doneRows.length > 0 || watchingItems.length > 0 || ownWork.length > 0;
+  // Chats still working (the side menu's Working now) are what it's doing too.
+  const workingChats = useWorkingNow().chats;
+  const showDoing =
+    stillWorking(workingChats).length > 0 || doneRows.length > 0 || watchingItems.length > 0 || ownWork.length > 0;
 
   // The Needs you queue: replies waiting first (they came in first, as their
   // own section did), then the proposals in score order, with the approvals
@@ -695,6 +728,7 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
             onApproveWithEdits={handleApproveWithEdits}
             onAnswer={handleAnswer}
             onClosed={handleClosed}
+            onRead={handleRead}
             defaultBodyExpanded={emphasized}
             emphasized={emphasized}
           />
@@ -856,14 +890,22 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
                   setAskHeardPending(pending);
                 }}
                 onText={(text) => {
-                  // The written-out words replace the live ones.
-                  const base = askBaseRef.current;
+                  const base = askBaseRef.current ?? askText;
                   askBaseRef.current = null;
                   setAskDictating(false);
                   setAskHeardPending("");
-                  setAskText((prev) => joinDictation(base ?? prev, text));
+                  const placed = joinDictation(base, text);
+                  askPlacedRef.current = { base, placed };
+                  setAskText(placed);
                   setAskMicError(null);
                   askInputRef.current?.focus();
+                }}
+                onBetter={(_heard, better) => {
+                  // The written-out words replace the live ones, unless
+                  // the box changed since they went in.
+                  const placed = askPlacedRef.current;
+                  askPlacedRef.current = null;
+                  setAskText((prev) => betterDictation(prev, placed, better));
                 }}
                 onError={setAskMicError}
               />
@@ -1046,6 +1088,7 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
                       What I&apos;m doing
                     </h2>
                   </div>
+                  <WorkingNowHome chats={workingChats} onOpen={onOpenChat ? (id) => onOpenChat(id) : undefined} />
                   <WatchingNext items={watchingItems} onStopped={refreshToday} />
                   <DoneForYou
                     rows={doneRows}
@@ -1078,16 +1121,9 @@ export default function Briefing({ onContinue, onOpenChat, onAttach, showHeader 
                       key={p.alert_id}
                       proposal={p}
                       people={today.people}
-                      onContinue={onContinue}
-                      // Someone else's card is theirs (or the principal's)
-                      // to approve; the server refuses anyone else.
-                      onApprove={isPrincipalCaller ? handleApprove : undefined}
-                      onDismiss={handleDismiss}
-                      onSnooze={handleSnooze}
-                      onRerun={handleRerun}
-                      onApproveWithEdits={isPrincipalCaller ? handleApproveWithEdits : undefined}
-                      onAnswer={isPrincipalCaller ? handleAnswer : undefined}
-                      onClosed={handleClosed}
+                      // Someone else's card, to read: no buttons, so nothing
+                      // here answers it for them.
+                      lookOnly
                     />
                   ))}
                   {otherProposals.length === 0 && (

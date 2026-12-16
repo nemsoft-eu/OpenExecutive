@@ -603,9 +603,13 @@ def _offered(session: Session) -> list[str]:
 
 
 def test_the_loop_offers_it_only_on_the_speakers_own_private_chat(roster: SimpleNamespace) -> None:
+    # recall (orchestrator/recall_tools.py) reads the links now, in look_up's place.
+    from openexecutive.orchestrator.recall_tools import RECALL
+
     names = _offered(_web(roster.principal))
-    assert lt.LOOK_UP in names and names == sorted(names)
-    assert lt.LOOK_UP not in _offered(_web(roster.principal, shared_chat=True))
+    assert lt.LOOK_UP not in names
+    assert RECALL in names and names == sorted(names)
+    assert RECALL not in _offered(_web(roster.principal, shared_chat=True))
 
 
 def test_expired_notes_lose_their_links(roster: SimpleNamespace) -> None:

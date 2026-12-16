@@ -13,9 +13,9 @@ Everything else, in order:
 - **In training** (``Lead.training``, ``PUT /take-the-lead``) sits above the
   level: while it is on, everything not yet allowed waits, on any level, as
   a card that says what it would have done (``hold`` with kind
-  ``TRAINING``). Approving does it once; ticked "Do this on its own next
-  time" it also allows that kind of step (``allowance``: sending messages
-  and emails, booking meetings, one connected tool, ``allow``), and from then
+  ``TRAINING``), once: the owner's Approve does it and allows that kind of
+  step (``allowance``: sending messages and emails, booking meetings, one
+  connected tool, ``allow``; a card that says so sends ``allow`` with it), and from then
   on steps of that kind go by the level like any other;
 - Hands-off runs everything else;
 - a Goes rule (``rule_goes``) lets it go where Balanced would hold it:
@@ -51,6 +51,7 @@ activity on Today names what it did (``api.routes.today._build_activity``).
 from __future__ import annotations
 
 import contextlib
+import difflib
 import hashlib
 import json
 import logging
@@ -190,6 +191,91 @@ ACTING_TOOLS: frozenset[str] = frozenset({
 # from their own phone. Approved on their own card, the tap is their OK for
 # that call (``carry_out``), as for an extension's ``card`` tool.
 _OWN_DEVICE_TOOLS = frozenset({"send_text"})
+# Public, for the Executive: steps it never joins on one card.
+OWN_DEVICE_TOOLS = _OWN_DEVICE_TOOLS
+
+
+# How alike two texts of one round to one conversation must read (by their
+# words) to be a draft and its rewrite rather than two texts.
+REWRITE_LIKENESS = 0.6
+
+
+_WORD = re.compile(r"[\w']+")
+
+
+def _rewrites(earlier: str, later: str) -> bool:
+    # Words only: "Sure" and "Sure!" are the same text written twice.
+    a, b = _WORD.findall(earlier.lower()), _WORD.findall(later.lower())
+    return bool(a and b) and difflib.SequenceMatcher(None, a, b).ratio() >= REWRITE_LIKENESS
+
+
+def own_device_slot(
+    tool: str, tool_input: dict[str, Any], *, mcp: bool, step_id: str,
+    seen: dict[str, list[tuple[str, str]]] | None = None,
+) -> str:
+    """Which card a held step of one round goes on, beyond its tool and why
+    it waits: for a step on the person's own device (a text from their
+    phone), the conversation it reaches and when it goes (``at``), so a text
+    is never joined with one to someone else and its card names one person;
+    ``step_id`` when it names no one. "" for any other step. A later text of
+    the round that reads like a rewrite of an earlier one to the same
+    conversation and time shares its slot (``latest_text_only`` keeps the
+    later); any other text gets a slot of its own. ``seen`` carries the
+    round's slots so far, by where they go."""
+    if mcp or tool not in _OWN_DEVICE_TOOLS:
+        return ""
+    conversation_id = str(tool_input.get("conversation_id") or "").strip()
+    to = re.sub(r"[^\d+]", "", str(tool_input.get("to") or ""))
+    if conversation_id:
+        base = f"conversation:{conversation_id}"
+    elif to:
+        base = f"to:{to}"
+    else:
+        return f"step:{step_id}"
+    base = f"{base}|at:{str(tool_input.get('at') or '').strip()}"
+    if seen is None:
+        return base
+    text = str(tool_input.get("text") or "")
+    slots = seen.setdefault(base, [])
+    for i, (slot, last) in enumerate(slots):
+        if _rewrites(last, text):
+            slots[i] = (slot, text)
+            return slot
+    slot = base if not slots else f"{base}#{len(slots)}"
+    slots.append((slot, text))
+    return slot
+
+
+def latest_text_only(tool: str, steps: list[Any], *, mcp: bool) -> list[Any]:
+    """The steps one card holds: for texts from the person's own phone, only
+    the last one asked (texts that share a slot, ``own_device_slot``, are a
+    draft and its rewrite, and the card is for one text, which they can edit
+    and steer); every step for any other tool."""
+    if mcp or tool not in _OWN_DEVICE_TOOLS or len(steps) < 2:
+        return steps
+    return steps[-1:]
+
+
+def replaced_text_result(card_result: str) -> str:
+    """What a text written again later in the same round, to the same
+    conversation, answers: it went nowhere, and the later version is what
+    waits on the card (``latest_text_only``)."""
+    try:
+        card = json.loads(card_result)
+    except (TypeError, ValueError):
+        card = {}
+    if not isinstance(card, dict) or not card.get("decision_instance_id"):
+        return json.dumps({
+            "status": "replaced",
+            "note": "This text did not go: you wrote another text to the same conversation right after it, and "
+            "that later version didn't go or wait on a card either (see its own result).",
+        })
+    where = f" (card {card['decision_instance_id']})"
+    return json.dumps({
+        "status": "replaced",
+        "note": "This text did not go: you wrote another text to the same conversation right after it, and only "
+        f"that later version is on the card{where}. If both were meant to go, say so in the later one's words.",
+    })
 
 
 def on_own_device(tool: str) -> bool:
@@ -242,7 +328,11 @@ _CREDENTIALS_RE = re.compile(
 )
 _PEOPLE_RE = re.compile(
     r"\b(hire|hiring|hired|offer letter|fire|fired|firing|terminat\w*|salary|salaries|compensation|"
-    r"promot\w*|layoffs?|laid off|resign\w*|performance review|disciplinary)\b",
+    # Any promote/promotion: a stray match on promoting a product only
+    # costs a card, while a missed promotion at work would go out without
+    # asking, so no wording leaves one out.
+    r"promot\w*|"
+    r"layoffs?|laid off|resign\w*|performance review|disciplinary)\b",
     re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -504,6 +594,9 @@ class Rule:
     value: str
     created_at: str
     effect: str = EFFECT_WAIT
+    # False when ``add_rule`` found the same rule already there and added
+    # nothing, so the caller never records or says "added" of it.
+    created: bool = field(default=True, compare=False)
 
 
 class RuleError(ValueError):
@@ -560,6 +653,12 @@ def list_rules(scopes: list[str], *, db_path: Path | None = None) -> list[Rule]:
             for r in rows]
 
 
+def _same_value(stored: str, text: str) -> bool:
+    """Whether a stored rule's value is ``text`` (cleaned): case folded beyond
+    ASCII, which SQLite's lower() isn't."""
+    return str(stored).casefold() == text.casefold()
+
+
 def add_rule(
     scope: str, kind: str, value: str, *, created_by: str, effect: str = EFFECT_WAIT, db_path: Path | None = None,
 ) -> Rule:
@@ -570,6 +669,22 @@ def add_rule(
     text = clean_rule(kind, value)
     conn = _connect(db_path)
     try:
+        # The same rule twice is one rule: asked again, the one already
+        # there is kept and returned, so "added" is never said of a copy.
+        # One writer at a time from the look to the insert, so two adds of
+        # the same rule at once still make one (and the count holds).
+        conn.execute("BEGIN IMMEDIATE")
+        same = next((
+            r for r in conn.execute(
+                f"SELECT id, value, created_at FROM {RULES_TABLE} "  # noqa: S608
+                "WHERE scope = ? AND kind = ? AND effect = ? ORDER BY id",
+                (scope, kind, effect),
+            ).fetchall()
+            if _same_value(r["value"], text)
+        ), None)
+        if same is not None:
+            return Rule(id=int(same["id"]), scope=scope, kind=kind, value=text, created_at=same["created_at"],
+                        effect=effect, created=False)
         count = conn.execute(
             f"SELECT COUNT(*) FROM {RULES_TABLE} WHERE scope = ?", (scope,),  # noqa: S608
         ).fetchone()[0]
@@ -702,9 +817,10 @@ def _names_of(addresses: list[str]) -> list[str]:
 
 
 def _team_only(tool: str, tool_input: dict[str, Any]) -> bool:
-    """Whether everyone the action reaches is on the team. Anyone else (a
-    contact, someone unknown) is the principal's to approve: only their
-    approval opens contact egress, and contacts are private to them."""
+    """Whether everyone the action reaches is on the team. ``card_of`` reads
+    it to pick between a People approval-range holder and the owner for a
+    gate hit; it never moves a teammate's own ask off their card
+    (``levels._approver``)."""
     addresses, _ = _targets(tool, tool_input)
     return _all_team([*_EMAIL_RE.findall("\n".join(_strings(tool_input))), *addresses])
 
@@ -1655,7 +1771,7 @@ def allowance(tool: str, tool_input: dict[str, Any], *, mcp: bool = False) -> tu
 
 # What a card lets you change before approving, per tool: (field, label, long).
 _EDITABLE: dict[str, tuple[tuple[str, str, bool], ...]] = {
-    **{t: (("text", "Message", True),) for t in _DIRECT_MESSAGE_TOOLS},
+    **{t: (("text", "Message", True),) for t in (*_DIRECT_MESSAGE_TOOLS, *sorted(_BROADCAST_TOOLS))},
     "create_calendar_event": (
         ("title", "Title", False), ("start", "Starts", False), ("end", "Ends", False),
         ("description", "Description", True),
@@ -2045,8 +2161,8 @@ _TOOL_LABELS: dict[str, str] = {
     "create_instant_meeting": "Start a call",
     "message_person": "Message someone",
     "run_workflow": "Start a workflow",
-    "send_company_broadcast": "Message the whole company",
-    "send_department_message": "Message a department",
+    "send_company_broadcast": "Post to everyone",
+    "send_department_message": "Post to a department room",
     "send_discord_dm": "Send a Discord message",
     "send_slack_dm": "Send a Slack message",
     "send_telegram_message": "Send a Telegram message",
@@ -2180,7 +2296,7 @@ _BROWSER_LABELS = {
     "browser_click": "Click",
     "browser_click_at": "Click",
     "browser_type": "Type",
-    "browser_select": "Pick an option",
+    "browser_select": "Pick or set a value",
     "browser_key": "Press a key",
 }
 
@@ -2218,6 +2334,85 @@ def _page_words(url: Any, *, path: bool = True) -> str:
     return f"{site}{page}"
 
 
+# How much of a group chat's names its card title shows.
+GROUP_TITLE_CHARS = 32
+
+
+def group_names(who: str) -> str:
+    """A group chat's names, cut at a whole name to fit a title: "Dana,
+    Leo, Sam…". Never a count: the app's own title for the group is the
+    only thing known, and its commas don't say how many people are in it."""
+    names = " ".join(who.split())
+    if len(names) <= GROUP_TITLE_CHARS:
+        return names
+    cut = names[:GROUP_TITLE_CHARS]
+    at = cut.rfind(",") if cut.rfind(",") > 0 else cut.rfind(" ")
+    return (cut[:at] if at > 0 else cut).rstrip(" ,") + "…"
+
+# A connected app's look-up, by the app it looks in: "Look through your
+# Gmail". Matched against the tool's name, first match wins.
+_LOOK_APPS: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
+    server: tuple((re.compile(p, re.IGNORECASE), words) for p, words in pairs)
+    for server, pairs in {
+        "google_workspace": (
+            (r"gmail", "your Gmail"),
+            (r"calendar|event", "your calendar"),
+            (r"sheet", "your Google Sheets"),
+            (r"slide|presentation", "your Google Slides"),
+            (r"doc", "your Google Docs"),
+            (r"drive|file|folder", "your Google Drive"),
+            (r"contact|people", "your contacts"),
+            (r"task", "your tasks"),
+            (r"chat|space", "Google Chat"),
+        ),
+        "microsoft_365": (
+            # Teams before mail: a Teams read names "chat-messages" too.
+            (r"chat|team|channel", "Microsoft Teams"),
+            (r"mail|message", "your Outlook mail"),
+            (r"calendar|event", "your Outlook calendar"),
+            (r"file|drive|folder|onedrive", "your OneDrive"),
+            (r"contact|people", "your Outlook contacts"),
+        ),
+    }.items()
+}
+# Other names a server goes by.
+_LOOK_SERVERS = {"google": "google_workspace", "ms365": "microsoft_365"}
+
+
+def _look_label(tool: str) -> str:
+    """A connected app's look-up in plain words ("Look through your
+    Gmail", "Look something up in Notion"); "" for a step that may change
+    something (``mcp_tool_acts``)."""
+    try:
+        if mcp_tool_acts(tool):
+            return ""
+    except Exception:
+        return ""
+    app = re.split(r"__|\.", tool or "")[0] if ("__" in (tool or "") or "." in (tool or "")) else ""
+    # Only that app's own tools read by kind; another app's "files" or
+    # "docs" are never someone's Google Drive.
+    kinds = _LOOK_APPS.get(_LOOK_SERVERS.get(app.lower(), app.lower()), ())
+    where = next((w for rx, w in kinds if rx.search(tool[len(app):])), "")
+    if where:
+        return f"Look through {where}"
+    name = app.replace("_", " ").replace("-", " ").strip().title()
+    return f"Look something up in {name}" if name else "Look something up"
+
+
+def post_title(tool: str, tool_input: dict[str, Any]) -> str:
+    """A post to a team room as a person says it: "Post to the Marketing
+    room on Google Chat", "Post to everyone on Slack". Never raises."""
+    app = _CHANNEL_NAMES.get(str(tool_input.get("integration") or "").strip().lower(), "")
+    on = f" on {app}" if app else ""
+    if tool == "send_company_broadcast":
+        return f"Post to everyone{on}"
+    from openexecutive.orchestrator.card_details import department_name
+
+    slug = str(tool_input.get("department_slug") or "").strip()
+    name = department_name(slug) if slug else ""
+    return f"Post to the {name} room{on}" if name else f"Post to a department room{on}"
+
+
 def summarize(tool: str, tool_input: dict[str, Any], *, mcp: bool = False, quote: bool = True) -> str:
     """One plain line saying what the action does; ``quote`` adds the start
     of what it says and, for a share, who it's shared with (the approval
@@ -2230,6 +2425,7 @@ def summarize(tool: str, tool_input: dict[str, Any], *, mcp: bool = False, quote
             or _draft_label(tool, tool_input, recipient=quote)
             or _connected_label(tool, tool_input, recipient=quote)
             or _plain_step(tool)
+            or _look_label(tool)
             or bare.replace("_", " ").replace("-", " ").strip().capitalize()
         )
     # Its title only where the step is quoted (the approver's own card): the
@@ -2262,14 +2458,24 @@ def summarize(tool: str, tool_input: dict[str, Any], *, mcp: bool = False, quote
             pass
     elif tool == "send_text":
         # Who it reaches, by name when the conversation is the person's own.
+        # A group chat says so, with its names cut short ("Text the group
+        # Dana, Leo, Sam…"): its card lists them all.
         try:
-            from openexecutive.orchestrator.text_tools import recipient_words
+            from openexecutive.orchestrator.text_tools import own_conversation, recipient_words
 
             who = recipient_words(tool_input)
-            if who:
+            conversation_id = str(tool_input.get("conversation_id") or "").strip()
+            conv = own_conversation(conversation_id) if conversation_id else None
+            if who and conv is not None and getattr(conv, "is_group", False):
+                label = f"Text the group {group_names(who)}"
+            elif who:
                 label = f"Text {who}"
         except Exception:
             pass
+    elif tool in _BROADCAST_TOOLS:
+        # Which room, and in which app: "Post to the Marketing room on
+        # Google Chat". What it says follows on the approver's card.
+        label = post_title(tool, tool_input)
     elif tool == "create_calendar_event" and tool_input.get("title"):
         label = f"Book {tool_input.get('title')}"
     elif tool == "run_python_job" and isinstance(tool_input.get("sites"), list) and tool_input["sites"]:
@@ -2312,10 +2518,18 @@ def summarize(tool: str, tool_input: dict[str, Any], *, mcp: bool = False, quote
         # shared lists. Its own line for it, on the approver's card, comes
         # after the page and in quotes: the page is the fact, the line is
         # only what the step says of itself.
+        # The page; its own line for it shows under the title as "What
+        # for" (``card_details``), and the whole address as a link.
         page = _page_words(tool_input.get("url"), path=quote)
         label = f"Open {page or 'a page in your browser'}"
-        if quote and _own_line(tool_input):
-            label = f"{label}: “{_own_line(tool_input)}”"
+    elif tool == "read_web_page":
+        # Reading a page on the server (web_page_tool) says which, like an
+        # open in the browser: the address is where the turn's words would go.
+        from openexecutive.orchestrator.web_page_tool import _address
+
+        url = tool_input.get("url")
+        page = _page_words(_address(url) or url, path=quote)
+        label = f"Read {page or 'a web page'}"
     elif tool in _BROWSER_LABELS:
         # A step in the person's own browser names the site (browser.tools).
         from urllib.parse import urlsplit
@@ -2332,12 +2546,11 @@ def summarize(tool: str, tool_input: dict[str, Any], *, mcp: bool = False, quote
         if element:
             label = f"{label} ({element})"
         label = f"{label} on {host}" if host else f"{label} in your browser"
-        # The step's own line for what it is doing there ("Setting the
-        # dates") follows in quotes on the approver's card: what it acts on
-        # is the fact and comes first.
-        # Only beside what the page says it acts on: with no element named,
-        # its own line would be all the card says of the step.
-        if quote and element and _own_line(tool_input):
+        # The step's own line for what it is doing there ("Picking the 7:30
+        # time") shows under the title as "What for" (``card_details``).
+        # With nothing on the page named (a click at a spot), it is all the
+        # card can say of the step, so the approver's title quotes it too.
+        if quote and not element and _own_line(tool_input):
             label = f"{label}: “{_own_line(tool_input)}”"
     snippet = ""
     for key in ("text", "message", "body", "description", "subject"):
@@ -2866,36 +3079,43 @@ def _asker_id() -> int | None:
 
 def _team_asker_id() -> int | None:
     """The owner or teammate whose own turn this is, or None (no one, or
-    someone outside the team). Never raises."""
+    someone outside the team): ``levels.turn_for``. Never raises."""
     try:
-        pid = _asker_id()
-        if pid is None:
-            return None
-        from openexecutive.people.store import get_person
+        from openexecutive.orchestrator import levels
+        from openexecutive.orchestrator.schedule_tools import current_session
 
-        person = get_person(pid)
-        if person is None or person.archived or not (person.is_principal or person.kind == "team"):
-            return None
-        return pid
+        turn = levels.turn_for(current_session.get())
+        return int(turn.person.id) if turn.on_team else None
     except Exception:
         return None
 
 
 def _teammate_asking() -> Any:
     """The teammate (on People, not the owner) whose own turn this is, or
-    None. Never raises."""
+    None: ``levels.turn_for``. Never raises."""
     try:
-        pid = _asker_id()
-        if pid is None:
-            return None
-        from openexecutive.people.store import get_person
+        from openexecutive.orchestrator import levels
+        from openexecutive.orchestrator.schedule_tools import current_session
 
-        person = get_person(pid)
-        if person is None or person.is_principal or person.archived or person.kind != "team" or not person.full_name:
+        turn = levels.turn_for(current_session.get())
+        if turn.who != levels.TEAMMATE or not turn.person.full_name:
             return None
-        return person
+        return turn.person
     except Exception:
         return None
+
+
+def _person(person_id: int | None) -> Any:
+    """The person ``person_id`` names, with a name, or None. Never raises."""
+    if person_id is None:
+        return None
+    try:
+        from openexecutive.people.store import get_person
+
+        person = get_person(int(person_id))
+    except Exception:
+        return None
+    return person if person is not None and person.full_name else None
 
 
 def _principal_id() -> int | None:
@@ -2949,6 +3169,47 @@ def missing_args(tool: str, tool_input: dict[str, Any]) -> list[str]:
     return [a for a in _NEEDS.get(tool, ()) if empty(tool_input.get(a))]
 
 
+def nowhere_to_go(tool: str, tool_input: dict[str, Any]) -> str:
+    """Why a post to a team room has nowhere to land, as the words that send
+    it back to be done another way: no such department, or no room in that
+    app. "" when it has a room (or isn't a post), or it can't be told. A
+    card for a post that could never be sent helps no one; the Executive
+    reaches who runs the department instead."""
+    if tool != "send_department_message":
+        return ""
+    try:
+        from openexecutive.departments.store import get_department, list_departments
+
+        slug = str(tool_input.get("department_slug") or "").strip()
+        integration = str(tool_input.get("integration") or "").strip().lower()
+        dept = get_department(slug)
+        if dept is None:
+            have = ", ".join(sorted(d.config.slug for d in list_departments())) or "none"
+            return (
+                f"send_department_message was not done: there is no {slug!r} department here "
+                f"(departments: {have}). Post to one of those, or message the person it is for "
+                "with message_person."
+            )
+        room = {
+            "slack": dept.config.slack_channel_id, "discord": dept.config.discord_channel_id,
+            "telegram": dept.config.telegram_chat_id, "google_chat": dept.config.google_chat_space,
+        }.get(integration)
+        if room:
+            return ""
+        app = _CHANNEL_NAMES.get(integration, integration or "that app")
+        head = dept.config.head_person_id
+        to = (
+            f"Message who runs it instead with message_person (person_id {head})"
+            if head else "Message the people it is for with message_person instead"
+        )
+        return (
+            f"send_department_message was not done: the {dept.config.title or slug} department has no "
+            f"{app} room. {to}, saying the same thing."
+        )
+    except Exception:
+        return ""
+
+
 _CHANNEL_NAMES = {"slack": "Slack", "discord": "Discord", "telegram": "Telegram", "google_chat": "Google Chat"}
 _DM_CHANNEL = {"send_slack_dm": "slack", "send_discord_dm": "discord", "send_telegram_message": "telegram"}
 
@@ -2976,6 +3237,18 @@ def _google_chat_space_named(tool: str, tool_input: dict[str, Any]) -> str:
         return f"“{google_chat.card_safe(title)}”" if title else space
     except Exception:
         return ""
+
+
+def same_step(tool: str, tool_input: dict[str, Any], *, mcp: bool = False) -> dict[str, Any]:
+    """``tool_input`` as a held card's key reads it: on a follow-up someone
+    set for themselves, without the run's own chat (``_chat``), which is new
+    on every run, so the same step held again every 3 hours is the card
+    still waiting, not a new one. Any other step is unchanged."""
+    from openexecutive.orchestrator import extensions
+
+    if mcp or extensions.own_run_step(tool) is None:
+        return tool_input
+    return {k: v for k, v in tool_input.items() if k != "_chat"}
 
 
 def own_device_for(tool: str, tool_input: dict[str, Any], *, card_of: int | None = None) -> dict[str, Any]:
@@ -3096,11 +3369,31 @@ def card_details(tool: str, tool_input: dict[str, Any], *, mcp: bool = False) ->
 
 def hold(
     tool: str, tool_input: dict[str, Any], hit: Hit, *, source: str, mcp: bool, db_path: Path | None = None,
+    more: list[dict[str, Any]] | None = None,
 ) -> int:
-    """Make a held action a decision for its approver, with a card on Today."""
+    """Make a held action a decision for its approver, with a card on Today
+    and, held on its approver's own turn, in that chat (``_shown_in``).
+    ``more``: further calls of the same tool held with it for the same
+    reason (six renames in one round): one card lists them all, and one tap
+    carries out each in order (``carry_out``)."""
     from openexecutive.alerts.models import PRIVATE_ALERT_TAG
+    from openexecutive.orchestrator import card_details as card_lines
 
     tool_input = as_held(tool, tool_input)
+    more = [as_held(tool, step) for step in more] if more else []
+    from openexecutive.orchestrator import extensions
+
+    # A step in someone's own browser on a follow-up they set for themselves:
+    # the card keeps where it was (``held_marks``), so their tap does it
+    # there, in their browser.
+    setter = None if mcp else extensions.own_run_step(tool)
+    if setter is not None:
+        tool_input = extensions.as_held_on_own_run(tool, tool_input)
+        more = [extensions.as_held_on_own_run(tool, step) for step in more]
+    if more and tool in _OWN_DEVICE_TOOLS:
+        # A text from someone's phone names who it reaches from its own
+        # conversation (``own_device_for``): each has its own card.
+        raise ValueError(f"{tool} steps are held one to a card")
     from openexecutive.alerts.store import insert_alert
     from openexecutive.memory.decision_ledger import (
         DECISION_ALERT_SOURCE,
@@ -3118,7 +3411,11 @@ def hold(
     device = own_device_for(tool, tool_input)
     base = "take_the_lead:" + hashlib.sha256(
         json.dumps(
-            [tool, tool_input, mcp, *([device.get("acting_for")] if device else [])], sort_keys=True, default=str,
+            [
+                tool, same_step(tool, tool_input, mcp=mcp), mcp, *([device.get("acting_for")] if device else []),
+                *([[same_step(tool, step, mcp=mcp) for step in more]] if more else []),
+            ],
+            sort_keys=True, default=str,
         ).encode()
     ).hexdigest()[:32]
     idem: str | None = None
@@ -3130,13 +3427,21 @@ def hold(
         if not _idem_used(key, db_path=db_path):
             idem = key
             break
+    steps = [tool_input, *more]
     summary = summarize(tool, tool_input, mcp=mcp)
     training = hit.kind == TRAINING
     grant = allowance(tool, tool_input, mcp=mcp) if training else None
     approver = card_of(tool, tool_input, hit, source=source)
+    if more and any(card_of(tool, step, hit, source=source) != approver for step in more):
+        # One tap carries out every step on the card: steps that would go
+        # to different people's lists go on the owner's, never on whoever
+        # the first step's would be.
+        approver = _principal_id()
     # A teammate's own ask: the card says they asked (web and phone show
     # "<name> asked"), not that the Executive wants to.
-    asker = _teammate_asking() if source == "chat" else None
+    # A follow-up someone set for themselves asked for its steps: their tap
+    # runs it as theirs (``carry_out``), in their own browser.
+    asker = _teammate_asking() if source == "chat" else _person(setter)
     # The card is the asker's own: it doesn't repeat their name to them.
     own = asker is not None and asker.id == approver
     private = _is_principal(approver)
@@ -3144,6 +3449,18 @@ def hold(
     # on the team's Today only the plain line shows; the approver reads the
     # rest through the decision, which only they and the principal can open.
     shown = summary if private else summarize(tool, tool_input, mcp=mcp, quote=False)
+    headline = title(tool, tool_input, mcp=mcp, private=private)
+    listed = ""
+    if more:
+        summary = f"{summary} and {len(more)} more like it"
+        listed = "\n".join(
+            f"- {line}" for line in (
+                summarize(tool, step, mcp=mcp) if private else summarize(tool, step, mcp=mcp, quote=False)
+                for step in steps
+            )
+        )
+        shown = f"{shown} and {len(more)} more like it"
+        headline = f"{headline} and {len(more)} more like it"
     payload = {
         # A step a gate held: the tap that approves it is the OK for this
         # one call (``carry_out``), as on any held card.
@@ -3152,18 +3469,21 @@ def hold(
         "reason": hit.reason, "summary": summary, "source": source,
         # The card's title says who and what in a few words; the full
         # message or details show under it, and where it would go.
-        "headline": title(tool, tool_input, mcp=mcp, private=private),
+        "headline": headline,
         "where": where(tool, tool_input),
         # A step that runs on the person's own device (a text from their
         # phone): whose it is, and who it reaches in words, since its input
         # names them by an id only the system reads (``card_details.served``).
         **own_device_for(tool, tool_input, card_of=approver),
-        "details": card_details(tool, tool_input, mcp=mcp),
-        "fields": editable_fields(tool, tool_input, mcp=mcp),
+        # Every call on a card for several, numbered; one card for several
+        # can't be edited field by field.
+        "details": card_lines.plain_steps(tool, steps) if more else card_details(tool, tool_input, mcp=mcp),
+        "fields": [] if more else editable_fields(tool, tool_input, mcp=mcp),
+        **({"steps": steps} if more else {}),
         **({"allow": {"key": grant[0], "label": grant[1]}} if grant is not None else {}),
         # Goes rules that would let this exact step go next time
         # (``rule_offers``), for the card's "Next time" box.
-        **({"offers": offers} if (offers := rule_offers(tool, tool_input, hit.kind, mcp=mcp)) else {}),
+        **({"offers": offers} if not more and (offers := rule_offers(tool, tool_input, hit.kind, mcp=mcp)) else {}),
         **({"requested_by_person_id": asker.id, "requested_by": asker.full_name} if asker is not None else {}),
         # Whose documents the step reads when it runs (``carry_out``): the
         # same person's as on the turn that held it, so an email approved
@@ -3197,7 +3517,7 @@ def hold(
     try:
         # One card per topic (alerts.one_card): what this turn already
         # raised joins it, and it replaces an older reply on the same thread.
-        thread, step = one_card.held_topic(tool, [tool_input], mcp=mcp)
+        thread, step = one_card.held_topic(tool, steps, mcp=mcp)
         with one_card.about(thread=thread, step=step):
             insert_alert(
                 source=DECISION_ALERT_SOURCE,
@@ -3210,12 +3530,12 @@ def hold(
                     f"{asker.full_name} asked: {payload['headline']}" if asker is not None and not own
                     else payload["headline"] or shown
                 )[:160],
-                body=f"{shown}\n\nIt waited because {hit.reason}."
+                body=f"{listed or shown}\n\nIt waited because {hit.reason}."
                 + (f" Tick Do this on its own next time to let it do this from now on: {grant[1]}." if grant is not None else ""),
                 suggested_action=shown,
                 # The button names the step ("Email Leo Park"); a long one
                 # keeps Approve.
-                action_label=payload["headline"],
+                action_label="" if more else payload["headline"],
                 topic_tags=[
                     decision_instance_tag(decision_id),
                     f"decision_class:{DECISION_CLASS}",
@@ -3233,7 +3553,8 @@ def hold(
     from openexecutive.orchestrator.session import note_step_held
 
     note_step_held()
-    record(scope=SCOPE_EXECUTIVE, source=source, tool=tool, summary=summarize(tool, tool_input, mcp=mcp, quote=False),
+    record(scope=SCOPE_EXECUTIVE, source=source, tool=tool,
+           summary=summarize(tool, tool_input, mcp=mcp, quote=False) + (f" and {len(more)} more like it" if more else ""),
            status="waiting",
            why=f"It waited because {hit.reason}.", decision_id=decision_id, db_path=db_path,
            mail=mail_sent(tool, tool_input) if mcp else None, to_person_id=_message_target(tool, tool_input))
@@ -3253,6 +3574,16 @@ def card_of(tool: str, tool_input: dict[str, Any], hit: Hit, *, source: str) -> 
     acting = own_device_for(tool, tool_input).get("acting_for")
     if isinstance(acting, int) and not isinstance(acting, bool):
         return acting
+    # So is a step in their own browser on a follow-up they set for
+    # themselves that their level (Careful) held: it does only what they
+    # could do there themselves. Anything else (a Waits rule, In training, a
+    # topic whose card goes to whoever holds its approval range, like money)
+    # goes where it always does; that tap still runs it as the setter's
+    # (``carry_out``).
+    from openexecutive.orchestrator import extensions
+
+    if hit.kind == "level" and (setter := extensions.own_run_step(tool)) is not None:
+        return setter
     if hit.kind == TRAINING or (hit.kind == "level" and source == "chat"):
         # Teaching it is the principal's: only they can allow anything. So is
         # a step Careful held on a turn someone is in, the owner's own ask
@@ -3459,6 +3790,11 @@ async def _gated(name: str, inner: _Handler, tool_input: dict[str, Any], *, sour
             f"{name} was not done: it needs {', '.join(missing)}. Call it again with "
             f"{'them' if len(missing) > 1 else 'it'} filled in."
         )})
+    nowhere = nowhere_to_go(name, tool_input) if hit is not None and not mcp else ""
+    if nowhere:
+        # Nor is a post with no room to land in: it goes back to be sent
+        # another way, to who runs the department.
+        return json.dumps({"error": nowhere})
     if hit is not None:
         try:
             decision_id = hold(name, tool_input, hit, source=source, mcp=mcp)
@@ -3474,6 +3810,16 @@ async def _gated(name: str, inner: _Handler, tool_input: dict[str, Any], *, sour
         # A check below the rules put it on a card: nothing was done yet.
         return text
     failed = result_failed(text)
+    if not mcp:
+        from openexecutive.orchestrator import extensions
+
+        if extensions.acts_unattended(name):
+            # A step in the person's own browser (a click, typing) is one of
+            # many a run takes: what the run found is its message, not a
+            # Done for you row per click.
+            if isinstance(allowed, Allowed) and not failed:
+                _used(allowed.id)
+            return text
     why = _SOURCE_WHY.get(source, "")
     if isinstance(allowed, Rule):
         why = f"{why} Your rule: {rule_text(allowed)}.".strip()
@@ -3528,6 +3874,50 @@ _FAILED_WHY: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         (r"time.?out|timed out", "{app} took too long, so it may not have gone through. Check before trying again."),
     )
 )
+
+
+# A failed result that may still have gone through (it timed out, or the
+# gateway's own "did not answer within ... It may still have run",
+# ``"timed_out": true``, a server error or a dropped connection, which can
+# come back after the app applied it): never "try again", or a retry could
+# do it twice.
+_MAYBE_WENT_RE = re.compile(
+    r"time[sd]?[\s_-]?out|did not answer|may still have run|may not have gone|\b5\d\d\b|disconnect"
+    r"|connection (?:reset|closed|aborted)|closed connection|unavailable|backend error|\beof\b|broken pipe"
+    r"|incomplete",
+    re.IGNORECASE,
+)
+# What an app says when it turned a call down before doing anything: a
+# client error (4xx, but not 408 "request timeout"), a sign-in, permission,
+# not-found, validation or rate-limit refusal, or "nothing was ..." in our
+# own tools' words. Only these put a card back for another try: any other
+# failure may have gone through.
+_REFUSED_RE = re.compile(
+    r"\b4(?!08)\d\d\b|invalid|unauthori[sz]ed|forbidden|permission|insufficient|not[\s_-]?found|required"
+    r"|missing|must be|bad request|conflict|rate.?limit|quota|limit for today|daily.?limit|revoked|reconnect"
+    r"|sign in again|nothing (?:was|went|changed)|can't be done from here|isn't running",
+    re.IGNORECASE,
+)
+
+
+def nothing_went(result: str) -> bool:
+    """Whether a failed step's result (``result_failed``) says none of it
+    went through: the app refused it before doing anything
+    (``_REFUSED_RE``), no step of a card for several did, and nothing says
+    it may have run (``_DID_RUN_RE``, ``_MAYBE_WENT_RE``: a timeout, a
+    server error, a dropped connection). Then the card can simply be tried
+    again. Anything else may have gone, so it is never offered again.
+    Never raises."""
+    text = result if isinstance(result, str) else str(result)
+    if _DID_RUN_RE.search(text) or _MAYBE_WENT_RE.search(text) or not _REFUSED_RE.search(text):
+        return False
+    with contextlib.suppress(TypeError, ValueError):
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            done = parsed.get("done")
+            if (isinstance(done, int) and done > 0) or parsed.get("timed_out") or parsed.get("raised"):
+                return False
+    return True
 
 
 def failure_words(tool: str, result: str) -> str:
@@ -3608,10 +3998,14 @@ _SOURCE_WHY: dict[str, str] = {
 
 
 def gated_handlers(handlers: dict[str, Any], *, source: str) -> dict[str, Any]:
-    """``handlers`` with every acting tool behind the gate."""
+    """``handlers`` with every acting tool behind the gate: ours, and an
+    extension's that acts on a setter's own run (``extensions.acts_unattended``:
+    a click in their browser)."""
+    from openexecutive.orchestrator import extensions
+
     out = dict(handlers)
     for name, inner in handlers.items():
-        if name in ACTING_TOOLS:
+        if name in ACTING_TOOLS or extensions.acts_unattended(name):
             async def _wrapped(tool_input: dict[str, Any], _name: str = name, _inner: Any = inner) -> str:
                 return await _gated(_name, _inner, tool_input, source=source, mcp=False)
 
@@ -3769,6 +4163,24 @@ def _went_on_its_own(name: str, tool_input: dict[str, Any], result: Any, *, mcp:
         logger.warning("take_the_lead: couldn't log a step that went on its own", exc_info=True)
 
 
+def asked_wait(name: str, tool_input: dict[str, Any], *, mcp: bool) -> Hit | None:
+    """Why a step someone asked for waits on a card (a Waits rule, Careful,
+    In training), or None when it runs: the one answer for a turn someone
+    is in. The Executive asks it before a round runs, so the round's steps
+    held for one reason go on one card shown in the chat
+    (``Executive._stream_agent_loop``); a step that reaches its tool another
+    way (a script's calls) asks it through ``_asked``."""
+    if mcp and (not str(name or "").strip() or not mcp_tool_acts(name)):
+        return None
+    if not mcp and (name not in ACTING_TOOLS or missing_args(name, tool_input) or nowhere_to_go(name, tool_input)):
+        # A call missing who or what goes to its tool's own check, which
+        # sends it back to be fixed.
+        return None
+    if (not mcp and _only_to_principal(name, tool_input)) or (mcp and _mail_only_to_principal(name, tool_input)):
+        return None
+    return _asked_hit(name, tool_input, mcp=mcp)
+
+
 async def _asked(name: str, inner: _Handler, tool_input: dict[str, Any], *, mcp: bool) -> Any:
     if (not mcp and _only_to_principal(name, tool_input)) or (mcp and _mail_only_to_principal(name, tool_input)):
         return await inner(tool_input)
@@ -3785,6 +4197,9 @@ async def _asked(name: str, inner: _Handler, tool_input: dict[str, Any], *, mcp:
             f"{name} was not done: it needs {', '.join(missing)}. Call it again with "
             f"{'them' if len(missing) > 1 else 'it'} filled in."
         )})
+    nowhere = "" if mcp else nowhere_to_go(name, tool_input)
+    if nowhere:
+        return json.dumps({"error": nowhere})
     try:
         decision_id = hold(name, tool_input, hit, source="chat", mcp=mcp)
     except Exception:
@@ -3930,13 +4345,17 @@ def private_turn_for() -> dict[str, Any]:
         return {"private_turn": True}
 
 
-async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bool = False) -> str:
+async def carry_out(
+    payload: dict[str, Any], *, by_principal: bool, own_card: bool = False, own_ask: bool = False,
+) -> str:
     """Do a held action someone approved: the exact call, outside the gate,
     as an unattended run. Returns the tool's result. ``own_card``: the
     person who asked approved a step held on their own card, for a tool
     whose step only ever runs on their own device (an extension's ``card``
     tool, ``extensions.card_handler``): their tap is the OK for that call,
-    as the owner's is."""
+    as the owner's is. ``own_ask``: the Approvals card the person who asked
+    tapped is their own (``api.routes.decisions``): their tap is the OK for
+    any step on it, as the owner's is."""
     from contextlib import nullcontext
 
     from openexecutive.orchestrator.people_tools import grant_contact_egress
@@ -3956,6 +4375,15 @@ async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bo
         tool in _OWN_DEVICE_TOOLS and not payload.get("mcp") and asker is not None
         and asker == payload.get("tapped_by")
     )
+    # Anything else held on the asker's own Approvals card and tapped by
+    # them (``own_ask``: they asked, the card is theirs, they approved it).
+    own_step = (
+        own_ask and payload.get("held") is True and tool not in _OWN_DEVICE_TOOLS
+        # Held on a turn that was sure they asked (``levels._their_own_ask``).
+        and payload.get("own_ask") is True
+        # A skill that runs others keeps every check for them.
+        and tool not in levels.NOT_RELAXED_SKILLS
+    )
     # The step reads the documents of the person whose own card it is (the
     # viewer on the turn that held it, ``documents_for``), and only when that
     # person is the one who tapped (``tapped_by``, set by the approve route,
@@ -3974,14 +4402,17 @@ async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bo
     ))
     try:
         with (
-            grant_contact_egress() if by_principal else nullcontext(),
+            # The person who asked, tapping their own card, is the OK for
+            # their own step as the owner's tap is (their level is theirs):
+            # whoever it reaches, a contact included.
+            grant_contact_egress() if by_principal or own_step else nullcontext(),
             # The tap approves this one call: a skill that runs others
             # (a workflow, research) keeps every check for them.
             # A text from someone's phone goes only on their own tap. Anyone
             # else's Approve runs as nobody: no phone sends, and the result
             # says so.
             levels.approved(asker)
-            if (own_ok if tool in _OWN_DEVICE_TOOLS else (by_principal or own_ok))
+            if (own_ok if tool in _OWN_DEVICE_TOOLS else (by_principal or own_ok or own_step))
             and payload.get("held") is True and tool not in levels.NOT_RELAXED_SKILLS
             else nullcontext(),
         ):
@@ -4023,12 +4454,16 @@ async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bo
                 # after a failure runs and the result says which went through.
                 results: list[str] = []
                 failure = ""
+                raised = False
                 for step in steps:
                     try:
                         text = _as_text(await run(step))
                     except Exception as exc:  # noqa: BLE001 - reported on the card
                         text = str(exc) or type(exc).__name__
                         failure = text
+                        # The call broke rather than being turned down: it
+                        # may have reached the app (``nothing_went``).
+                        raised = True
                         break
                     if result_failed(text):
                         failure = text
@@ -4043,6 +4478,7 @@ async def carry_out(payload: dict[str, Any], *, by_principal: bool, own_card: bo
                         ),
                         "done": done,
                         "of": len(steps),
+                        **({"raised": True} if raised else {}),
                     })
                     if failure else json.dumps({"done": done, "results": [r[:300] for r in results]})
                 )
@@ -5075,7 +5511,7 @@ def in_app(
         from openexecutive.orchestrator import levels, outside_mode
 
         if noticed and levels.decide(noticed) == levels.CARD:
-            return Hit(noticed, levels._WHY.get(noticed, "of something it read this turn"))
+            return Hit(noticed, levels.why(noticed) if noticed in levels._WHY else "of something it read this turn")
         if holds_more:
             return None
         if topic not in KINDS or levels.turn_level() == outside_mode.TRUST:

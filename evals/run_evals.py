@@ -173,7 +173,7 @@ async def run_triage_eval(scenario: dict) -> dict:
     """Runs a triage scenario directly against the TriageAgent (no Executive loop).
 
     Scenario YAML must include `event` + `context` (with `recent_alerts`,
-    `muted_topics`, `active_initiatives`).
+    `muted_topics`).
     """
     from openexecutive.agents.triage import TriageAgent
     from openexecutive.alerts.models import AlertEvent
@@ -184,14 +184,12 @@ async def run_triage_eval(scenario: dict) -> dict:
     context = scenario.get("context", {}) or {}
     recent = context.get("recent_alerts", []) or []
     mutes = context.get("muted_topics", []) or []
-    initiatives = context.get("active_initiatives", []) or []
 
     agent = TriageAgent()
     decision = await agent.triage(
         event,
         recent_alerts=recent,
         mute_patterns=mutes,
-        active_initiatives=initiatives,
     )
 
     return {

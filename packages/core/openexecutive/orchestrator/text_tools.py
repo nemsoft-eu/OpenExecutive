@@ -64,13 +64,19 @@ SEND_TEXT_TOOL: dict[str, Any] = {
         "it as they would text: short and plain, no greeting line or sign-off unless they use one. To send it "
         "later, give at: it is booked and goes from their phone then (Chrome open on their computer), and they "
         "can move or cancel it on their Texts page under Coming up. A text to the person themselves (their own number) "
-        "isn't sent from their phone, which would never alert them: it reaches them as a message from you."
+        "isn't sent from their phone, which would never alert them: it reaches them as a message from you. When the "
+        "person asks you to text them (\"text me\", whatever number they give for themselves), set me: it reaches "
+        "them that way, now; for a later time book a follow-up instead. Never tell them you can't text them."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "conversation_id": {"type": "string"},
             "to": {"type": "string", "description": "A phone number, when there is no conversation_id."},
+            "me": {
+                "type": "boolean",
+                "description": "True when the text is for the person who asked: it reaches them as a message from you.",
+            },
             "text": {"type": "string", "description": "The words to send, as the person."},
             "at": {
                 "type": "string",
@@ -210,8 +216,14 @@ async def handle_send_text(tool_input: dict[str, Any]) -> str:
         })
     conversation_id = str(tool_input.get("conversation_id") or "").strip()
     to = str(tool_input.get("to") or "").strip()
+    to_them = tool_input.get("me") is True
     conv = None
-    if conversation_id:
+    # A text for the person who asked (``me``), on whatever number they gave
+    # for themselves, reaches them from you (``_to_themselves``): it needs no
+    # conversation, no number on People and no Texts.
+    if to_them:
+        conversation_id = ""
+    elif conversation_id:
         conv = await asyncio.to_thread(_theirs, conversation_id, actor)
         if conv is None:
             return _not_found()
@@ -234,7 +246,7 @@ async def handle_send_text(tool_input: dict[str, Any]) -> str:
             return json.dumps({"error": "Nothing was booked: a text can be booked up to 30 days ahead."})
         if at <= now + timedelta(minutes=1):
             at = None
-    if await asyncio.to_thread(_own_number, actor, conv.number if conv is not None else to):
+    if to_them or await asyncio.to_thread(_own_number, actor, conv.number if conv is not None else to):
         # A text from their phone to their own number only lands in their own
         # thread as one they sent: it never alerts them. It reaches them the
         # way a message to them does instead.

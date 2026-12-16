@@ -17,7 +17,7 @@ from openexecutive.api import (
     chat_live,
     path_ids,  # noqa: F401  (registers the {…:session} convertor)
 )
-from openexecutive.api.models import CarriedFrom, MovedOut, SessionSummary
+from openexecutive.api.models import AlongsideOf, CarriedFrom, MovedOut, SessionSummary
 from openexecutive.api.routes import chat as chat_route
 from openexecutive.api.routes.chat import (
     _SSE_KEEPALIVE,
@@ -30,7 +30,7 @@ from openexecutive.api.routes.chat import (
     chat_people,
     forget_session,
 )
-from openexecutive.memory import chat_branch, chat_export, chat_topics
+from openexecutive.memory import chat_alongside, chat_branch, chat_export, chat_topics
 from openexecutive.memory.session_store import (
     delete_session,
     get_session_metadata,
@@ -268,6 +268,120 @@ def get_unread(request: Request) -> UnreadChats:
     return UnreadChats(chats=unread_chat_count(caller))
 
 
+class WorkingChat(BaseModel):
+    """One of the caller's chats on the Working now list: ``working`` (a
+    turn is running, ``doing`` its latest step), ``waiting`` (it starts when
+    one of theirs ends), ``needs_you`` (it left them ``cards`` to answer) or
+    ``done`` (a reply they haven't read yet, from the last day)."""
+
+    session_id: str
+    title: str
+    state: Literal["working", "waiting", "needs_you", "done"]
+    doing: str | None = None
+    cards: int = 0
+    updated_at: str | None = None
+
+
+class WorkingNow(BaseModel):
+    chats: list[WorkingChat] = Field(default_factory=list)
+
+
+# How far back a finished chat stays on Working now until it is opened, and
+# how many finished ones it lists.
+_WORKING_DONE_HOURS = 24
+_WORKING_DONE_MAX = 5
+# Same for chats waiting on the person's OK: a card left open for weeks still
+# waits on Home's Needs you, but Working now is about what is moving now.
+_WORKING_NEEDS_DAYS = 7
+_WORKING_NEEDS_MAX = 5
+
+
+@router.get("/sessions/working", response_model=WorkingNow, response_model_exclude_none=True)
+def get_working(request: Request) -> WorkingNow:
+    """The caller's Working now list: their own chats that are working, waiting
+    their turn, waiting on them, or done and not opened yet. Only their own
+    chats; one in a chat app is read there and left out."""
+    from openexecutive.alerts.store import open_cards_by_chat
+    from openexecutive.memory.session_store import titles_and_times, unread_chats
+
+    caller = _resolve_caller_person_id(request)
+    if caller is None:
+        return WorkingNow()
+    out: list[WorkingChat] = []
+    seen: set[str] = set()
+
+    def _own(session_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """The caller's own chats among these, with their title and time, in
+        one read: this is polled while anything works, for every chat that
+        has a turn in this process."""
+        mine = [sid for sid in session_ids if not _is_channel_namespaced(sid)]
+        return {sid: m for sid, m in titles_and_times(mine).items() if m.get("owner") == caller}
+
+    running = chat_route.running_chats()
+    owned = _own(running)
+    for session_id in running:
+        meta = owned.get(session_id)
+        if meta is None:
+            continue
+        seen.add(session_id)
+        out.append(WorkingChat(
+            session_id=session_id, title=meta["title"], state="working",
+            doing=chat_route.turn_doing(session_id), updated_at=meta["updated_at"],
+        ))
+    for session_id, title in chat_route.queued_turns(caller):
+        if session_id in seen:
+            continue
+        seen.add(session_id)
+        out.append(WorkingChat(session_id=session_id, title=title, state="waiting"))
+    try:
+        cards = open_cards_by_chat(caller)
+    except Exception:
+        logger.exception("sessions.working_cards_failed")
+        cards = {}
+    waiting_on_you: list[WorkingChat] = []
+    owned = _own([sid for sid in cards if sid not in seen])
+    needs_cutoff = datetime.now(UTC).timestamp() - _WORKING_NEEDS_DAYS * 86400
+    for session_id, n in cards.items():
+        if session_id in seen:
+            continue
+        meta = owned.get(session_id)
+        if meta is None or not _recent(meta.get("updated_at"), needs_cutoff):
+            continue
+        seen.add(session_id)
+        waiting_on_you.append(WorkingChat(
+            session_id=session_id, title=meta["title"], state="needs_you", cards=n, updated_at=meta["updated_at"],
+        ))
+    waiting_on_you.sort(key=lambda c: c.updated_at or "", reverse=True)
+    out.extend(waiting_on_you[:_WORKING_NEEDS_MAX])
+    cutoff = datetime.now(UTC).timestamp() - _WORKING_DONE_HOURS * 3600
+    done: list[WorkingChat] = []
+    unread = [sid for sid in unread_chats(caller) if sid not in seen]
+    # One read for all of them: this is polled while anything works.
+    metas = titles_and_times(unread)
+    for session_id in unread:
+        meta = metas.get(session_id)
+        if meta is None or not _recent(meta.get("updated_at"), cutoff):
+            continue
+        done.append(WorkingChat(
+            session_id=session_id, title=meta["title"], state="done", updated_at=meta["updated_at"],
+        ))
+    done.sort(key=lambda c: c.updated_at or "", reverse=True)
+    out.extend(done[:_WORKING_DONE_MAX])
+    return WorkingNow(chats=out)
+
+
+def _recent(when: Any, cutoff: float) -> bool:
+    """Whether a stored time (ISO, with or without an offset; naive is UTC)
+    is after ``cutoff`` (a timestamp)."""
+    try:
+        at = datetime.fromisoformat(str(when))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return at.timestamp() >= cutoff
+
+
 @router.get("/sessions/topics", response_model=ChatTopics, response_model_exclude_none=True)
 async def get_topics(request: Request) -> ChatTopics:
     """The caller's chat topics. The first time, and whenever chats are
@@ -501,6 +615,18 @@ def get_session(session_id: str, request: Request) -> SessionSummary:
     moved = [m for m in chat_branch.moves_out(session_id) if _can_open(m.get("session_id"))]
     if moved:
         summary.moved_out = [MovedOut(**m) for m in moved]
+    try:
+        beside = chat_alongside.started_from(session_id)
+    except Exception:
+        # Only the "Started alongside" line: the chat opens without it.
+        logger.warning("sessions: couldn't read where %s was started", session_id, exc_info=True)
+        beside = None
+    if beside is not None:
+        opens = beside["session_id"] is not None and _can_open(beside["session_id"])
+        summary.alongside_of = AlongsideOf(
+            session_id=beside["session_id"] if opens else None,
+            title=beside["title"] if opens else None,
+        )
     if member:
         # Only the owner pins, so a member never sees the owner's pin.
         _, owner = get_session_owner(session_id)
@@ -817,6 +943,60 @@ def leave_session(session_id: str, request: Request) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+class FocusOffer(BaseModel):
+    """An offer under a reply to make the chat's busy topic a focus area
+    (``memory.focus_offer``)."""
+
+    topic_id: int
+    name: str
+    chats: int
+    since: str
+    reply_id: int
+
+
+class FocusOfferAnswer(BaseModel):
+    topic_id: int
+
+
+@router.get("/sessions/{session_id:session}/focus-offer", response_model=FocusOffer | None)
+def get_focus_offer(session_id: str, reply_id: int, request: Request) -> FocusOffer | None:
+    """The offer to show under the latest reply in the caller's own chat, or
+    null. Only for the chat's owner: it is about their own topics."""
+    caller = _require_owner(request, session_id)
+    from openexecutive.memory import focus_offer
+
+    found = focus_offer.offer_for(session_id, caller, reply_id)
+    return FocusOffer(**found) if found else None
+
+
+class FocusOfferSeen(BaseModel):
+    topic_id: int
+    reply_id: int
+
+
+@router.post("/sessions/{session_id:session}/focus-offer/seen", status_code=status.HTTP_204_NO_CONTENT)
+def see_focus_offer(session_id: str, body: FocusOfferSeen, request: Request) -> Response:
+    """The chat showed the owner's offer: from now on it counts, and carrying
+    on past it ends it."""
+    caller = _require_owner(request, session_id)
+    from openexecutive.memory import focus_offer
+
+    if not focus_offer.seen(caller, body.topic_id, body.reply_id):
+        raise HTTPException(status_code=404, detail="Offer not found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/sessions/{session_id:session}/focus-offer/not-now", status_code=status.HTTP_204_NO_CONTENT)
+def decline_focus_offer(session_id: str, body: FocusOfferAnswer, request: Request) -> Response:
+    """The owner said "Not now": the offer on that topic doesn't come back."""
+    caller = _require_owner(request, session_id)
+    from openexecutive.memory import focus_offer
+
+    if not focus_offer.answer(caller, body.topic_id, False):
+        raise HTTPException(status_code=404, detail="Offer not found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.get("/sessions/{session_id:session}/export")
 def export_session(session_id: str, request: Request) -> Response:
     """The chat as a Markdown file, for anyone in it."""
@@ -910,9 +1090,25 @@ def _since(iso: str | None) -> datetime | None:
 
 
 @router.delete("/sessions/{session_id:session}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_session_route(session_id: str, request: Request) -> Response:
-    _require_session_access(request, session_id)
-    deleted = delete_session(session_id)
+async def delete_session_route(session_id: str, request: Request) -> Response:
+    caller = await asyncio.to_thread(_resolve_caller_person_id, request)
+    owner = chat_route._stop_owner_key(request, caller)
+    # A turn of theirs still waiting for this chat won't run: the chat is
+    # gone. On the event loop, where those turns' tasks live. A new chat it
+    # was for has no saved row yet; calling off their own turn is all the
+    # delete does in a chat they may not delete.
+    called_off = chat_route.cancel_queued(session_id, owner)
+    try:
+        await asyncio.to_thread(_require_session_access, request, session_id)
+    except HTTPException:
+        if not called_off:
+            raise
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    # Theirs to delete: no one's turn still waiting for it may start it
+    # again (a member's in a chat they shared would make it anew).
+    called_off = chat_route.cancel_queued(session_id, owner, everyone=True) or called_off
+    deleted = await asyncio.to_thread(delete_session, session_id) or called_off
+    chat_route._last_asks.pop(session_id, None)
     # A chat whose row never persisted still counts: dropping its live state
     # is the delete the caller asked for.
     if not forget_session(session_id) and not deleted:

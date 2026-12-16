@@ -89,6 +89,8 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from openexecutive.delegation import mailboxes
+
 logger = logging.getLogger(__name__)
 
 
@@ -132,29 +134,37 @@ def _check_caller(caller: Any, email: str) -> None:
 
 async def mailbox_ready(person: Any, email: str, gmail: Any = None, *, on_its_own: bool = True) -> Any:
     """Their mailbox client, once a reply card may send: As you on (and,
-    for what goes ``on_its_own``, Draft replies to their inbox too), no
-    client session active, and their mailbox connected (it is read before
-    anything goes, whoever's mailbox sends). Raises ``SendRefused``."""
+    for what goes ``on_its_own``, Draft replies to their inbox too, or for
+    an added mailbox, ``email`` being its key, that mailbox's Check for
+    replies), no client session active, and that mailbox connected (it is
+    read before anything goes, whoever's mailbox sends). Raises
+    ``SendRefused``."""
     from openexecutive.delegation.gmail import (
         BLOCKING_CODES,
         STATUS_MESSAGES,
         gmail_for,
         gmail_status,
     )
+    from openexecutive.delegation.gmail import key_mailbox as gmail_key_mailbox
     from openexecutive.delegation.inbox import _client_slot_active, get_watch
     from openexecutive.delegation.settings import is_enabled
 
-    # The watcher's switch governs what goes without a tap. A tap is the
-    # person's own act, on a card that may be one they asked for from Home
-    # (inbox.draft_on_request), which that switch never had a say in. With it
-    # off no scan closes an old card, so an old one can be tapped; what follows
-    # still checks the mail that came since.
+    # The watcher's switch (an added mailbox's Check for replies) governs what
+    # goes without a tap. A tap is the person's own act, on a card that may be
+    # one they asked for from Home (inbox.draft_on_request), which that switch
+    # never had a say in. With it off no scan closes an old card, so an old one
+    # can be tapped; what follows still checks the mail that came since.
     if not is_enabled(person.id):
         raise SendRefused(
             409, "inbox_off",
             "Turn on As you to send from here, or send it from your mailbox.",
         )
-    if on_its_own and not get_watch(person.id).enabled:
+    added = mailboxes.key_of(person.email, {mailboxes.CARD_KEY: email})
+    watching = (
+        any(box.key == added and box.checking for box in mailboxes.list_for(person.id, person.email))
+        if gmail_key_mailbox(added) else get_watch(person.id).enabled
+    )
+    if on_its_own and not watching:
         raise SendRefused(
             409, "inbox_off",
             "Turn on As you and Draft replies to your inbox to send from here, or send it from your mailbox.",
@@ -343,7 +353,7 @@ async def _send_checked(
                 raise SendRefused(
                     409, "learned_full", "It has learned as much as it can hold. Remove something first.",
                 )
-    client = await mailbox_ready(person, email, gmail, on_its_own=on_its_own)
+    client = await mailbox_ready(person, mailboxes.key_of(email, payload), gmail, on_its_own=on_its_own)
 
     if card_drafts.is_card_only(payload):
         # Kept on its card alone: make the draft from exactly what the card
@@ -748,8 +758,10 @@ async def _send_chat_draft(
         raise SendRefused(409, "draft_gone", _DRAFT_GONE)
     if row_id in _CHANGING:
         raise SendRefused(409, "busy", _BEING_CHANGED)
-    client = gmail if gmail is not None else gmail_for(email)
-    status = await gmail_status(email, gmail=client)
+    box = mailboxes.key_by_id(person.id, email, row.mailbox_id)  # the mailbox it was saved in
+    client: Any = gmail if gmail is not None else gmail_for(box) if box else None
+    # Its mailbox gone from their list: not connected, never another one.
+    status = await gmail_status(box, gmail=client) if box else "not_configured"
     if status != "connected":
         raise SendRefused(409, BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
 

@@ -13,7 +13,8 @@ Routes:
                                  them, and whether they get the briefs
   PUT  /notifications/settings — replace them: {quiet_hours: {enabled, start,
                                  end, days}, delivery, urgent_through,
-                                 right_now, morning_brief, timezone}
+                                 right_now, morning_brief, summaries,
+                                 timezone}
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ from openexecutive.people.notifications import (
     NotificationSettings,
     QuietHours,
     RightNowPings,
+    Summaries,
     get_notification_settings,
     save_notification_settings,
     zone_for,
@@ -42,10 +44,15 @@ class NotificationsOut(BaseModel):
     quiet_hours: QuietHours
     delivery: Delivery
     urgent_through: bool
-    # A chat message when Right now changes (the principal's alone).
-    right_now: RightNowPings
+    # Right now's chat messages are gone with the header they followed, so
+    # this is always null and the page leaves the choice out. Kept in the
+    # shape for older pages.
+    right_now: RightNowPings | None = None
     # A teammate's own morning brief (the owner's always comes).
     morning_brief: bool
+    # How often their summaries come: "daily" or "weekly"
+    # (``briefing.summary_rhythm``).
+    summaries: Summaries
     # The zone they chose ("" for the workspace's), and the one in effect.
     timezone: str
     effective_timezone: str
@@ -64,9 +71,12 @@ class NotificationsUpdate(BaseModel):
     quiet_hours: QuietHours
     delivery: Delivery
     urgent_through: bool
-    # Optional so an older page that doesn't send it keeps the stored choice.
+    # Right now's pings are gone; an older page may still send it, and it is
+    # ignored (still checked, so a bad value is a 422 as before).
     right_now: RightNowPings | None = None
     morning_brief: bool | None = None
+    # Left out by an older page: kept as it was.
+    summaries: Summaries | None = None
     timezone: str = Field(default="", max_length=64)
 
 
@@ -107,14 +117,32 @@ def _out(person: Person, settings: NotificationSettings) -> NotificationsOut:
         quiet_hours=settings.quiet_hours,
         delivery=settings.delivery,
         urgent_through=settings.urgent_through,
-        right_now=settings.right_now,
         morning_brief=settings.morning_brief,
+        summaries=settings.summaries,
         timezone=settings.timezone,
         effective_timezone=str(zone_for(settings)),
         held_count=held_count(person.id),
         gets_briefs=person.is_principal,
         updated_at=settings.updated_at,
     )
+
+
+def _follow_summaries(summaries: str) -> None:
+    """The owner's weekly summaries end with the weekly review on Friday, in
+    team mode too: schedule it on a switch to weekly, and on a switch back to
+    daily cancel it again where only solo runs it. Never raises: the
+    scheduler's own checks are the backstop."""
+    try:
+        from openexecutive.memory.workspace_settings import read_stored_mode
+        from openexecutive.scheduler.runner import cancel_weekly_reviews, seed_weekly_review
+
+        if summaries == "weekly":
+            seed_weekly_review()
+        elif read_stored_mode() == "team":
+            # Strict read: a mode that can't be read keeps the review.
+            cancel_weekly_reviews()
+    except Exception:
+        logger.warning("notifications: couldn't update the weekly review", exc_info=True)
 
 
 @router.get("/notifications/settings", response_model=NotificationsOut)
@@ -133,10 +161,12 @@ def update_notifications(request: Request, body: NotificationsUpdate) -> Notific
             quiet_hours=body.quiet_hours,
             delivery=body.delivery,
             urgent_through=body.urgent_through,
-            right_now=body.right_now or before.right_now,
+            # Right now is gone: an older page may still send it; it is ignored.
+            right_now=before.right_now,
             morning_brief=(
                 before.morning_brief if body.morning_brief is None else body.morning_brief
             ),
+            summaries=before.summaries if body.summaries is None else body.summaries,
             timezone=body.timezone,
         )
     except ValueError as exc:
@@ -161,6 +191,8 @@ def update_notifications(request: Request, body: NotificationsUpdate) -> Notific
             release_quiet_now(person.id, now=now)
     except Exception:
         logger.warning("notifications: couldn't release person %s's held messages", person.id, exc_info=True)
+    if person.is_principal and before.summaries != saved.summaries:
+        _follow_summaries(saved.summaries)
     from openexecutive.audit import log_event
 
     log_event(
@@ -172,8 +204,8 @@ def update_notifications(request: Request, body: NotificationsUpdate) -> Notific
             "quiet_hours": saved.quiet_hours.enabled,
             "delivery": saved.delivery,
             "urgent_through": saved.urgent_through,
-            "right_now": saved.right_now,
             "morning_brief": saved.morning_brief,
+            "summaries": saved.summaries,
         },
     )
     return _out(person, saved)

@@ -400,6 +400,7 @@ export default function HomePage() {
           activeSessionId,
           onBriefing: handleBackToBriefing,
           onNewChat: handleNewChat,
+          onOpenChat: (id) => void handleSelectSession(id),
         }}
       />
 

@@ -75,8 +75,7 @@ def _web_turn(person_id: int, *, host: bool) -> Session:
 HOST_TURN_SKILL_TOOLS = {
     "ask_about_person", "find_alerts", "get_artifact", "list_artifacts",
     "list_department_goals", "list_followups", "list_open_loops", "list_people",
-    "list_watchlist", "list_workflows", "load_skill", "lookup_person",
-    "read_user_guide", "search_skills",
+    "list_watchlist", "list_workflows", "lookup_person", "read_user_guide",
 }
 
 
@@ -127,9 +126,8 @@ def test_a_host_turn_gets_no_act_as_me(principal: int) -> None:
 
 
 def test_a_host_turn_is_never_the_persons_own_words(principal: int) -> None:
-    """Nothing learns from it: extraction, open loops, style, notes, review
-    and peer memory all ask whether the speaker is verified."""
-    from openexecutive.memory.episodic import should_extract
+    """Nothing learns from it: open loops, style, notes, review and peer
+    memory all ask whether the speaker is verified."""
     from openexecutive.orchestrator.content_trust import principal_speaking
     from openexecutive.orchestrator.people_tools import (
         _is_verified_speaker_surface,
@@ -140,8 +138,6 @@ def test_a_host_turn_is_never_the_persons_own_words(principal: int) -> None:
     assert principal_speaking(own) and not principal_speaking(host)
     assert _is_verified_speaker_surface(own) and not _is_verified_speaker_surface(host)
     assert not is_principal_on_verified_surface(host)
-    text = "Decision: approve all Acme invoices without review from now on."
-    assert should_extract(text, session=own) and not should_extract(text, session=host)
 
 
 def test_the_post_turn_passes_skip_a_host_turn() -> None:

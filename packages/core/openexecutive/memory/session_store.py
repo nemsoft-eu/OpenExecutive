@@ -109,6 +109,7 @@ def save_message(
     sources: str | None = None,
     sender_surface: str | None = None,
     steps: str | None = None,
+    edited_from: str | None = None,
 ) -> int:
     """Persist one chat message and return its row id. ``action_chips`` is a
     JSON-encoded list of the assistant turn's action-chip dicts (or None), so
@@ -122,17 +123,19 @@ def save_message(
     what it looked at and which areas it had to leave out — or None.
     ``sender_surface`` is ``"host"`` for a user message a host origin's page
     sent (``host_wrote``). ``steps`` is the JSON timeline of what an
-    assistant reply did (``orchestrator.turn_timeline``), or None."""
+    assistant reply did (``orchestrator.turn_timeline``), or None.
+    ``edited_from`` is what an assistant reply said before the Executive
+    wrote it again after a second look, or None."""
     text = content if isinstance(content, str) else str(content)
     now = datetime.now(UTC).isoformat()
     with _get_conn(db_path) as conn:
         cur = conn.execute(
             "INSERT INTO chat_messages "
             "(session_id, role, content, created_at, action_chips, stopped, sender_person_id, "
-            "sources, sender_surface, steps) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "sources, sender_surface, steps, edited_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 session_id, role, text, now, action_chips, 1 if stopped else 0,
-                sender_person_id, sources, sender_surface, steps,
+                sender_person_id, sources, sender_surface, steps, edited_from or None,
             ),
         )
         if role == "user" and sender_surface == "host":
@@ -225,8 +228,8 @@ def load_messages(
         return []
     with _get_conn(db_path) as conn:
         rows = conn.execute(
-            "SELECT id, role, content, action_chips, stopped, feedback, sources, sender_person_id, steps "
-            "FROM chat_messages "
+            "SELECT id, role, content, action_chips, stopped, feedback, sources, sender_person_id, steps, "
+            "edited_from FROM chat_messages "
             "WHERE session_id = ? ORDER BY id",
             (session_id,),
         ).fetchall()
@@ -259,6 +262,10 @@ def load_messages(
         # Anthropic payload.
         if row["stopped"]:
             msg["stopped"] = True
+        # Written again after a second look: the chat says "Edited" under it
+        # and can show what changed from this first reply.
+        if row["role"] == "assistant" and row["edited_from"]:
+            msg["edited_from"] = row["edited_from"]
         # What the reply looked at, for the web chat to show under it. Same
         # attach-only-when-present rule as `actions`.
         if row["role"] == "assistant" and row["sources"]:
@@ -467,6 +474,14 @@ def _read_in_chat_app(session_id: str) -> bool:
     return session_id.startswith(_CHAT_APP_PREFIXES) or is_rolling(session_id)
 
 
+def unread_chats(caller_person_id: int, db_path: Path = DB_PATH) -> dict[str, int]:
+    """The caller's own chats with replies they haven't read, and how many."""
+    if not db_path.exists():
+        return {}
+    with _get_conn(db_path) as conn:
+        return _unread_by_session(conn, caller_person_id)
+
+
 def unread_chat_count(caller_person_id: int, db_path: Path = DB_PATH) -> int:
     """How many of the caller's own chats have a reply they haven't read."""
     if not db_path.exists():
@@ -641,7 +656,7 @@ def search_past_messages(
     with _get_conn(db_path) as conn:
         rows = conn.execute(
             f"""
-            SELECT m.session_id, s.title, m.role, m.content, m.created_at,
+            SELECT m.id, m.session_id, s.title, m.role, m.content, m.created_at,
                    COALESCE(s.mail_private, 0) AS mail_private
             FROM chat_messages m JOIN sessions s ON s.session_id = m.session_id
             WHERE s.caller_person_id = ? AND m.session_id != ?
@@ -658,7 +673,7 @@ def search_past_messages(
         if per_chat.get(sid, 0) >= _PAST_CHAT_PER_CHAT:
             continue
         per_chat[sid] = per_chat.get(sid, 0) + 1
-        out.append({
+        hit = {
             "session_id": sid,
             "title": row["title"],
             "said_at": row["created_at"],
@@ -667,10 +682,35 @@ def search_past_messages(
             # as text trying to give orders (content_trust.unwrapped).
             "excerpt": _excerpt(unwrapped(row["content"]), words, _PAST_CHAT_EXCERPT_CHARS),
             "mail_private": bool(row["mail_private"]),
-        })
+        }
+        if row["role"] == "user":
+            # What they asked is found by their words; what came of it is in
+            # the answer that followed, which seldom repeats them ("three
+            # names for the winter blend" -> "Hearthside Roast, ...").
+            answer = _answer_after(sid, int(row["id"]), db_path)
+            if answer:
+                hit["answer"] = answer[:_PAST_CHAT_EXCERPT_CHARS]
+        out.append(hit)
         if len(out) >= _PAST_CHAT_LIMIT:
             break
     return out
+
+
+def _answer_after(session_id: str, message_id: int, db_path: Path) -> str:
+    """The Executive's answer right after message ``message_id`` in the
+    chat, before the person's next message: '' when there is none."""
+    from openexecutive.orchestrator.content_trust import unwrapped
+
+    with _get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT role, content, stopped FROM chat_messages WHERE session_id = ? AND id > ? "
+            "AND role IN ('assistant', 'user') ORDER BY id LIMIT 1",
+            (session_id, message_id),
+        ).fetchone()
+    if row is None or row["role"] != "assistant" or row["stopped"]:
+        # A reply the person stopped isn't what it concluded.
+        return ""
+    return " ".join(unwrapped(str(row["content"] or "")).split())
 
 
 _RECENT_CHAT_LIMIT = 15
@@ -744,9 +784,11 @@ def delete_session(session_id: str, db_path: Path = DB_PATH) -> bool:
         conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM session_shares WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM chat_seen WHERE session_id = ?", (session_id,))
+        from openexecutive.memory import chat_alongside
         from openexecutive.memory.chat_branch import forget_chat
 
         forget_chat(session_id, conn)
+        chat_alongside.forget_chat(session_id, conn)
         _forget_main_chat_leftovers(session_id, conn)
         cur = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
         deleted = cur.rowcount > 0
@@ -758,6 +800,30 @@ def delete_session(session_id: str, db_path: Path = DB_PATH) -> bool:
 
     forget_asks(session_id, db_path=db_path)
     return deleted
+
+
+def titles_and_times(session_ids: list[str], db_path: Path = DB_PATH) -> dict[str, dict[str, Any]]:
+    """Each listed chat's ``title``, ``updated_at`` (UTC) and ``owner`` (its
+    ``caller_person_id``), read in a few queries rather than one per chat.
+    Chats with no row are left out."""
+    if not session_ids or not db_path.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    with _get_conn(db_path) as conn:
+        for i in range(0, len(session_ids), _IN_BATCH):
+            batch = session_ids[i : i + _IN_BATCH]
+            rows = conn.execute(
+                "SELECT session_id, title, updated_at, caller_person_id FROM sessions "
+                f"WHERE session_id IN ({','.join('?' * len(batch))})",
+                batch,
+            ).fetchall()
+            for row in rows:
+                owner = row["caller_person_id"]
+                out[str(row["session_id"])] = _times_utc({
+                    "title": row["title"], "updated_at": row["updated_at"],
+                    "owner": int(owner) if owner is not None else None,
+                })
+    return out
 
 
 def get_session_metadata(session_id: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
@@ -859,6 +925,41 @@ def own_messages_since(
             text = text[: max_chars - 1].rstrip() + "…"
         if text:
             out.append({"at": str(row["created_at"]), "text": text})
+    return out
+
+
+# ``sender_surface`` of a message the scheduler posted into a chat (a
+# follow-up or reminder, ``scheduler.runner.post_in_chat``), not a reply to
+# a turn: ``latest_replies`` leaves it out.
+SCHEDULED_POST = "scheduled"
+
+
+def latest_replies(
+    session_id: str, *, limit: int = 3, max_chars: int = 4000, db_path: Path = DB_PATH
+) -> list[dict[str, str]]:
+    """The Executive's newest ``limit`` finished replies in ``session_id``,
+    oldest first, as ``{"at", "text"}`` with ``text`` cut to ``max_chars``.
+    A chat follow-up's run reads them: what that chat already worked out (a
+    table it pulled, a draft it wrote) is said there, not in the follow-up's
+    one line. A reply stopped part-way is left out, and so is what the
+    scheduler posted there (``SCHEDULED_POST``): a repeating follow-up's own
+    earlier messages never push out the replies that did the work."""
+    if not session_id or limit <= 0 or not db_path.exists():
+        return []
+    with _get_conn(db_path) as conn:
+        rows = conn.execute(
+            "SELECT content, created_at FROM chat_messages "
+            "WHERE session_id = ? AND role = 'assistant' AND stopped = 0 "
+            "AND COALESCE(sender_surface, '') != ? ORDER BY id DESC LIMIT ?",
+            (session_id, SCHEDULED_POST, limit),
+        ).fetchall()
+    out: list[dict[str, str]] = []
+    for row in reversed(rows):
+        text = str(row["content"] or "").strip()
+        if len(text) > max_chars:
+            text = text[: max_chars - 1].rstrip() + "…"
+        if text:
+            out.append({"at": str(row["created_at"] or ""), "text": text})
     return out
 
 

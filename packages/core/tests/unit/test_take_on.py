@@ -167,13 +167,75 @@ def test_the_places_offers_come_from_take_turns_at_the_top(monkeypatch: pytest.M
 
 def test_not_useful_twice_on_one_kind_stops_that_kind() -> None:
     offers = [_apart(i) for i in range(3)]
-    take_on.put_made(ME, offers)
-    for o in _list()[:2]:
+    others = [_offer("I can write the launch plan", "doc"), _offer("I can chase Lee on the lease", "followup")]
+    take_on.put_made(ME, offers + others)
+    for o in [o for o in _list() if o.kind == "email"][:2]:
         take_on.hide(ME, o, "not_useful")
     assert take_on.turned_down_kinds(ME) == {"email"}
-    assert _list() == []
-    take_on.put_made(ME, [_offer("I can write the launch plan", "doc")])
-    assert [o.kind for o in _list()] == ["doc"]
+    assert sorted(o.kind for o in _list()) == ["doc", "followup"]
+
+
+def test_with_two_kinds_offered_neither_rests(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    _turn_down(monkeypatch, "email", start)
+    _turn_down(monkeypatch, "followup", start + timedelta(hours=1))
+    assert take_on.turned_down_kinds(ME, now=start + timedelta(days=1)) == set()
+
+
+def _turn_down(monkeypatch: pytest.MonkeyPatch, kind: str, at: datetime, times: int = 2) -> None:
+    for i in range(times):
+        o = _offer(f"I can do {kind} thing {i}", kind)
+        take_on.put_made(ME, [o])
+        monkeypatch.setattr(take_on, "_now", lambda at=at: at)
+        take_on.hide(ME, o, "not_useful")
+
+
+def test_a_kind_turned_down_rests_for_a_week_not_a_month(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 11, 20, 12, tzinfo=UTC)
+    for kind in ("doc", "followup"):
+        _turn_down(monkeypatch, kind, start, times=1)
+    _turn_down(monkeypatch, "email", start)
+    assert take_on.turned_down_kinds(ME, now=start + timedelta(days=1)) == {"email"}
+    assert take_on.turned_down_kinds(ME, now=start + timedelta(days=take_on.MUTE_DAYS, hours=1)) == set()
+
+
+def test_turning_down_every_kind_leaves_the_oldest_ones_on_offer(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    for i, kind in enumerate(take_on.KINDS):
+        _turn_down(monkeypatch, kind, start + timedelta(hours=i))
+    rested = take_on.turned_down_kinds(ME, now=start + timedelta(days=1))
+    made = [k for k in take_on.KINDS if k != "watch"]
+    # Watch (never quieted anyway) and the two made kinds turned down first stay open.
+    assert set(take_on.KINDS) - rested == {"watch", *made[: take_on.KEEP_OPEN]}
+
+
+def test_kinds_never_offered_dont_count_as_the_ones_kept_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No calendar and no app connected: meeting and app steps never come.
+    start = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    kinds = [k for k in take_on.KINDS if k not in ("meeting", "app")]
+    for i, kind in enumerate(kinds):
+        _turn_down(monkeypatch, kind, start + timedelta(hours=i))
+    rested = take_on.turned_down_kinds(ME, now=start + timedelta(days=1))
+    made = [k for k in kinds if k != "watch"]
+    assert set(kinds) - rested == {"watch", *made[: take_on.KEEP_OPEN]}
+
+
+def test_a_kind_offered_weeks_ago_doesnt_count_as_kept_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    for kind in ("meeting", "app"):
+        _turn_down(monkeypatch, kind, start - timedelta(days=20), times=1)
+    _turn_down(monkeypatch, "email", start)
+    _turn_down(monkeypatch, "doc", start + timedelta(hours=1))
+    assert take_on.turned_down_kinds(ME, now=start + timedelta(days=1)) == set()
+
+
+def test_watch_never_takes_the_rest_from_another_kind(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    for kind in ("doc", "followup"):
+        _turn_down(monkeypatch, kind, start, times=1)
+    _turn_down(monkeypatch, "email", start)
+    _turn_down(monkeypatch, "watch", start + timedelta(days=1))
+    assert take_on.turned_down_kinds(ME, now=start + timedelta(days=2)) == {"email"}
 
 
 def test_watch_suggestions_still_show_after_two_watches_were_not_useful(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -182,6 +244,11 @@ def test_watch_suggestions_still_show_after_two_watches_were_not_useful(monkeypa
     monkeypatch.setattr(take_on, "_watch", lambda _pid, _p: list(watches))
     for o in _list()[:2]:
         take_on.hide(ME, o, "not_useful")
+    # Three other kinds were offered too, so one can rest.
+    for kind in ("doc", "followup", "email"):
+        other = _offer(f"I can do a {kind}", kind)
+        take_on.put_made(ME, [other])
+        take_on.hide(ME, other, "not_useful")
     assert take_on.turned_down_kinds(ME) == {"watch"}
     # Each was declined on its own; the one still waiting on the Watch list shows.
     assert [o.key for o in _list()] == ["watch:w2"]
@@ -438,6 +505,174 @@ async def test_the_pass_keeps_checked_offers(monkeypatch: pytest.MonkeyPatch) ->
     assert await maker.run_pass(ME, _inputs()) == 1
     assert [o.title for o in _list()] == ["I can send Dana the proposal"]
     assert take_on.last_pass(ME)[0] is not None
+
+
+def _replying(monkeypatch: pytest.MonkeyPatch, reply: str | Exception, stop: str = "end_turn") -> None:
+    from openexecutive import providers
+    from openexecutive.audit import usage
+
+    class Provider:
+        async def messages_create(self, **_kw: Any) -> Any:
+            if isinstance(reply, Exception):
+                raise reply
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=reply)], stop_reason=stop)
+
+    monkeypatch.setattr(providers, "get_provider", lambda _m: Provider())
+    monkeypatch.setattr(usage, "log_model_usage", lambda *a, **k: None)
+    monkeypatch.setattr(take_on.hooks, "background_model", lambda: "claude-haiku-5-5")
+    monkeypatch.setattr(take_on.hooks, "background_on", lambda: True)
+    monkeypatch.setattr(maker, "_checked", {})
+    monkeypatch.setattr(maker, "_misses", {})
+    monkeypatch.setattr(maker, "_unparsed", {})
+    monkeypatch.setattr(maker, "_miss_inputs", {})
+
+
+@pytest.mark.parametrize("reply", [
+    RuntimeError("overloaded"), "", '[{"kind": "email", "title": "I can se',
+    '[{"kind": "doc", "title": "I can draft the plan", "preview": [], "body": "I can wri',
+])
+async def test_a_pass_that_got_no_list_runs_again_later(monkeypatch: pytest.MonkeyPatch, reply: Any) -> None:
+    # Test lab 12-05: one failed pass left a teammate's list empty for hours.
+    _replying(monkeypatch, reply, stop="max_tokens")
+    await _runs_again_later()
+
+
+@pytest.mark.parametrize("reply", [
+    '[{"kind": "doc", "title": "I can draft the "Q3" plan", "preview": []}]',
+    '["I can send Lee the budget", "I can draft the Q3 plan"]',
+])
+async def test_a_whole_reply_with_a_broken_offer_runs_again_later(monkeypatch: pytest.MonkeyPatch, reply: str) -> None:
+    _replying(monkeypatch, reply)
+    await _runs_again_later()
+
+
+async def _runs_again_later() -> None:
+    assert await maker.run_pass(ME, _inputs()) == 0
+    assert take_on.last_pass(ME) == (None, "")
+    # Not straight away: after CHECK_AGAIN.
+    assert not maker.soon(ME)
+    later = datetime.now(UTC) + maker.CHECK_AGAIN + timedelta(seconds=1)
+    assert maker.soon(ME, now=later)
+    assert maker.due(ME, _inputs())
+
+
+@pytest.mark.parametrize(("reply", "stop"), [
+    ('[{"kind": "doc", "title": "I can draft the "Q3" plan"}]', "end_turn"),
+    ('[{"kind": "email", "title": "I can se', "max_tokens"),
+])
+async def test_a_pass_that_never_gets_a_list_stops_retrying(monkeypatch: pytest.MonkeyPatch, reply: str,
+                                                            stop: str) -> None:
+    # The same failure every time (a reply with no list, whole or always cut
+    # off) waits for the usual pass after RETRIES, instead of a call every
+    # CHECK_AGAIN, and after GIVE_UP for new inputs.
+    _replying(monkeypatch, reply, stop=stop)
+    for _ in range(maker.RETRIES):
+        assert await maker.run_pass(ME, _inputs()) == 0
+        assert take_on.last_pass(ME) == (None, "")
+    assert await maker.run_pass(ME, _inputs()) == 0
+    # Backs off to the usual spacing, but over the same inputs it runs
+    # again then (an outage that outlasts the retries).
+    assert take_on.last_pass(ME)[1] == ""
+    assert not maker.due(ME, _inputs())
+    later = datetime.now(UTC) + maker.TOP_UP_EVERY + timedelta(seconds=1)
+    assert maker.due(ME, _inputs(), now=later, short=True)
+    assert not maker.due(ME, _inputs())
+    # Still failing an hour on: once, and back to the hour's spacing, until
+    # GIVE_UP in a row: then it waits for what it reads to change.
+    for _ in range(maker.GIVE_UP - maker.RETRIES - 2):
+        assert await maker.run_pass(ME, _inputs()) == 0
+        assert take_on.last_pass(ME)[1] == ""
+    assert await maker.run_pass(ME, _inputs()) == 0
+    assert take_on.last_pass(ME)[1] == _inputs().hash
+    # New inputs start over: one more broken reply over them is retried.
+    other = _inputs("INBOUND\n- Lee <lee@acme.example> asked for the budget")
+    assert other.hash != _inputs().hash
+    assert await maker.run_pass(ME, other) == 0
+    assert take_on.last_pass(ME) == (None, "")
+
+
+async def test_misses_over_earlier_inputs_dont_count_against_new_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    _replying(monkeypatch, '[{"kind": "doc", "title": "I can draft the "Q3" plan"}]')
+    for _ in range(maker.GIVE_UP - 1):
+        assert await maker.run_pass(ME, _inputs()) == 0
+    # New mail came in: its first broken reply gets the quick retry, not a give-up.
+    other = _inputs("INBOUND\n- Lee <lee@acme.example> asked for the budget")
+    assert await maker.run_pass(ME, other) == 0
+    assert take_on.last_pass(ME) == (None, "")
+    assert maker.soon(ME, now=datetime.now(UTC) + maker.CHECK_AGAIN + timedelta(seconds=1))
+
+
+async def test_a_pass_that_gets_a_list_starts_the_retries_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    good = json.dumps([{"kind": "doc", "title": "I can write the plan", "preview": [{"label": "Doc", "value": "Plan"}]}])
+    replies: list[str | Exception] = [RuntimeError("overloaded"), RuntimeError("overloaded"), good,
+                                      RuntimeError("overloaded")]
+    _replying(monkeypatch, "")
+    from openexecutive import providers
+
+    class Provider:
+        async def messages_create(self, **_kw: Any) -> Any:
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=reply)], stop_reason="end_turn")
+
+    monkeypatch.setattr(providers, "get_provider", lambda _m: Provider())
+    assert await maker.run_pass(ME, _inputs()) == 0
+    assert await maker.run_pass(ME, _inputs()) == 0
+    assert await maker.run_pass(ME, _inputs()) == 1
+    # A failure after a pass that got a list gets the quick retry again.
+    assert await maker.run_pass(ME, _inputs()) == 0
+    assert take_on.last_pass(ME) == (None, "")
+    assert maker.soon(ME, now=datetime.now(UTC) + maker.CHECK_AGAIN + timedelta(seconds=1))
+
+
+async def test_an_outage_never_settles_the_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A failed call may go another way next time, so past GIVE_UP it still
+    # runs again at the usual spacing over the same inputs.
+    _replying(monkeypatch, RuntimeError("overloaded"))
+    for _ in range(maker.GIVE_UP + 2):
+        assert await maker.run_pass(ME, _inputs()) == 0
+        assert take_on.last_pass(ME)[1] == ""
+    later = datetime.now(UTC) + maker.TOP_UP_EVERY + timedelta(seconds=1)
+    assert maker.due(ME, _inputs(), now=later, short=True)
+
+
+async def test_a_pass_that_fails_after_its_reply_stops_retrying_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    _replying(monkeypatch, json.dumps([{"kind": "doc", "title": "I can write the plan",
+                                        "preview": [{"label": "Doc", "value": "Plan"}]}]))
+
+    def broken(*_a: Any, **_k: Any) -> int:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(take_on, "put_made", broken)
+    for _ in range(maker.RETRIES):
+        assert await maker.run_pass(ME, _inputs()) == 0
+        assert take_on.last_pass(ME) == (None, "")
+    assert await maker.run_pass(ME, _inputs()) == 0
+    # Backs off to the usual spacing, but over the same inputs it runs
+    # again then (an outage that outlasts the retries).
+    assert take_on.last_pass(ME)[1] == ""
+    assert not maker.due(ME, _inputs())
+    later = datetime.now(UTC) + maker.TOP_UP_EVERY + timedelta(seconds=1)
+    assert maker.due(ME, _inputs(), now=later, short=True)
+    # It came after a paid reply, so GIVE_UP in a row settle it over these inputs.
+    for _ in range(maker.GIVE_UP - maker.RETRIES - 2):
+        assert await maker.run_pass(ME, _inputs()) == 0
+        assert take_on.last_pass(ME)[1] == ""
+    assert await maker.run_pass(ME, _inputs()) == 0
+    assert take_on.last_pass(ME)[1] == _inputs().hash
+
+
+@pytest.mark.parametrize("reply", [
+    "Nothing calls for a step today.\n[]", "Nothing here calls for a step today.",
+    "Nothing here calls for a step [yet].",
+])
+async def test_a_pass_that_found_nothing_to_offer_counts(monkeypatch: pytest.MonkeyPatch, reply: str) -> None:
+    # In words or as an empty list: an answer, so the same inputs aren't asked again.
+    _replying(monkeypatch, reply)
+    assert await maker.run_pass(ME, _inputs()) == 0
+    assert take_on.last_pass(ME)[1] == _inputs().hash
+    assert not maker.due(ME, _inputs())
 
 
 # --------------------------------------------------------------------------- #
@@ -1909,6 +2144,15 @@ def test_nothing_it_does_on_its_own_is_offered() -> None:
     assert dropped == {"already on its own": 4}
 
 
+def test_with_follow_ups_off_a_follow_up_to_someone_unanswered_is_still_offered() -> None:
+    """Replies to the inbox alone don't chase unanswered mail any more, so
+    the list may offer it."""
+    dropped: dict[str, int] = {}
+    kept = maker.check(_OVERLAPS, _own_inputs(maker.OnItsOwn(inbox=True, follow_ups=False)), set(), dropped)
+    assert "I can check whether Tara confirmed the wiring" in [o.title for o in kept]
+    assert maker.FOLLOW_UPS not in maker.OnItsOwn(inbox=True, follow_ups=False).lines()
+
+
 def test_with_those_off_the_same_steps_are_offered() -> None:
     dropped: dict[str, int] = {}
     kept = maker.check(_OVERLAPS, _own_inputs(maker.OnItsOwn()), set(), dropped)
@@ -1931,6 +2175,7 @@ def test_the_pass_is_told_what_runs_on_its_own(monkeypatch: pytest.MonkeyPatch) 
 
 def test_what_runs_on_its_own_comes_from_as_you_and_the_watches(monkeypatch: pytest.MonkeyPatch) -> None:
     from openexecutive.delegation import handle_it
+    from openexecutive.delegation import inbox as inbox_watch
     from openexecutive.monitoring import store as watch_store
 
     seen: list[int | None] = []
@@ -1939,13 +2184,18 @@ def test_what_runs_on_its_own_comes_from_as_you_and_the_watches(monkeypatch: pyt
         seen.append(kw.get("for_person"))
         return [SimpleNamespace(target="https://stripe.com/changelog")]
 
-    monkeypatch.setattr(handle_it, "get", lambda pid, **_k: handle_it.HandleIt(person_id=pid, enabled=pid == 1))
+    monkeypatch.setattr(handle_it, "get", lambda pid, **_k: handle_it.HandleIt(person_id=pid, enabled=pid in (1, 3)))
+    # Person 1 turned follow-ups on; person 3 has replies to the inbox only.
+    monkeypatch.setattr(
+        inbox_watch, "get_watch", lambda pid, **_k: inbox_watch.InboxWatch(person_id=pid, follow_ups=pid == 1),
+    )
     monkeypatch.setattr(watch_store, "list_watchlist", watchlist)
     monkeypatch.setattr(take_on.hooks, "watching_on", lambda: True)
     assert ON_ITS_OWN(SimpleNamespace(id=1)).lines() == [maker.REPLIES, maker.FOLLOW_UPS, maker.WATCHING]
     own = ON_ITS_OWN(SimpleNamespace(id=2))
     assert own.lines() == [maker.WATCHING] and own.watches("keep an eye on stripe.com/changelog")
-    assert seen == [1, 2]
+    assert ON_ITS_OWN(SimpleNamespace(id=3)).lines() == [maker.REPLIES, maker.WATCHING]
+    assert seen == [1, 2, 3]
     # Watches don't run while the watch list isn't checked, and nothing is watched without a watch.
     monkeypatch.setattr(take_on.hooks, "watching_on", lambda: False)
     assert ON_ITS_OWN(SimpleNamespace(id=2)).lines() == []

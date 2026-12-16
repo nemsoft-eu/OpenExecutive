@@ -1,15 +1,16 @@
 "use client";
 
-// A held card's "Next time" box: the Goes rules the server checked would let
-// this exact step go (take_the_lead.rule_offers), plus Keep asking me, which
-// is the default. Picking one adds that rule to Your rules once Do it has
+// A held card's "Next time" offers: the Goes rules the server checked would
+// let this exact step go (take_the_lead.rule_offers). A card shows them as
+// its own choices ("…, and don't ask me next time": `choices`), or as a box
+// with Keep asking me, the default (`box`). Picking one adds that rule to Your rules once Do it has
 // gone through; the card then says so, with Undo. A Goes rule is the
 // account owner's, so only the owner sees the box.
 
 import { useEffect, useRef, useState } from "react";
 
 import { addCompanyLeadRule, deleteCompanyLeadRule, getPeopleViewer, type LeadRuleKind } from "@/lib/api";
-import { describeRule } from "@/lib/leadRules";
+import { describeRule, ruleAfterYes } from "@/lib/leadRules";
 
 export interface RuleOffer {
   kind: LeadRuleKind;
@@ -74,13 +75,16 @@ export function useNextTimeRule(offers: RuleOffer[], onResolved: () => void, cha
 
   // `went`: whether the step was carried out (an Approve through the chat
   // can come back still waiting); no rule is added when it wasn't.
+  // `chosen`: the offer picked as one of the card's choices, in place of
+  // the box's pick.
   async function withRule(
     approve: () => Promise<unknown>,
     went: () => Promise<boolean> | boolean = () => true,
+    chosen?: number,
   ): Promise<unknown> {
     const out = await approve();
-    const offer = shown && pick >= 0 ? offers[pick] : null;
-    if (offer && (await went())) {
+    const offer = await ruleAfterYes(offers, shown, chosen, pick, went);
+    if (offer) {
       addedRef.current = true;
       try {
         const lead = await addCompanyLeadRule(offer.kind, offer.value, "go");
@@ -160,5 +164,9 @@ export function useNextTimeRule(offers: RuleOffer[], onResolved: () => void, cha
     </div>
   ) : null;
 
-  return { box, done, withRule, resolved };
+  // The offers as the card's own choices ("…, and don't ask me next
+  // time"), in place of the box: each its index and its line.
+  const choices = shown && !added && !error && !closed ? offers.map((o, i) => ({ i, line: offerLine(o) })) : [];
+
+  return { box, done, withRule, resolved, choices };
 }

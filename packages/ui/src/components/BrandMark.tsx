@@ -1,4 +1,8 @@
-import { useId } from "react";
+"use client";
+
+import { useEffect, useId, useState } from "react";
+
+import { talkingMark, WORKING_LEVEL } from "@/lib/talkingMotion";
 
 type BrandMarkSize = "xs" | "sm" | "md" | "lg";
 
@@ -30,15 +34,43 @@ const SEATS: ReadonlyArray<readonly [number, number]> = [
   [15, 13.28],
 ];
 
+/** Seconds since the working motion started, about 30 times a second; null
+ *  while it should be still (off, or reduced motion). */
+function useTalkClock(on: boolean): number | null {
+  const [t, setT] = useState<number | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    // Reduced motion: no loop at all, the mark stays still.
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    let frame = 0;
+    let last = 0;
+    let start = 0;
+    const tick = (now: number) => {
+      frame = requestAnimationFrame(tick);
+      if (!start) start = now;
+      if (now - last < 33) return;
+      last = now;
+      setT((now - start) / 1000);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(frame);
+      // The next start begins from the still mark, not an old phase.
+      setT(null);
+    };
+  }, [on]);
+  return on ? t : null;
+}
+
 /**
  * The Council mark alone: the Executive in the middle, its nine specialists
  * seated on a ring around it. The ring breaks around each seat (a mask, so the
  * mark needs no tile behind it and works in any `currentColor`).
  *
- * `consulting` plays the Consult animation (globals.css): a line reaches from
- * the Executive to each specialist in turn and lights it up, then lets go.
- * Used while the Executive is working on a reply; with reduced motion it is
- * the still mark.
+ * `consulting` plays the talking motion (lib/talkingMotion.ts) at a steady
+ * level: the seats ripple out round the ring and the Executive in the middle
+ * beats. Used while the Executive is working on a reply; with reduced motion
+ * it is the still mark.
  */
 export function CouncilMark({
   className = "",
@@ -48,11 +80,13 @@ export function CouncilMark({
   consulting?: boolean;
 }) {
   const maskId = `council-ring-${useId()}`;
+  const t = useTalkClock(consulting);
+  const mark = t === null ? null : talkingMark(WORKING_LEVEL, t);
   return (
     <svg
       viewBox="0 0 48 48"
       fill="currentColor"
-      className={`${consulting ? "council-consult overflow-visible " : ""}${className}`}
+      className={`${consulting ? "overflow-visible " : ""}${className}`}
       aria-hidden
     >
       <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width="48" height="48">
@@ -68,40 +102,21 @@ export function CouncilMark({
         fill="none"
         stroke="currentColor"
         strokeWidth="2.2"
-        opacity="0.85"
+        opacity={mark ? mark.ring : 0.85}
         mask={`url(#${maskId})`}
       />
-      {consulting &&
-        SEATS.map(([x, y], i) => (
-          <line
-            key={`l${i}`}
-            className="council-spoke"
-            x1="24"
-            y1="24"
-            x2={x}
-            y2={y}
-            stroke="currentColor"
-            style={{ animationDelay: `${i * 0.12}s` }}
-          />
-        ))}
-      {SEATS.map(([x, y], i) => (
-        <circle
-          key={`s${i}`}
-          className={consulting ? "council-seat" : undefined}
-          cx={x}
-          cy={y}
-          r="2.9"
-          style={consulting ? { animationDelay: `${i * 0.12 + 0.2}s` } : undefined}
-        />
-      ))}
-      <circle className={consulting ? "council-core" : undefined} cx="24" cy="24" r="6" />
+      {SEATS.map(([x, y], i) => {
+        const s = mark?.seats[i] ?? { cx: x, cy: y, r: 2.9 };
+        return <circle key={`s${i}`} cx={s.cx} cy={s.cy} r={s.r} />;
+      })}
+      <circle cx="24" cy="24" r={mark ? mark.core : 6} />
     </svg>
   );
 }
 
 interface BrandMarkProps {
   size?: BrandMarkSize;
-  /** Play the Consult animation, while the Executive is working on a reply. */
+  /** Play the talking motion, while the Executive is working on a reply. */
   consulting?: boolean;
 }
 

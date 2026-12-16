@@ -436,6 +436,32 @@ def test_forget_by_email_is_held_then_applied(
     assert facts.render_facts_for_prompt() == ""
 
 
+def test_forget_about_words_by_email_is_held_then_applied(
+    monkeypatch: pytest.MonkeyPatch, gateway: AsyncMock,
+) -> None:
+    from openexecutive.memory import topics
+
+    monkeypatch.setattr(topics, "enabled", lambda: True)
+    me = 1  # the principal, the fixture's only person
+    facts.record_fact(subject="Storage keypad", statement="Backup keypad code is 4417.", source_quote="q",
+                      private_to_person_id=me)
+    topics.save_update(me, title="Storage room", kind="errand",
+                       known=[{"text": "Keypad backup code: 4417", "at": "2026-01-01T00:00:00+00:00"},
+                              {"text": "Shelves along the back wall", "at": "2026-01-01T00:00:00+00:00"}])
+    _email_turn(monkeypatch, said="Forget my keypad code 4417, it changed.")
+    out = json.loads(asyncio.run(fact_tools.handle_forget_fact({
+        "about": "4417", "rationale": "The principal said to forget it.",
+        "source_quote": "Forget my keypad code 4417",
+    })))
+    assert out["status"] == "awaiting_confirmation"
+    token = _token_from(_sent(gateway)[0])
+    current_session.set(None)
+    assert _answer(_reply(token, "yes, confirm")) is True
+    kept = [line["text"] for page in topics.list_pages(me) for line in page["known"]]
+    assert kept == ["Shelves along the back wall"]
+    assert "4417" not in facts.render_facts_for_prompt(reader=me)
+
+
 def test_a_profile_edit_by_email_is_previewed_held_then_applied(
     monkeypatch: pytest.MonkeyPatch, gateway: AsyncMock, tmp_path: Path,
 ) -> None:
@@ -755,7 +781,6 @@ def test_the_poller_marks_the_session_with_the_sender_and_authentication(
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile",
               return_value=SimpleNamespace(is_empty=lambda: True)),
         patch("openexecutive.knowledge.retriever.retrieve", new=lambda **_k: ""),
-        patch("openexecutive.memory.episodic.format_for_prompt", new=lambda: ""),
         patch.object(poller, "get_settings",
                      return_value=SimpleNamespace(exec_email_address=EXEC, email_poll_interval_seconds=60)),
         patch("openexecutive.config.get_settings",
@@ -795,7 +820,6 @@ def test_a_failed_principal_lookup_leaves_the_email_turn_unauthenticated_not_los
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile",
               return_value=SimpleNamespace(is_empty=lambda: True)),
         patch("openexecutive.knowledge.retriever.retrieve", new=lambda **_k: ""),
-        patch("openexecutive.memory.episodic.format_for_prompt", new=lambda: ""),
         patch.object(poller, "get_settings",
                      return_value=SimpleNamespace(exec_email_address=EXEC, email_poll_interval_seconds=60)),
     ):

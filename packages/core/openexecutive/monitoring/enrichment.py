@@ -3,16 +3,16 @@
 Every source — stock move, RSS entry, vendor incident, standing-query hit —
 arrives as a raw event with no notion of *why it matters to this company*.
 This module scores a freshly-captured Signal against the company profile and
-active initiatives and produces a one-line "why this matters", which the
+produces a one-line "why this matters", which the
 pipeline threads into the alert body (so triage and the principal see it) and
 optionally uses to gate low-relevance noise.
 
 Design:
 
   - Company context is loaded ONCE per scan (``build_company_context``) and
-    threaded into each ``enrich_signal`` call — the same two inputs the
-    research scheduler's fingerprint reads (profile prompt block + active
-    initiatives), so enrichment and research agree on "what the company is".
+    threaded into each ``enrich_signal`` call — the same input the
+    research scheduler's fingerprint reads (the profile prompt block), so
+    enrichment and research agree on "what the company is".
   - ``enrich_signal`` makes ONE cheap LLM call with NO web_search (it scores
     what was already captured), via the same ``BaseAgent.analyze_with_tools``
     path everything else uses — so an OpenRouter Council override is honoured.
@@ -22,7 +22,6 @@ Design:
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -44,7 +43,6 @@ class SignalEnrichment(BaseModel):
 
     relevance_score: float = Field(ge=0.0, le=1.0)
     why_it_matters: str
-    matched_initiative: str = ""
     # The person's notes on the watch say to skip a change like this one
     # ("that's our own repo"): recorded, never told (monitoring.steer).
     skip: bool = False
@@ -56,16 +54,14 @@ _ENRICH_SYSTEM_PROMPT = (
     "the principal should care, in one line, by calling emit_relevance EXACTLY "
     "ONCE.\n\n"
     "- relevance_score: 0.0 (irrelevant noise) to 1.0 (directly material to a "
-    "current initiative or core risk). When the notes on this watch (inside "
+    "the company's business or a core risk). When the notes on this watch (inside "
     "<watch_notes>) say what the principal wants to hear about, they set the "
     "score: a change that matches what they asked for scores 0.8 or more, "
-    "whether or not it touches an initiative, and one they did not ask for "
-    "scores low. The initiatives decide only when the notes don't say.\n"
+    "and one they did not ask for scores low. The company context decides "
+    "only when the notes don't say.\n"
     "- why_it_matters: ONE sentence, concrete and company-specific. Name the "
-    "initiative or risk it touches, or what the principal asked the watch to "
-    "look for. Avoid generic filler like 'this could be important'.\n"
-    "- matched_initiative: the active initiative title it most relates to, or "
-    "empty string if none.\n\n"
+    "part of the business or risk it touches, or what the principal asked the "
+    "watch to look for. Avoid generic filler like 'this could be important'.\n\n"
     "- skip: true ONLY when the principal's notes on this watch (inside "
     "<watch_notes>) say to skip a change like this one, e.g. it is about "
     "their own company or product, or a kind of change they said not to tell "
@@ -93,13 +89,7 @@ EMIT_RELEVANCE_TOOL: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "One concrete, company-specific sentence. Name the "
-                    "initiative or risk it touches."
-                ),
-            },
-            "matched_initiative": {
-                "type": "string",
-                "description": (
-                    "Active initiative title it most relates to, or empty."
+                    "part of the business or risk it touches."
                 ),
             },
             "skip": {
@@ -130,12 +120,12 @@ class _EnrichmentAgent(BaseAgent):
         return _ENRICH_SYSTEM_PROMPT
 
 
-def build_company_context(db_path: Path | None = None) -> str:
+def build_company_context() -> str:
     """Compact company context for enrichment prompts.
 
-    Reuses the exact two inputs the research scheduler fingerprints — the
-    profile prompt block and active initiative titles+statuses — so a single
-    "what is this company" definition drives both research and enrichment.
+    Reuses the input the research scheduler fingerprints — the profile
+    prompt block — so a single "what is this company" definition drives
+    both research and enrichment.
     Returns ``""`` on any failure (enrichment then runs context-light rather
     than not at all).
     """
@@ -147,19 +137,6 @@ def build_company_context(db_path: Path | None = None) -> str:
         parts.append(load_or_create_profile().to_prompt_block())
     except Exception:
         logger.exception("enrichment: profile load failed")
-
-    try:
-        from openexecutive.memory.episodic import DB_PATH, get_active_initiatives
-
-        initiatives = get_active_initiatives(db_path=db_path or DB_PATH)
-        if initiatives:
-            parts.append("\nACTIVE INITIATIVES:")
-            for i in initiatives:
-                title = getattr(i, "title", "") or ""
-                status = getattr(i, "status", "") or ""
-                parts.append(f"- {title} ({status})")
-    except Exception:
-        logger.exception("enrichment: initiatives load failed")
 
     return "\n".join(parts).strip()
 
@@ -228,7 +205,10 @@ def _extract_enrichment(message: Any, slug: str) -> SignalEnrichment | None:
             continue
         block_input = getattr(block, "input", None) or {}
         try:
-            return SignalEnrichment(**block_input)
+            # Only the fields it has: a key the tool doesn't ask for (an
+            # older reply's matched_initiative) is dropped, not an error.
+            known = {k: v for k, v in dict(block_input).items() if k in SignalEnrichment.model_fields}
+            return SignalEnrichment(**known)
         except Exception:
             logger.warning(
                 "enrichment: malformed emit_relevance for %r: %r",

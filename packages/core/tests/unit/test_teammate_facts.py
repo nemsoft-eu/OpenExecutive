@@ -316,35 +316,26 @@ def test_proposals_still_waiting_are_put_in_force(roster: SimpleNamespace) -> No
         datetime.now(UTC) - timedelta(minutes=1))
     assert live.approved_at is None and not live.principal_owned
     assert facts.get_fact(mine.id).status == "superseded"  # type: ignore[union-attr]
-    # A decision copied in from mail still waits for the principal.
-    assert facts.get_fact(copied).status == "proposed"  # type: ignore[union-attr]
+    # A decision copied in from mail is set aside: nothing waits for an OK.
+    set_aside = facts.get_fact(copied)
+    assert set_aside is not None and set_aside.status == "declined" and set_aside.retired_reason
     with sqlite3.connect(str(roster.db)) as conn:
         assert conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='fact_approval_rules'"
         ).fetchone() is None
 
 
-def test_approving_a_copied_decision_makes_it_the_principals(roster: SimpleNamespace) -> None:
+def test_a_copied_decision_still_waiting_is_set_aside(roster: SimpleNamespace) -> None:
+    """Nothing waits for the principal's OK: a decision copied in from mail
+    before this change is set aside on the next open, and never renders."""
     with sqlite3.connect(str(roster.db)) as conn:
         facts.ensure_ready(roster.db)
         copied = _waiting(conn, subject="Hire", subject_key="decision 1", statement="We hire in Q1.",
                           decision=1, source_channel="decisions:email")
-    approved = facts.approve_fact(copied)
-    assert approved is not None
-    fact, _ = approved
-    assert fact.status == "active" and fact.approved_at and fact.principal_owned
-    assert facts.approve_fact(copied) is None  # only once
-
-
-def test_declining_a_copied_decision_drops_it(roster: SimpleNamespace) -> None:
-    with sqlite3.connect(str(roster.db)) as conn:
-        facts.ensure_ready(roster.db)
-        copied = _waiting(conn, subject="Hire", subject_key="decision 1", statement="We hire in Q1.",
-                          decision=1, source_channel="decisions:email")
-    declined = facts.decline_fact(copied, reason="never said that")
-    assert declined is not None and declined.status == "declined"
-    assert facts.approve_fact(copied) is None and facts.render_facts_for_prompt() == ""
-    assert facts.decline_fact(copied) is None
+    fact = facts.get_fact(copied)
+    assert fact is not None and fact.status == "declined" and fact.retired_at
+    assert facts.render_facts_for_prompt() == ""
+    assert not [f for f in facts.list_facts(include_inactive=True) if f.status == "proposed"]
 
 
 # --------------------------------------------------------------------------- #

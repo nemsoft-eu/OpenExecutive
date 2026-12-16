@@ -247,7 +247,6 @@ def _make_triage_runner(
                         event,
                         recent_alerts=ctx.get("recent_alerts", []) or [],
                         mute_patterns=ctx.get("muted_topics", []) or [],
-                        active_initiatives=ctx.get("active_initiatives", []) or [],
                     )
                     decision_dict = decision.model_dump(mode="json")
                     scores = await judge_triage(scenario, decision_dict)

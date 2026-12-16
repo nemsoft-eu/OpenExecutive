@@ -154,6 +154,12 @@ def _mentioned(text: object, said: str | None) -> bool:
     return hits >= min(2, len(words))
 
 
+def mentioned(text: object, said: str | None) -> bool:
+    """Whether the delivered brief ``said`` mentions ``text``, in its own
+    words (see :func:`_mentioned`)."""
+    return _mentioned(text, said)
+
+
 def item_states(
     today_data: dict[str, Any],
     rendered: str | None = None,
@@ -244,6 +250,12 @@ def record(kind: str, states: dict[str, str], person_id: int | None = None) -> N
         ))
     except Exception:
         logger.exception("brief_items: record failed for %s", kind)
+        return
+    from openexecutive.briefing import brief_requests
+
+    # The raised lines in force for it stay counted in the brief's
+    # fingerprint even once taken back (brief_requests.in_force_key).
+    brief_requests.mark_seen(states)
 
 
 def unchanged(key: str | None, state: str, told_items: dict[str, str] | None) -> bool:
@@ -392,6 +404,7 @@ __all__ = [
     "goal_key",
     "goal_state",
     "item_states",
+    "mentioned",
     "person_key",
     "person_state",
     "record",

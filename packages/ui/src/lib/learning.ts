@@ -1,54 +1,6 @@
-// The Learning screen's numbers and lists, from what GET /memories/reflection
+// The Learning screen's lists, from what GET /memories/reflection
 // already returns (memory/lessons, memory/replay). Pure, so
 // scripts/learning.test.mjs runs it.
-
-export interface LearningStats {
-  /** Lessons still in use. */
-  lessons: number;
-  /** How many times a live lesson was used in a chat (a chat two lessons
-   * reached counts twice, so it isn't called a count of chats). */
-  uses: number;
-  /** Misses the nightly recheck says it now gets right. */
-  nowRight: number;
-  /** Replies a live lesson reached that were then graded fine, each once
-   * however many lessons reached it (the API's `went_right`). */
-  wentRight: number;
-}
-
-/** The card's third number: what the nightly recheck now gets right, or,
- * while it has nothing to show (the recheck is off or hasn't closed one
- * yet), the replies that went right with a lesson in them. Null when both
- * are 0: a 0 under "now get right" reads as getting nothing right, so the
- * card shows only the numbers it has. */
-export function thirdStat(stats: LearningStats): { value: number; kind: "now_right" | "went_right" } | null {
-  if (stats.nowRight > 0) return { value: stats.nowRight, kind: "now_right" };
-  // Not while no lesson is in use (all of them just stopped, say): the
-  // count comes from the server and would outlive them until it reloads.
-  if (stats.wentRight > 0 && stats.lessons > 0) return { value: stats.wentRight, kind: "went_right" };
-  return null;
-}
-
-/** The numbers on the Learning screen's card. Only what went right is
- * counted: what fell short feeds the lessons and the nightly recheck, and
- * isn't shown. */
-export function learningStats(
-  lessons: { retired_at: string | null; shown: number }[],
-  misses: { replay_state: string }[],
-  wentRight = 0,
-): LearningStats {
-  const live = lessons.filter((l) => l.retired_at === null);
-  return {
-    lessons: live.length,
-    uses: live.reduce((n, l) => n + l.shown, 0),
-    nowRight: nowRight(misses).length,
-    wentRight,
-  };
-}
-
-/** The misses whose last nightly replay went right: the "Now gets right" list. */
-export function nowRight<T extends { replay_state: string }>(misses: T[]): T[] {
-  return misses.filter((m) => m.replay_state === "closed");
-}
 
 /** Live lessons whose chats so far went worse more often than fine. The
  * review retires one on its own once it has reached enough chats; these are

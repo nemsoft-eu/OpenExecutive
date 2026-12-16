@@ -242,3 +242,23 @@ def test_shutdown_is_bounded_even_if_the_socket_refuses_to_die(
     )
     assert "error" not in box, f"lifespan raised: {box.get('error')!r}"
     assert box["status"] == 200
+
+
+@pytest.mark.parametrize(("flag", "warmed"), [("true", 1), ("false", 0)])
+def test_startup_loads_the_own_words_list_unless_turned_off(
+    monkeypatch: pytest.MonkeyPatch, flag: str, warmed: int
+) -> None:
+    """The outside-content check's own-words list is loaded at startup, so the
+    first chat turn that reads a document doesn't wait on it."""
+    from openexecutive.orchestrator import own_words
+
+    calls: list[int] = []
+
+    async def warm() -> None:
+        calls.append(1)
+
+    monkeypatch.setattr(own_words, "warm", warm)
+    monkeypatch.setenv("OWN_WORDS_WARM_AT_START", flag)
+    with TestClient(create_app()):
+        pass
+    assert len(calls) == warmed

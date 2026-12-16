@@ -81,7 +81,9 @@ TRIAGE_TOOL: dict[str, Any] = {
                 "description": (
                     "The yes button's words: suggested_action in 2-5 words, a verb "
                     "first, naming who or what (\"Reply to Dana\", \"Book the Leo call\", "
-                    "\"Check Stripe's pricing\"). Empty when suggested_action is empty."
+                    "\"Check Stripe's pricing\"), in everyday words: spell out an "
+                    "abbreviation (\"Check Stripe's terms\", not \"Verify Stripe SSA\"). "
+                    "Empty when suggested_action is empty."
                 ),
             },
             "topic_tags": {
@@ -172,18 +174,6 @@ def _format_mutes(patterns: list[str]) -> str:
     return "\n".join(f"- {p}" for p in patterns)
 
 
-def _format_initiatives(initiatives: list[Any]) -> str:
-    if not initiatives:
-        return "(none)"
-    lines = []
-    for i in initiatives:
-        title = getattr(i, "title", None) or (i.get("title") if isinstance(i, dict) else "")
-        status = getattr(i, "status", None) or (i.get("status") if isinstance(i, dict) else "")
-        summary = getattr(i, "summary", None) or (i.get("summary") if isinstance(i, dict) else "")
-        lines.append(f"- {title} [{status}]: {summary}")
-    return "\n".join(lines)
-
-
 class TriageAgent(BaseAgent):
     name = "triage"
     domain = "triage"
@@ -208,13 +198,11 @@ class TriageAgent(BaseAgent):
         event: AlertEvent,
         recent: list[dict],
         mute_patterns: list[str],
-        initiatives: list[Any],
     ) -> str:
         return (
             f"<event>\n{_format_event_block(event)}\n</event>\n\n"
             f"<recent_alerts>\n{_format_recent_alerts(recent)}\n</recent_alerts>\n\n"
-            f"<muted_topics>\n{_format_mutes(mute_patterns)}\n</muted_topics>\n\n"
-            f"<active_initiatives>\n{_format_initiatives(initiatives)}\n</active_initiatives>"
+            f"<muted_topics>\n{_format_mutes(mute_patterns)}\n</muted_topics>"
         )
 
     async def triage(
@@ -223,7 +211,6 @@ class TriageAgent(BaseAgent):
         *,
         recent_alerts: list[dict] | None = None,
         mute_patterns: list[str] | None = None,
-        active_initiatives: list[Any] | None = None,
         client: anthropic.AsyncAnthropic | None = None,
     ) -> TriageDecision:
         """Run triage and return a structured decision. Never raises. When
@@ -241,7 +228,6 @@ class TriageAgent(BaseAgent):
             event,
             recent_alerts or [],
             mute_patterns or [],
-            active_initiatives or [],
         )
 
         # Both code paths use the same Anthropic-shape kwargs; ``client``

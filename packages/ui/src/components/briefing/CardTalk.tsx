@@ -471,9 +471,11 @@ export default function CardTalk({
     ) : null;
 
   const optionButtons = (where: string) =>
-    options.length > 0 && onPick && !going ? (
+    options.length > 0 && onPick && (!going || where === "card") ? (
       <div className="mt-3 flex flex-col gap-2" role="group" aria-label="Options">
-        {options.map((o, i) => (
+        {/* While an answer goes, only the no stays: the card's side Skip
+            is hidden for it (ProposalCard's noInChoices). */}
+        {!going && options.map((o, i) => (
           <button
             key={`${where}-${i}-${o.label}`}
             type="button"
@@ -489,6 +491,23 @@ export default function CardTalk({
             )}
           </button>
         ))}
+        {/* The no-choice last, saying what not doing it means ("Don't
+            reply to Dana"), on the card: the panel has its own below. */}
+        {where === "card" && onSkip && options.some((o) => o.action === "approve") && (
+          <button
+            type="button"
+            // As the side Skip it replaces: never stuck behind a running answer.
+            disabled={disabled}
+            onClick={onSkip.onSelect}
+            className={buttonClass(
+              "ghost",
+              "md",
+              "h-auto min-h-11 w-full justify-start whitespace-normal border border-line py-2 text-left",
+            )}
+          >
+            {onSkip.label}
+          </button>
+        )}
       </div>
     ) : null;
 

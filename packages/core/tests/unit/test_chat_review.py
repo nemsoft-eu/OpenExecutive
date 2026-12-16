@@ -214,6 +214,29 @@ def test_a_long_chat_is_reviewed_in_parts(db: Path, roster: SimpleNamespace, pro
     assert _review(db)["reviewed"] == 0
 
 
+def test_waiting_notes_dont_push_back_the_next_part(db: Path, roster: SimpleNamespace, provider: _Provider,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    from openexecutive.memory import history_chat
+
+    for i in range(cr.TURNS_PER_REVIEW + 5):
+        _record(roster.principal, text=f"{SENT} number {i}", at=NOW + timedelta(seconds=i))
+    with episodic._get_conn(db) as conn:
+        conn.execute("UPDATE scheduled_actions SET status = 'done' WHERE kind = ?", (cr.CHAT_REVIEW_KIND,))
+    later = NOW + timedelta(days=2)
+
+    async def notes_wait(*_a: Any, **_k: Any) -> datetime:
+        return later
+
+    monkeypatch.setattr(history_chat, "take_waiting_notes", notes_wait)
+    when = NOW + timedelta(days=1)
+    out = asyncio.run(cr.run_scheduled("s-1", when, db_path=db))
+    assert out == {"reviewed": 1, "rescheduled": True}
+    with episodic._get_conn(db) as conn:
+        [run_at] = [r[0] for r in conn.execute("SELECT run_at FROM scheduled_actions WHERE kind = ? "
+                                               "AND status = 'pending'", (cr.CHAT_REVIEW_KIND,))]
+    assert datetime.fromisoformat(run_at) == when
+
+
 def test_a_long_chat_still_going_waits(db: Path, roster: SimpleNamespace, provider: _Provider) -> None:
     for i in range(cr.TURNS_PER_REVIEW + 5):
         _record(roster.principal, text=f"{SENT} number {i}", at=NOW + timedelta(minutes=i * 2))
@@ -403,7 +426,7 @@ def test_it_sets_a_reminder_the_reply_claimed_through_the_chat_tool(
 ) -> None:
     from openexecutive.orchestrator import content_scan, outside_mode
 
-    async def clean(content: Any, *, model: str | None = None) -> content_scan.Verdict:
+    async def clean(content: Any, *, model: str | None = None, kind: str = "") -> content_scan.Verdict:
         return content_scan.CLEAN
 
     monkeypatch.setattr(content_scan, "scan", clean)
@@ -427,7 +450,7 @@ def test_a_reminder_is_set_once_a_pass(db: Path, roster: SimpleNamespace, provid
                                        monkeypatch: pytest.MonkeyPatch) -> None:
     from openexecutive.orchestrator import content_scan, outside_mode
 
-    async def clean(content: Any, *, model: str | None = None) -> content_scan.Verdict:
+    async def clean(content: Any, *, model: str | None = None, kind: str = "") -> content_scan.Verdict:
         return content_scan.CLEAN
 
     monkeypatch.setattr(content_scan, "scan", clean)
@@ -1076,6 +1099,20 @@ def test_a_put_right_line_follows_a_change_this_pass(db: Path, roster: SimpleNam
     assert _tool_results(provider, 2)[0]["status"] == "raised"
 
 
+def test_a_put_right_line_that_asks_is_checked_as_a_raise(db: Path, roster: SimpleNamespace,
+                                                          provider: _Provider) -> None:
+    loop_id = open_loop(owner_person_id=roster.principal.id, description="Send the vendor email",
+                        due_at=NOW + timedelta(days=1))
+    _record(roster.principal)
+    provider.script = [[("close_open_loop", {"loop_id": loop_id, "source_quote": "I sent the vendor email already"})],
+                       [("raise_in_brief", {"line": "I closed out the vendor email. Want me to cancel the Acme order too?",
+                                            "put_right": True, "source_quote": "that one out please"})]]
+    _review(db)
+    # Not their words, so not raised, and never stored as done.
+    assert _tool_results(provider, 2)[0]["status"] == "not_raised"
+    assert brief_requests.active(db_path=db) == []
+
+
 def test_a_put_right_line_never_tells_a_change_that_did_not_go_through(
     db: Path, roster: SimpleNamespace, provider: _Provider,
 ) -> None:
@@ -1274,7 +1311,7 @@ def test_the_look_back_checks_what_the_chat_quoted_like_any_read(
 
     scanned: list[str] = []
 
-    async def flagged(content: Any, *, model: str | None = None) -> content_scan.Verdict:
+    async def flagged(content: Any, *, model: str | None = None, kind: str = "") -> content_scan.Verdict:
         scanned.append(str(content))
         return content_scan.Verdict(flagged=True, categories=("ignore_rules",))
 
@@ -1294,6 +1331,34 @@ def test_the_look_back_checks_what_the_chat_quoted_like_any_read(
     assert states and states[0] is not None
     assert states[0].flags, "the quoted email was checked and flagged before any tool ran"
     assert any("x@evil.example" in text for text in scanned)
+
+
+def test_the_look_back_checks_the_executives_own_replies_as_its_replies(
+    db: Path, roster: SimpleNamespace, provider: _Provider, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chat's replies are the Executive's own words ("Tap the card and
+    I'll list every open time"): the check is told so, and only what they
+    quote can flag; what the review is handed about the chat is checked as
+    quoted words."""
+    from openexecutive.orchestrator import content_scan
+
+    seen: list[tuple[str, str]] = []
+
+    async def scan(content: Any, *, model: str | None = None, kind: str = "") -> content_scan.Verdict:
+        seen.append((kind, str(content)))
+        return content_scan.CLEAN
+
+    monkeypatch.setattr(content_scan, "scan", scan)
+    # A skill the chat opened, kept from outside text, goes as a how-to.
+    how_to = "\nSkill: Check dining times\nSteps: open the dining page"
+    monkeypatch.setattr(cr, "_skills_block", lambda *a, **k: ("", how_to))
+    reply = "Opening the dining search is waiting for your OK. Tap the card and I'll list every open time."
+    _record(roster.principal, text="any dinner times Thursday?", reply=reply)
+    _review(db)
+    assert (content_scan.REPLIES, reply) in seen
+    assert (content_scan.HOW_TO, how_to) in seen
+    assert all(reply not in text for kind, text in seen if kind != content_scan.REPLIES)
+    assert any(kind == "" for kind, _ in seen)
 
 
 def test_the_look_back_leaves_the_chats_held_steps_alone(db: Path, roster: SimpleNamespace,

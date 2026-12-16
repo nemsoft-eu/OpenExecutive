@@ -61,8 +61,14 @@ test("the skip waits behind Undo, ignores a mouse, and goes the card's own way",
   }
 });
 
-test("Skip is a full button in the same row as the first option", () => {
+test("every choice is a full-width row, the no-choice last and named for what it means", () => {
   const src = read("../src/components/briefing/StepTalk.tsx");
-  assert.match(src, /\{skipButton\("flex-1"\)\}\s*\{optionButton\(options\[0\], 0, "flex-\[2\]"\)\}/);
-  assert.match(src, /buttonClass\("secondary", "md", `min-h-11 \$\{width\}`\)/);
+  assert.match(src, /\{options\.map\(\(o, i\) => optionButton\(o, i\)\)\}\s*\{skipButton\(\)\}/);
+  assert.match(src, /noLabel = "Skip"/);
+  assert.match(src, /\{running === SKIP \? "Skipping…" : noLabel\}/);
+  for (const card of ["LeadTrainingCard.tsx", "HeldActionCard.tsx"]) {
+    const c = read(`../src/components/briefing/${card}`);
+    assert.match(c, /noLabel=\{noLine\}/);
+    assert.match(c, /and don't ask me next time/);
+  }
 });

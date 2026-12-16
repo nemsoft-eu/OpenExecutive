@@ -293,7 +293,10 @@ def _user_content_to_openai(
     A base64 PDF ``document`` block becomes an OpenAI ``file`` part (see
     ``_file_part``) and forces the typed-array form, text and files in their
     original order. Whether the model may receive one at all is decided
-    earlier, by ``feature_gate`` (``supports_pdf_input``).
+    earlier, by ``feature_gate`` (``supports_pdf_input``). A base64 ``image``
+    block (a photo or screenshot the person sent) becomes an ``image_url``
+    part the same way; the provider swaps it for a note first when the
+    model can't see pictures (``registry.sees_images``).
     """
     if isinstance(content, str):
         return [{"role": "user", "content": content}]
@@ -307,8 +310,8 @@ def _user_content_to_openai(
     # carries text only, so they follow the tool messages in a user message.
     tool_pictures: list[dict[str, Any]] = []
     preserve_typed = typed_text or _any_block_has_cache_control(content)
-    # Text and PDF parts in their original order, used only when a PDF is
-    # present: a file part cannot ride in the flat-string form.
+    # Text, PDF and picture parts in their original order, used only when a
+    # PDF or picture is present: neither can ride in the flat-string form.
     ordered_parts: list[dict[str, Any]] = []
     has_file = False
 
@@ -329,6 +332,13 @@ def _user_content_to_openai(
             part = _file_part(block)
             if part is not None:
                 ordered_parts.append(part)
+                has_file = True
+        elif btype == "image":
+            # A picture the person sent. Dropping it here left the model
+            # with only "(Attached files: …)" and no picture to read.
+            pictures = _image_parts([block])
+            if pictures:
+                ordered_parts.extend(pictures)
                 has_file = True
         elif btype == "tool_result":
             tool_use_id = block.get("tool_use_id")
@@ -361,7 +371,7 @@ def _user_content_to_openai(
 
     msgs: list[dict[str, Any]] = []
     if has_file:
-        # A PDF forces the typed-array form. Text keeps its cache marker when
+        # A PDF or picture forces the typed-array form. Text keeps its cache marker when
         # the request carries one (the same projection as below).
         msgs.append({"role": "user", "content": ordered_parts})
     elif preserve_typed and text_blocks:

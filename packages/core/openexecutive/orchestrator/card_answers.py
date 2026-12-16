@@ -429,6 +429,31 @@ def _audit(event: str, alert: Any, person_id: int | None, **extra: Any) -> None:
     )
 
 
+def _card_says_it_learns(alert: Any, person: Any) -> bool:
+    """Whether ``alert`` is the Executive's In training card waiting on
+    ``person``, and says its Approve allows the kind from now on
+    (``channel_cards._learns_line``). Never raises."""
+    try:
+        from openexecutive.integrations import channel_cards
+        from openexecutive.memory.decision_ledger import (
+            decision_alert_external_id,
+            get_decision_instance,
+        )
+
+        external = str(alert.external_id or "")
+        if not external.startswith("decision:"):
+            return False
+        instance_id = int(external.split(":", 1)[1])
+        if decision_alert_external_id(instance_id) != external:
+            return False
+        instance = get_decision_instance(instance_id)
+        if instance is None or instance.approver_person_id != getattr(person, "id", None):
+            return False
+        return channel_cards._learns_line(instance, channel_cards._payload_of(instance)) is not None
+    except Exception:
+        return False
+
+
 def _signed_here() -> bool:
     """Whether this server ties a request to the person (signed sign-ins or
     local login): the rule the card's own tick has (decisions approve)."""
@@ -532,6 +557,11 @@ async def handle_answer_card(tool_input: dict[str, Any]) -> str:
                 "Doing it on its own next time needs signed sign-ins on this server. Do it "
                 "once, and say they can tick the card's box in the app."
             )
+        if reply == APPROVE and not allow and _signed_here() and _card_says_it_learns(alert, person):
+            # The owner's own In training card says its Approve lets it do
+            # this on its own from now on: a typed yes keeps that, as the
+            # card's button does (``channel_cards._learns_line``).
+            allow = True
         if reply == APPROVE:
             _mark_answered(session)
         return await _decision(alert, person, approve=reply == APPROVE, allow=allow)

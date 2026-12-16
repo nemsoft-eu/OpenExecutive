@@ -133,6 +133,9 @@ class Action:
     # It only makes more wait (a Waits rule), so nothing it does goes on
     # its own: the one gate runs it when asked (``take_the_lead.in_app``).
     holds_more: bool = False
+    # Its value is text the person keeps (a focus area's notes): up to this
+    # many characters, line breaks kept. 0 = a short value on one line.
+    long_value: int = 0
 
 
 @dataclass
@@ -188,7 +191,9 @@ def _rebuild() -> None:
             "(a delete or a share waits on Balanced; raising the level or adding a Goes rule "
             "takes their tap): if the result says waiting_for_approval, say it "
             "is waiting for their OK, "
-            "never that it is done. If it is refused, say why "
+            "never that it is done. When they asked for several things, make every call "
+            "in the same round: a tap carries out only its own card, so a step you hold "
+            "back until another is approved never happens. If it is refused, say why "
             "in their words; don't retry.\n" + "\n".join(lines)
         ),
         "input_schema": {
@@ -485,7 +490,15 @@ async def handle_do_in_app(tool_input: dict[str, Any]) -> str:
     item_id = _clean_value(tool_input.get("id"))
     if item_id == THIS and action.kind == "chat":
         item_id = str(getattr(session, "session_id", "") or "")
-    value = _clean_value(tool_input.get("value"))
+    if action.long_value:
+        value = str(tool_input.get("value") or "").strip()
+        if len(value) > action.long_value:
+            return _error(
+                f"That value is {len(value)} characters; {action.name} keeps up to {action.long_value}. "
+                "Shorten it and try again."
+            )
+    else:
+        value = _clean_value(tool_input.get("value"))
     if action.value and not value:
         return _error(f"{action.name} needs a value: {action.value}.")
     if not item_id and not kind.no_item:

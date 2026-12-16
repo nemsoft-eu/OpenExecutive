@@ -1575,7 +1575,6 @@ async def _run_executive(
     (``source``) is answered by mailing the turn's answer through the source,
     which this returns the outcome of."""
     from openexecutive.knowledge.retriever import chat_builtin_results, retrieve
-    from openexecutive.memory.episodic import format_for_prompt
     from openexecutive.onboarding.profile_builder import load_or_create_profile
     from openexecutive.orchestrator.executive import Executive
     from openexecutive.orchestrator.session import Session
@@ -1588,7 +1587,7 @@ async def _run_executive(
         session_kwargs["session_id"] = session_id
     # The channel tag is what tells the untrusted-content policy this is mail,
     # not the principal's web app: left empty, every stranger's body went
-    # through the decision extractor as the principal's own words
+    # through the memory passes as the principal's own words
     # (`content_trust.principal_speaking`).
     session = Session(**session_kwargs, origin_channel="email")
     # The email this turn answers is one it may read, reply in or quote,
@@ -1919,7 +1918,6 @@ async def _run_executive(
                 retrieved_context=await asyncio.to_thread(
                     retrieve, query=_retrieval_query(raw_email), n_builtin=chat_builtin_results()
                 ),
-                episodic_context=format_for_prompt(),
                 person_id=person_id,
                 co_present_person_ids=co_present_person_ids or None,
                 attachment_blocks=attachment_blocks or None,

@@ -26,16 +26,28 @@ which are short. Removing our words never hides an outside author's: they
 would have to copy one of our sentences exactly, and then that sentence is
 ours. The model still gets the whole result.
 
-Plain code, built once per process on first use (``warm``, in a thread);
-never raises.
+Building the list parses the whole package (seconds of CPU, more on a
+small shared machine), so it is done before anyone waits on it: the image
+build writes it to ``own_words.json`` beside this module (``python -m
+openexecutive.orchestrator.own_words``), the server loads that at startup
+(``warm``, in a thread), and a list whose source has changed since (a
+checkout, an edited file) is built again and kept for the next start. The
+first outside read after a restart used to build it inside the chat turn,
+and a question asked in a call waited the whole build for its answer.
+
+Plain code; never raises.
 """
 from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
+import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -45,7 +57,9 @@ logger = logging.getLogger(__name__)
 _PACKAGE = Path(__file__).resolve().parent.parent
 # Below the package: everything that builds what a tool returns. Not the
 # Executive's prompts (they never reach a tool result) or the eval suite.
-_SKIP_DIRS = frozenset({"prompts", "evals", "knowledge/builtin", "architecture", "migrations"})
+# Nor other people's code: ``openexecutive ingest-oer`` clones outside
+# repositories into knowledge/external, and their literals aren't ours.
+_SKIP_DIRS = frozenset({"prompts", "evals", "knowledge/builtin", "knowledge/external", "architecture", "migrations"})
 # The checks' own modules: their literals describe attacks (a classifier's
 # examples, a guard's refusal) and never reach a tool result as our words, so
 # taking them out of what is checked would only let content that copies one
@@ -87,25 +101,22 @@ def _skipped(path: Path) -> bool:
     return rel in _SKIP_FILES or any(rel == d or rel.startswith(d + "/") for d in _SKIP_DIRS)
 
 
-def _docstrings(tree: ast.AST) -> set[int]:
-    """The ids of the module's, classes' and functions' docstring nodes."""
-    out: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            body = getattr(node, "body", [])
-            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-                out.add(id(body[0].value))
-    return out
+_SCOPES = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _literals(source: str) -> set[str]:
     """Every string literal in ``source`` but docstrings, with each
-    f-string split at its values."""
+    f-string split at its values. One walk: it goes parents first, so a
+    docstring is known before its node is reached."""
     tree = ast.parse(source)
-    docs = _docstrings(tree)
+    docs: set[int] = set()
     out: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.JoinedStr):
+        if isinstance(node, _SCOPES):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                docs.add(id(body[0].value))
+        elif isinstance(node, ast.JoinedStr):
             out.update(v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
             out.add(node.value)
@@ -152,21 +163,114 @@ _RETRY_S = 600.0
 _failed_at: float | None = None
 
 
-def _build() -> dict[str, tuple[str, ...]]:
-    """Every piece, keyed by its first characters, longest first. Raises
-    when the package's source can't be listed."""
-    pieces: set[str] = set()
+# The built list, kept beside this module (the image build writes it). Not
+# in a shared temp folder: anyone who could write the list there could add
+# their own sentences to what the check never reads.
+_SAVED_NAME = "own_words.json"
+# Changes when what a build makes does: a list saved by another rule is
+# built again.
+# The code that makes the list is part of it: this module as it was
+# imported, so a process that imported an older rule never saves its list
+# under the new source's fingerprint.
+try:
+    _RULE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+except OSError:  # pragma: no cover - the module was just imported from it
+    _RULE = "unknown"
+_SAVED_FORMAT = f"3:{MIN_CHARS}:{MIN_WORDS}:{_KEY}:{_RULE}"
+
+
+def _saved_paths() -> tuple[Path, ...]:
+    return (Path(__file__).resolve().with_name(_SAVED_NAME),)
+
+
+def _sources() -> list[tuple[Path, bytes]]:
+    """The package's own source the list is made from, in a fixed order.
+    Raises when it can't be listed."""
+    out: list[tuple[Path, bytes]] = []
     for path in sorted(_PACKAGE.rglob("*.py")):
         if _skipped(path):
             continue
         try:
-            literals = _literals(path.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError, ValueError):
+            out.append((path, path.read_bytes()))
+        except OSError:
+            logger.warning("own_words: couldn't read %s", path, exc_info=True)
+    return out
+
+
+def _fingerprint(sources: list[tuple[Path, bytes]]) -> str:
+    """What the list was built from: the rule, and every file's path and
+    bytes. Reading and hashing them is a few hundredths of a second."""
+    digest = hashlib.sha256(_SAVED_FORMAT.encode())
+    for path, data in sources:
+        digest.update(path.relative_to(_PACKAGE).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def _load(fingerprint: str) -> set[str] | None:
+    """A saved list built from this very source, or None."""
+    for path in _saved_paths():
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - any unreadable list is built again
+            continue
+        if not isinstance(saved, dict) or saved.get("fingerprint") != fingerprint:
+            continue
+        pieces = saved.get("pieces")
+        if isinstance(pieces, list):
+            # Only what the rule would keep: a saved piece that reads like an
+            # attack, or is too short to be a sentence, stays checked.
+            return {
+                p for p in pieces
+                if isinstance(p, str) and len(p) >= MIN_CHARS and not _kept_in(p) and len(_WORD.findall(p)) >= MIN_WORDS
+            }
+    return None
+
+
+def _save(fingerprint: str, pieces: set[str]) -> Path | None:
+    """Keep the list for the next start, beside this module. Written whole
+    or not at all; where the package can't be written to, the list is kept
+    in memory only."""
+    body = json.dumps({"fingerprint": fingerprint, "pieces": sorted(pieces)}, ensure_ascii=False)
+    for path in _saved_paths():
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(body, encoding="utf-8")
+            os.replace(tmp, path)
+            return path
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+    return None
+
+
+def _pieces(sources: list[tuple[Path, bytes]]) -> set[str]:
+    """Every piece of our own words in ``sources``: the slow part."""
+    pieces: set[str] = set()
+    for path, data in sources:
+        try:
+            literals = _literals(data.decode("utf-8"))
+        except (SyntaxError, ValueError):
             logger.warning("own_words: couldn't read %s", path, exc_info=True)
             continue
         for literal in literals:
             for sentence in _sentences(literal):
                 pieces.update(_forms(sentence))
+    return pieces
+
+
+def _build() -> dict[str, tuple[str, ...]]:
+    """Every piece, keyed by its first characters, longest first: the saved
+    list when it was built from this source, else built now and saved.
+    Raises when the package's source can't be listed."""
+    sources = _sources()
+    fingerprint = _fingerprint(sources)
+    pieces = _load(fingerprint)
+    if pieces is None:
+        started = time.monotonic()
+        pieces = _pieces(sources)
+        logger.info("own_words: built the list in %.1fs (%d pieces)", time.monotonic() - started, len(pieces))
+        _save(fingerprint, pieces)
     index: dict[str, list[str]] = {}
     for piece in pieces:
         index.setdefault(piece[:_KEY], []).append(piece)
@@ -194,9 +298,9 @@ def _index() -> dict[str, tuple[str, ...]]:
 
 
 async def warm() -> None:
-    """Build the list off the event loop (it parses the package's source,
-    a few seconds once per process), so the first check never stalls the
-    server. Concurrent callers share the one build (``_index``)."""
+    """Load or build the list off the event loop, so the first check never
+    stalls the server. The server calls it at startup; the check calls it
+    too, and concurrent callers share the one build (``_index``)."""
     if _built is None and (_failed_at is None or time.monotonic() - _failed_at >= _RETRY_S):
         await asyncio.to_thread(_index)
 
@@ -232,3 +336,20 @@ def without_own_words(text: str) -> str:
         return text
     kept.append(text[start:])
     return "".join(kept)
+
+
+def main() -> int:
+    """Build the list and save it beside this module (the image build)."""
+    sources = _sources()
+    fingerprint = _fingerprint(sources)
+    pieces = _pieces(sources)
+    saved = _save(fingerprint, pieces)
+    if saved is None:
+        print("own_words: couldn't save the list", file=sys.stderr)
+        return 1
+    print(f"own_words: {len(pieces)} pieces saved to {saved}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

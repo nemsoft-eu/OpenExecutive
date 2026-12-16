@@ -6,9 +6,9 @@ Assessment") accumulated as 5-10 near-duplicate rows under variant titles.
 This module asks a routing-model pass to cluster the surviving duplicates and
 optionally merges each cluster down to a single canonical row.
 
-Designed as a one-off CLI operation, not an ongoing background task: future
-duplicates are prevented at write time by the existing-initiatives block
-appended to the extraction prompt in `episodic.extract_and_store`.
+Designed as a one-off CLI operation, not an ongoing background task. Nothing
+writes new initiatives from chat any more (topic pages, ``memory.topics``,
+keep what a person works on), so the rows only shrink from here.
 """
 from __future__ import annotations
 
@@ -161,9 +161,9 @@ def apply_clusters(
     Title is rewritten to the canonical title. Summary is the most-recent
     non-empty summary across cluster members. The other rows are deleted.
 
-    Acquires an IMMEDIATE write lock so a concurrent background extraction
-    pass (extract_and_store) cannot interleave with the merge — without
-    this an extraction write between our SELECT and UPDATE/DELETE could be
+    Acquires an IMMEDIATE write lock so a concurrent edit (the Memory
+    screens' PATCH or DELETE) cannot interleave with the merge — without
+    this a write between our SELECT and UPDATE/DELETE could be
     silently lost. The whole merge runs in one transaction.
     """
     now = datetime.now(UTC).isoformat()

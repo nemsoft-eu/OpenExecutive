@@ -63,6 +63,14 @@ class MorningBriefInput(BaseModel):
             "delivered one (bypasses the one-line 'nothing new' suppression)."
         ),
     )
+    week_ahead: bool = Field(
+        default=False,
+        description=(
+            "Write the Monday week-ahead brief of weekly summaries "
+            "(briefing.summary_rhythm): the whole week's calendar and what is "
+            "due this week, never the one-line 'nothing new'."
+        ),
+    )
 
 
 BRIEF_KIND = "principal_brief_morning"
@@ -298,7 +306,17 @@ class MorningBriefWorkflow(Workflow):
             # active projects, each with a free slot when a calendar can be
             # read (one short call). Never raises; without a calendar there
             # are no slots and no calendar block.
-            top_three, calendar = await build_top_three(today_data["due_soon"], include_own=private_ok)
+            # Their own project pages come in only when the brief is theirs
+            # alone (a delivery to them, or their own private chat).
+            pages_of: int | None = None
+            if private_ok:
+                from openexecutive.people.registry import get_principal
+
+                principal = get_principal()
+                pages_of = principal.id if principal else None
+            top_three, calendar = await build_top_three(
+                today_data["due_soon"], include_own=private_ok, reader=pages_of
+            )
             if top_three:
                 today_data["top_three"] = top_three
             if calendar is not None:
@@ -316,6 +334,28 @@ class MorningBriefWorkflow(Workflow):
         events = None
         if own_private_ok and not top_three_calendar:
             events = await refresh_calendar(now, max_age=0)
+        # The week-ahead brief (weekly summaries): the week's calendar, read
+        # only on a run for the principal, and what they owe this week. Both
+        # are `find_principal_person()`'s own, so `own_private_ok`.
+        week_block = ""
+        week_calendar_read = False
+        if inputs.week_ahead:
+            from openexecutive.attunement.open_loops import principal_due_soon
+            from openexecutive.briefing import week_ahead
+            from openexecutive.memory.workspace_settings import get_user_timezone
+
+            tz = get_user_timezone()
+            week = await week_ahead.read_week_calendar(now, tz) if own_private_ok else None
+            week_calendar_read = week is not None
+            # Solo reads it for every run already; in team it is the owner's
+            # own, so only on a run for them.
+            due_week = today_data.get("due_soon")
+            if due_week is None:
+                due_week = principal_due_soon() if own_private_ok else []
+            week_block = week_ahead.render(
+                week.events if week else None, due_week, now=now, tz=tz, with_due=mode != "solo",
+                cut_after=week.cut_after if week else None,
+            )
         if own_private_ok:
             # Drafts they sent or deleted in their mailbox since are not stuck.
             # The mailbox is `find_principal_person()`'s, so `own_private_ok`.
@@ -342,18 +382,24 @@ class MorningBriefWorkflow(Workflow):
         from openexecutive.memory.facts import render_teammate_changes
 
         teammate_changes = await asyncio.to_thread(render_teammate_changes, since)
+        # What the last delivered brief told the principal, item by item, and
+        # what this one would: an item told before and unchanged is one
+        # closing "Still open" line, not a sentence again (briefing.brief_items).
+        # It also holds the past-due notes already asked about, asked once.
+        from openexecutive.briefing import brief_items, brief_requests
+        from openexecutive.memory import history_brief
+
+        told = await asyncio.to_thread(brief_items.told, BRIEF_KIND)
         # Always in the loop: what the owner's own notes say is due, only on
         # the scheduler's delivery to them alone (never a chat run, whose
         # tool result lands in the turn's shared audit row and peer memory)
         # and only with their switch on.
-        from openexecutive.memory import history_brief
-
         owner_notes = history_brief.NotesBlock()
         if PRINCIPAL_DELIVERY.get():
             owner = await asyncio.to_thread(history_brief.owner_keeping_notes)
             if owner is not None:
                 owner_notes = await asyncio.to_thread(
-                    history_brief.due_soon_block, owner.id, history_brief.local_today(now),
+                    history_brief.due_soon_block, owner.id, history_brief.local_today(now), told,
                 )
         # The first week's GETTING STARTED block (goals, departments with no
         # leader and, on the delivery to the principal alone, who wrote to
@@ -369,7 +415,11 @@ class MorningBriefWorkflow(Workflow):
         private_used = private_ok and (
             bool(owner_notes.text)
             or first_week.private
+            # A project in the top three is a title from the principal's own
+            # topic pages, which are theirs alone.
+            or any(i.get("kind") == "project" for i in today_data.get("top_three") or [])
             or live.calendar is not None
+            or week_calendar_read
             or any(
                 str(t).lower() == PRIVATE_ALERT_TAG
                 for p in today_data["proposals"] for t in p.get("topic_tags") or []
@@ -382,6 +432,10 @@ class MorningBriefWorkflow(Workflow):
         try:
             activity_response = today_route._build_activity(
                 20, since=since, exclude_workflows=today_route.RHYTHM_WORKFLOWS,
+                # Cards are in the proposals already, and a closed one read
+                # as live ("I'm waiting to be let in" the morning after),
+                # as for the header and the teammate brief.
+                include_alert_raised=False,
                 # The principal's own items only where they alone read it.
                 viewer=today_route.principal_id() if _private_ok() else None,
             )
@@ -392,23 +446,25 @@ class MorningBriefWorkflow(Workflow):
 
         handled = brief_state.handled_since(since)
         pending_suggestions = brief_state.pending_watch_suggestions()
-        # What the last delivered brief told the principal, item by item, and
-        # what this one would: an item told before and unchanged is one
-        # closing "Still open" line, not a sentence again (briefing.brief_items).
-        from openexecutive.briefing import brief_items
-
-        told = await asyncio.to_thread(brief_items.told, BRIEF_KIND)
+        # The newest raised line, as the teammate brief does: a line filed on
+        # a day nothing else changed is news; one told or expiring is not.
+        raised_lines = (
+            await asyncio.to_thread(brief_requests.in_force_key, today_route.principal_id())
+            if _private_ok() else ""
+        )
         fingerprint = brief_state.build_brief_fingerprint(
             today_data=today_data, activity=activity, handled=handled, since=since,
             pending_watch_suggestions=pending_suggestions, mode=mode,
             live_keys=live.keys, reflection_flags=reflection_flags,
-            teammate_changes=teammate_changes, owner_notes=owner_notes.keys,
+            teammate_changes="\n\n".join(b for b in (teammate_changes, raised_lines) if b),
+            owner_notes=owner_notes.keys,
             getting_started=first_week.keys,
         )
         previous = brief_state.last_delivered(BRIEF_KIND)
         suppressed = (
             brief_state.suppress_unchanged_enabled()
             and not inputs.force_full
+            and not inputs.week_ahead
             and previous is not None
             and previous.input_hash == fingerprint
         )
@@ -485,7 +541,8 @@ class MorningBriefWorkflow(Workflow):
             # is: without them yesterday's "call tomorrow" read as today's
             # and the brief named its own reader.
             now_label, reader = _now_and_reader(now)
-            rendered = render_briefing_context(
+            # Off the event loop: it reads People and the requests table.
+            rendered = await asyncio.to_thread(lambda: render_briefing_context(
                 period_label=period, today_data=today_data, activity=activity,
                 since=since, handled=handled,
                 pending_watch_suggestions=pending_suggestions, mode=mode,
@@ -499,7 +556,11 @@ class MorningBriefWorkflow(Workflow):
                 # the same brief to every founder.
                 requests_of=today_route.principal_id() if own_private_ok else None,
                 told=told,
-            )
+            ))
+            if week_block:
+                # In the user turn with the rest of the context, never a
+                # cached system block.
+                rendered = f"{week_block}\n\n{rendered}"
             # standalone=True → the enumerated DM brief (no cards beside it),
             # not the /today header synthesis.
             artifact_text = await synthesize_briefing_narrative(
@@ -539,12 +600,23 @@ class MorningBriefWorkflow(Workflow):
             name_cards_for, artifact_text, card_reader,
             principal=for_principal, include_private=private_used,
         )
-        from openexecutive.alerts.card_refs import keep_app_links
+        from openexecutive.alerts.card_refs import (
+            card_words,
+            drop_misplaced_card_links,
+            keep_app_links,
+        )
 
-        artifact_text = keep_app_links(artifact_text)
+        artifact_text = drop_misplaced_card_links(
+            keep_app_links(artifact_text), card_words(today_data["proposals"]),
+        )
         # What this brief told: what its context showed and the brief itself
         # mentions, so an item cut by a list's limit, the word limit or
-        # grounding stays news for the next one.
+        # grounding stays news for the next one. The lines raised from their
+        # chats it told: said once.
+        asks = await asyncio.to_thread(
+            brief_requests.told_states,
+            today_route.principal_id() if private_ok else None, told, artifact_text, rendered=rendered,
+        )
         yield WorkflowEvent(
             type="result",
             data={
@@ -552,7 +624,13 @@ class MorningBriefWorkflow(Workflow):
                 "suppressed": False,
                 "since": since.isoformat(),
                 "private_to_principal": private_used,
-                "brief_items": brief_items.item_states(today_data, rendered, told, artifact_text),
+                "brief_items": {
+                    **brief_items.item_states(today_data, rendered, told, artifact_text),
+                    **asks,
+                    # Past-due notes this brief asked about (or asked
+                    # before): not asked again.
+                    **history_brief.asked_told(owner_notes, told, artifact_text),
+                },
             },
         )
 

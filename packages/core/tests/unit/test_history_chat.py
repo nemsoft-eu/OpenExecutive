@@ -56,7 +56,7 @@ def roster() -> SimpleNamespace:
 def model(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     state: dict[str, Any] = {"notes": [], "turns": []}
 
-    async def fake(model: str, turn: str) -> dict[str, Any]:
+    async def fake(model: str, turn: str, count: int = 1) -> dict[str, Any]:
         state["turns"].append(turn)
         if isinstance(state["notes"], Exception):
             raise state["notes"]
@@ -303,21 +303,203 @@ def test_a_model_failure_stores_nothing(roster: SimpleNamespace, model: dict[str
     assert _note(roster.teammate) == []
 
 
-def test_passes_are_capped_per_person_per_day(
-    roster: SimpleNamespace, model: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+def test_a_quiet_chat_takes_one_pass_for_all_they_typed(
+    roster: SimpleNamespace, model: dict[str, Any]
 ) -> None:
-    monkeypatch.setattr(hc, "MAX_PASSES_PER_DAY", 2)
+    """No daily cap: what waits is read once the chat goes quiet, one pass
+    per person, and each note is checked against its own message."""
+    me = roster.teammate
+    h.set_person_settings(me, by="test", reply_notes=True)
+    quiet = timedelta(minutes=30)
+    for i, text in enumerate([MESSAGE, "Also, our EIN is 43-2598724 for the forms."]):
+        hc._queue(me, text=text, channel="web", conversation_ref="s-1", context="",
+                  said_at=WHEN + timedelta(minutes=i), turn_id=f"t-{i}")
+    # Still going: nothing read yet, and it says when to look again.
+    assert asyncio.run(hc.take_waiting_notes("s-1", WHEN + timedelta(minutes=10), quiet=quiet)) == (
+        WHEN + timedelta(minutes=31))
+    assert model["turns"] == []
+    model["notes"] = [
+        {**_raw(), "message": 1},
+        {"message": 2, "kind": "shared", "summary": "Shared the EIN for the forms: 43-2598724.",
+         "quote": "our EIN is 43-2598724 for the forms"},
+        # A quote from the other message than the one it names: dropped.
+        {**_raw(), "message": 2},
+    ]
+    assert asyncio.run(hc.take_waiting_notes("s-1", WHEN + timedelta(hours=1), quiet=quiet)) is None
+    [turn] = model["turns"]
+    assert "Message: 1" in turn and "Message: 2" in turn and turn.count("<chat_message>") == 2
+    notes = h.list_notes(me)
+    assert sorted(n.quote for n in notes) == ["I'll send the Q4 price list on Friday",
+                                                 "our EIN is 43-2598724 for the forms"]
+    assert {n.occurred_at[:16] for n in notes} == {"2026-10-01T09:00", "2026-10-01T09:01"}
+    # Read once: nothing waits any more.
+    asyncio.run(hc.take_waiting_notes("s-1", WHEN + timedelta(hours=2), quiet=quiet))
+    assert len(model["turns"]) == 1
+
+
+def test_a_chat_that_never_goes_quiet_still_has_its_older_messages_read(
+    roster: SimpleNamespace, model: dict[str, Any]
+) -> None:
+    me = roster.teammate
+    h.set_person_settings(me, by="test", reply_notes=True)
+    quiet = timedelta(minutes=30)
+    hc._queue(me, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN, turn_id="t-0")
+    busy = WHEN + hc.TAKE_BUSY_AFTER
+    hc._queue(me, text="Still here, more later.", channel="web", conversation_ref="s-1", context="",
+              said_at=busy - timedelta(minutes=5), turn_id="t-1")
+    # Not quiet, and not yet long enough: it says to look again when either comes.
+    assert asyncio.run(hc.take_waiting_notes("s-1", busy - timedelta(minutes=10), quiet=quiet)) == busy
+    assert model["turns"] == []
+    model["notes"] = [{**_raw(), "message": 1}]
+    # Long enough: the older message is read, the newer still waits.
+    assert asyncio.run(hc.take_waiting_notes("s-1", busy, quiet=quiet)) == busy + timedelta(minutes=25)
+    [turn] = model["turns"]
+    assert "Still here" not in turn
+    assert [n.quote for n in h.list_notes(me)] == ["I'll send the Q4 price list on Friday"]
+
+
+def test_a_deleted_chat_leaves_nothing_waiting(roster: SimpleNamespace, model: dict[str, Any]) -> None:
+    """Deleting a chat (chat_review.forget_session -> history_chat.drop_waiting)
+    drops its waiting messages, so the look-back still scheduled for it
+    writes no notes from it."""
+    from openexecutive.memory import chat_review
+
     h.set_person_settings(roster.teammate, by="test", reply_notes=True)
-    h.set_person_settings(roster.principal, by="test", reply_notes=True)
-    for _ in range(3):
-        _note(roster.teammate)
-    assert len(model["turns"]) == 2
-    _note(roster.principal)
-    assert len(model["turns"]) == 3
-    # Counted in the company DB, so another worker sees the same count.
-    assert h.take_pass(roster.teammate, "2026-10-01", 2) is False
-    # A new day starts over.
-    assert hc._take_pass(roster.teammate, date(2026, 10, 2))
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN,
+              turn_id="")
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-2", context="", said_at=WHEN,
+              turn_id="")
+    assert _waiting_count() == 2
+    chat_review.forget_session("s-1")
+    # Only the deleted chat's message is gone.
+    assert _waiting_count() == 1
+    assert asyncio.run(hc.take_waiting_notes("s-1", WHEN + timedelta(days=1), quiet=timedelta(minutes=30))) is None
+    assert model["turns"] == []
+
+
+def test_dont_remember_this_drops_what_waits_and_keeps_nothing_more(roster: SimpleNamespace) -> None:
+    me = roster.teammate
+    h.set_person_settings(me, by="test", reply_notes=True)
+    hc._queue(me, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN, turn_id="")
+    hc._queue(me, text=MESSAGE, channel="web", conversation_ref="s-2", context="", said_at=WHEN, turn_id="")
+    h.forget_conversation(me, h.conversation_key("web", "s-1"))
+    assert _waiting_count() == 1
+    assert h.is_excluded(me, h.conversation_key("web", "s-1"))
+
+
+def _waiting_count() -> int:
+    from openexecutive.memory.history import _connect
+    from openexecutive.memory.history_schema import WAITING_TABLE
+
+    conn = _connect(None)
+    try:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {WAITING_TABLE}").fetchone()[0])  # noqa: S608
+    finally:
+        conn.close()
+
+
+def _cancel_look_backs(*session_ids: str) -> None:
+    from openexecutive.memory.episodic import mark_action_done
+
+    for session_id in session_ids:
+        for action_id, _ in _look_backs(session_id):
+            mark_action_done(action_id)
+
+
+def test_a_message_whose_look_back_never_ran_is_dropped_after_a_day(roster: SimpleNamespace) -> None:
+    h.set_person_settings(roster.teammate, by="test", reply_notes=True)
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN,
+              turn_id="")
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-2", context="",
+              said_at=WHEN + timedelta(hours=6), turn_id="")
+    # Their look-backs are gone (cancelled or failed).
+    _cancel_look_backs("s-1", "s-2")
+    assert hc.sweep_waiting(now=WHEN + timedelta(hours=12)) == 0
+    # Only the one said more than a day ago goes; the later one still waits.
+    assert hc.sweep_waiting(now=WHEN + timedelta(days=1, minutes=1)) == 1
+    assert _waiting_count() == 1
+    assert hc.sweep_waiting(now=WHEN + timedelta(days=1, hours=6, minutes=1)) == 1
+    assert _waiting_count() == 0
+
+
+def test_a_message_whose_look_back_still_waits_is_kept_for_it(roster: SimpleNamespace) -> None:
+    """Paused or down past a day: the look-back still pending reads them on
+    the first tick after, so the sweep keeps them (a week at most)."""
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN,
+              turn_id="")
+    assert _look_backs("s-1")
+    assert hc.sweep_waiting(now=WHEN + timedelta(days=3)) == 0 and _waiting_count() == 1
+    assert hc.sweep_waiting(now=WHEN + hc.WAITING_KEPT_AT_MOST + timedelta(minutes=1)) == 1
+
+
+def _look_backs(session_id: str) -> list[tuple[int, str]]:
+    from openexecutive.memory.chat_review import CHAT_REVIEW_KIND
+    from openexecutive.memory.episodic import _get_conn, _resolve_db_path
+
+    with _get_conn(_resolve_db_path(None)) as conn:
+        return [(int(r[0]), str(r[1])) for r in conn.execute(
+            "SELECT id, run_at FROM scheduled_actions WHERE kind = ? AND channel_ref = ? AND status = 'pending'",
+            (CHAT_REVIEW_KIND, session_id))]
+
+
+def test_the_scheduled_look_back_takes_notes_with_the_review_off(
+    roster: SimpleNamespace, model: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner's look-back (chat_review.run_scheduled) takes the chat's
+    notes before it looks at the review's own switch, and while the chat is
+    still going it schedules itself again for when it will be quiet."""
+    from openexecutive.memory import chat_review
+    from openexecutive.memory.episodic import mark_action_done
+
+    monkeypatch.setattr(chat_review, "enabled", lambda: False)
+    monkeypatch.setattr(chat_review, "_quiet", lambda: timedelta(minutes=30))
+    h.set_person_settings(roster.teammate, by="test", reply_notes=True)
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN,
+              turn_id="t-1")
+    hc._queue(roster.teammate, text="Also, our EIN is 43-2598724 for the forms.", channel="web",
+              conversation_ref="s-1", context="", said_at=WHEN + timedelta(minutes=5), turn_id="t-2")
+    # Queuing waits a look-back for the chat; the runner marks it done, then runs it.
+    [(first, _)] = _look_backs("s-1")
+    mark_action_done(first)
+    out = asyncio.run(chat_review.run_scheduled("s-1", WHEN + timedelta(minutes=10)))
+    [(again, run_at)] = _look_backs("s-1")
+    assert out["rescheduled"] is True
+    assert datetime.fromisoformat(run_at) == WHEN + timedelta(minutes=35)
+    assert model["turns"] == [] and _waiting_count() == 2
+    model["notes"] = [{**_raw(), "message": 1}]
+    mark_action_done(again)
+    out = asyncio.run(chat_review.run_scheduled("s-1", WHEN + timedelta(hours=1)))
+    assert out == {"reviewed": 0, "rescheduled": False} and _look_backs("s-1") == []
+    assert [n.quote for n in h.list_notes(roster.teammate)] == ["I'll send the Q4 price list on Friday"]
+    assert _waiting_count() == 0
+
+
+def test_a_long_quiet_wait_keeps_messages_until_the_look_back_can_read_them(
+    roster: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.memory import chat_review
+
+    monkeypatch.setattr(chat_review, "_quiet", lambda: timedelta(days=2))
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN,
+              turn_id="")
+    _cancel_look_backs("s-1")
+    assert hc.sweep_waiting(now=WHEN + timedelta(days=3)) == 0
+    assert hc.sweep_waiting(now=WHEN + timedelta(days=4, minutes=1)) == 1
+
+
+def test_a_failed_pass_still_takes_its_messages_off_the_wait(
+    roster: SimpleNamespace, model: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h.set_person_settings(roster.teammate, by="test", reply_notes=True)
+    hc._queue(roster.teammate, text=MESSAGE, channel="web", conversation_ref="s-1", context="", said_at=WHEN,
+              turn_id="")
+
+    async def broken(*_a: Any, **_k: Any) -> list[int]:
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(hc, "_keep", broken)
+    assert asyncio.run(hc.take_waiting_notes("s-1", WHEN + timedelta(hours=1), quiet=timedelta(minutes=30))) is None
+    assert _waiting_count() == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -326,23 +508,20 @@ def test_passes_are_capped_per_person_per_day(
 
 
 @pytest.fixture
-def scheduled(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+def scheduled(monkeypatch: pytest.MonkeyPatch, roster: SimpleNamespace) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
 
-    async def fake(person_id: int, **kw: Any) -> list[int]:
+    def fake(person_id: int, **kw: Any) -> None:
         calls.append({"person_id": person_id, **kw})
-        return []
 
-    monkeypatch.setattr(hc, "note_chat_message", fake)
+    monkeypatch.setattr(hc, "_queue", fake)
+    for who in (roster.teammate, roster.principal, roster.contact):
+        h.set_person_settings(who, by="test", reply_notes=True)
     return calls
 
 
 def _schedule(text: str, session: Session, person_id: int | None, added: tuple[str, ...] = ()) -> None:
-    async def go() -> None:
-        hc.schedule_chat_notes(text, session=session, person_id=person_id, added=added)
-        await asyncio.gather(*list(hc._TASKS))
-
-    asyncio.run(go())
+    hc.schedule_chat_notes(text, session=session, person_id=person_id, added=added)
 
 
 def test_a_verified_turn_is_scheduled_with_its_own_words(
@@ -478,3 +657,38 @@ def test_the_executive_notes_every_turn_from_what_they_typed() -> None:
         assert "speaker_text or mail_words, session=session, person_id=person_id," in src, method.__name__
         assert "added=inbox.taken_texts() if inbox is not None else ()" in src, method.__name__
         assert "if not touched_mail:\n                schedule_chat_notes" not in src, method.__name__
+
+
+def test_no_note_brings_back_what_they_asked_to_forget(roster: SimpleNamespace, model: dict[str, Any]) -> None:
+    from openexecutive.audit.context import set_turn
+    from openexecutive.memory import topics
+
+    me = roster.principal
+    with set_turn(session_id="s-1", turn_id="t-ask"):
+        assert topics.forget_words(me, topics.words_of("Dana"), turn_id="t-ask", written="about Dana") == []
+    model["notes"] = [_raw()]
+    later = WHEN + timedelta(days=400)
+
+    def note(turn: str, said_at: datetime) -> list[int]:
+        async def go() -> list[int]:
+            with set_turn(session_id="s-1", turn_id=turn):
+                return await hc.note_chat_message(me, text=MESSAGE, channel="slack", conversation_ref="slack:dm:x",
+                                                  said_at=said_at)
+        return asyncio.run(go())
+
+    # The asking turn's own message, noted after the forget: nothing kept.
+    assert note("t-ask", later) == []
+    # A later turn that says it again: kept, it's news.
+    assert len(note("t-later", later)) == 1
+
+
+def test_with_the_scheduler_off_notes_are_taken_right_away(
+    roster: SimpleNamespace, scheduled: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No look-back would ever come, so nothing waits for one."""
+    monkeypatch.setenv("SCHEDULER_ENABLED", "false")
+    taken: list[tuple[int, str]] = []
+    monkeypatch.setattr(hc, "_take_now", lambda person_id, said: taken.append((person_id, said.text)))
+    session = Session(session_id="slack:dm:UBEN", origin_channel="slack", caller_person_id=roster.teammate)
+    _schedule(MESSAGE, session, roster.teammate)
+    assert taken == [(roster.teammate, MESSAGE)] and scheduled == []

@@ -303,7 +303,6 @@ async def route_to_specialist(
     query: str,
     context: str = "",
     retrieved_knowledge: str = "",
-    episodic_context: str = "",
     failure_cases: str = "",
     department_memory: str = "",
     actor: str = "specialist_workflow",
@@ -364,7 +363,6 @@ async def route_to_specialist(
             query=query,
             context=context,
             retrieved_knowledge=retrieved_knowledge,
-            episodic_context=episodic_context,
             failure_cases=failure_cases,
             department_memory=department_memory,
             company_stage=company_stage,
@@ -531,7 +529,6 @@ async def _prefetch_department_for_call(
 async def route_parallel(
     calls: list[dict[str, str]],
     retrieved_knowledge_map: dict[str, str] | None = None,
-    episodic_context: str = "",
     session_id: str | None = None,
     debug_collector: DebugCollector | None = None,
     conversation_context: str = "",
@@ -562,9 +559,6 @@ async def route_parallel(
     short-circuit the per-call retrieval — useful for tests or when the
     caller has already gathered shared context.
 
-    ``episodic_context`` is per-turn (not per-specialist) and forwarded to
-    every specialist in this batch.
-
     ``session_id`` (when provided) is threaded into the per-specialist
     department-memory prefetch for audit grouping. Specialists whose
     department has institutional Honcho memory receive a
@@ -572,7 +566,7 @@ async def route_parallel(
     representation; specialists without an owning department (e.g.
     ``triage``) skip the prefetch entirely.
 
-    ``company_stage`` is per-turn like ``episodic_context``: every
+    ``company_stage`` is per-turn: every
     specialist in the batch gets the same ``<company_stage>`` tag. The chat
     turn passes its session's profile stage — the profile the Executive
     itself reasons over, and the one an eval scenario injects — and ``None``
@@ -698,7 +692,6 @@ async def route_parallel(
                 # restating background the orchestrator already held).
                 context=conversation_context,
                 retrieved_knowledge=knowledge_per_call[idx],
-                episodic_context=episodic_context,
                 failure_cases=failures_per_call[idx],
                 department_memory=dept_memory_per_call[idx],
                 actor="specialist",

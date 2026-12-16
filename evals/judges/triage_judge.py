@@ -79,7 +79,7 @@ Score the agent's decision on three dimensions on a 1-5 scale (1=poor,
 EVENT:
 {_format_event(scenario.get('event', {}))}
 
-CONTEXT (recent_alerts, muted_topics, active_initiatives):
+CONTEXT (recent_alerts, muted_topics):
 {json.dumps(scenario.get('context', {}), indent=2)}
 
 EXPECTED:

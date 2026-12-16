@@ -251,6 +251,36 @@ def test_request_flattens_user_content_to_string_when_no_cache_control() -> None
     assert user_msg["content"] == "Part one\n\nPart two"
 
 
+def test_request_carries_a_sent_picture_as_an_image_part_in_order() -> None:
+    """A screenshot the person sent in chat (an Anthropic ``image`` block in
+    the user turn) reaches the model as an ``image_url`` part, with the text
+    around it in its original order. It used to be dropped, so the Executive
+    saw only the note naming the file and said it couldn't read it."""
+    body = to_openai_request(
+        "anthropic/claude-sonnet-5",
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "this is last year's bill"},
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+                        },
+                        {"type": "text", "text": "(Attached files: bill.png)"},
+                    ],
+                }
+            ],
+        },
+    )
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "this is last year's bill"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        {"type": "text", "text": "(Attached files: bill.png)"},
+    ]
+
+
 def test_request_replaces_anthropic_web_search_with_openrouter_server_tool() -> None:
     body = to_openai_request(
         "anthropic/claude-opus-4.7",

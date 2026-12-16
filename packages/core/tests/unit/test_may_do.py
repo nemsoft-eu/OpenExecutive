@@ -53,6 +53,17 @@ def ids() -> dict[str, int]:
 def _handling(pid: int) -> None:
     set_enabled(pid, True, updated_by="t")
     inbox.set_watch(pid, True, updated_by="t")
+    inbox.set_follow_ups(pid, True, updated_by="t")
+
+
+def test_follow_ups_are_off_until_turned_on(ids: dict[str, int], monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = ids["principal"]
+    _handling(pid)
+    inbox.set_follow_ups(pid, False, updated_by="t")
+    _level(monkeypatch, "trust")
+    rows = _rows(_you(pid))
+    assert rows["follow_ups"].outcome == "off" and "is off" in rows["follow_ups"].why
+    assert rows["replies"].outcome == "goes"
 
 
 def _level(monkeypatch: pytest.MonkeyPatch, level: str) -> None:

@@ -37,7 +37,10 @@ CREATE_ALERT_TOOL: dict[str, Any] = {
         "properties": {
             "subject": {
                 "type": "string",
-                "description": "Brief alert headline",
+                "description": (
+                    "Brief alert headline in everyday words: who and what, with abbreviations "
+                    "spelled out and no ids or web addresses (the body carries a link)."
+                ),
             },
             "body": {
                 "type": "string",

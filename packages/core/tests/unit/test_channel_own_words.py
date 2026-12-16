@@ -46,7 +46,6 @@ def _adapter_stubs(captured: dict[str, Any]) -> Iterator[None]:
     with (
         patch("openexecutive.orchestrator.executive.Executive", new=_Exec),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.memory.session_store.load_messages", return_value=[]),
         patch("openexecutive.memory.session_store.create_session"),
         patch("openexecutive.memory.session_store.save_message"),
@@ -312,7 +311,6 @@ def _cli_stubs(calls: list[dict[str, Any]]) -> Iterator[None]:
         # Non-empty, so a turn that packed the retrieved knowledge into
         # memory_text would show.
         patch("openexecutive.knowledge.retriever.retrieve", return_value=f"See {PLANTED}"),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch(
             "openexecutive.onboarding.profile_builder.load_or_create_profile",
             return_value=SimpleNamespace(is_empty=lambda: True),

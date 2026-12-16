@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from openexecutive.api import caller as api_caller
 from openexecutive.memory.decision_ledger import (
     DECISION_ALERT_SOURCE,
+    HELD_STEP_CLASSES,
     STATUS_APPROVED_UNCHANGED,
     STATUS_APPROVED_WITH_EDIT,
     STATUS_FAILED,
@@ -112,7 +113,7 @@ def _parse_payload(instance: DecisionInstance) -> dict[str, Any]:
         return {}
 
 
-_HELD_CLASSES = frozenset({"department_action", "take_the_lead_action"})
+_HELD_CLASSES = HELD_STEP_CLASSES
 
 
 def _reader(request: Request) -> int | None:
@@ -507,7 +508,22 @@ def get_decision(instance_id: int, request: Request) -> DecisionInstance:
     top = card_details.top(
         proposed, approver_id=instance.approver_person_id, viewer_id=_resolve_caller_person_id(request),
     )
-    shown = {**proposed, "may_change": may, "top": top}
+    # ``may_allow``: whether this reader's Approve would teach the card's
+    # kind of step (the owner, provably, with room on the allowed list): a
+    # page that shows the promise sends ``allow`` with its Approve, and only
+    # then does the Approve teach (``_carry_out_lead``).
+    try:
+        may_allow = _approver_is_principal(request) and _provably_principal(request)
+        grant = proposed.get("allow")
+        if may_allow and isinstance(grant, dict) and grant.get("key"):
+            from openexecutive.orchestrator import take_the_lead
+
+            may_allow = take_the_lead.room_for(str(grant.get("key")))
+    except Exception:
+        may_allow = False
+    # ``held_step``: the card for one held step, whichever check held it
+    # (``HELD_STEP_CLASSES``). The chat shows it by this, not by its kind.
+    shown = {**proposed, "may_change": may, "may_allow": may_allow, "top": top, "held_step": True}
     return served.model_copy(update={"proposed_payload_json": json.dumps(shown, ensure_ascii=False)})
 
 
@@ -732,25 +748,43 @@ async def _carry_out_lead(
                 status_code=403,
                 detail="Only the account owner can allow this, from a signed-in session on this server.",
             )
-        # Checked before anything is done, so a full list refuses the allow
-        # instead of failing after the action went out.
-        if not take_the_lead.room_for(str(grant.get("key"))):
-            raise HTTPException(
-                status_code=409,
-                detail=f"It can learn at most {take_the_lead.ALLOWED_MAX} things. Remove one in Settings first.",
-            )
+    # Approve allows the kind only when the card said so (``allow``, sent by
+    # a card that showed "Approving lets me do this on my own…"), and only
+    # with room on the list: a list that filled since the card was drawn
+    # does the step once, as a card without that line does.
+    learning = allowing and _room_for(grant)
     return await _run_lead(
         instance, payload, resolver, by_principal=_approver_is_principal(request), changed=changed,
-        grant=grant if allowing else None,
+        grant=grant if learning else None,
     )
+
+
+def _card_learns(instance: DecisionInstance) -> bool:
+    """Whether the card says its Approve allows the kind from now on
+    (``channel_cards._learns_line``). Never raises."""
+    try:
+        from openexecutive.integrations import channel_cards
+
+        return channel_cards._learns_line(instance, channel_cards._payload_of(instance)) is not None
+    except Exception:
+        return False
+
+
+def _room_for(grant: dict[str, Any] | None) -> bool:
+    """Whether the allowed list has room for ``grant``'s kind. Never raises."""
+    from openexecutive.orchestrator import take_the_lead
+
+    try:
+        return grant is not None and take_the_lead.room_for(str(grant.get("key")))
+    except Exception:
+        return False
 
 
 def _own_card(instance: DecisionInstance, resolver: int | None, *, by_principal: bool) -> bool:
     """Whether the person who asked is approving a step held on their own
     card. Checked the same way for both card kinds; ``take_the_lead.carry_out``
-    decides which tools it covers (an extension's ``card`` tool, which only
-    ever runs on their own device), and for any other tool it changes
-    nothing."""
+    decides which tools it covers (``own_card`` for an extension's ``card``
+    tool, ``own_ask`` for any step on this card), as the owner's tap is."""
     payload = _parse_payload(instance)
     return (
         not by_principal
@@ -772,10 +806,14 @@ async def _run_lead(
 
     if not claim_for_execution(instance.id, resolver_person_id=resolver):
         raise HTTPException(status_code=409, detail="Someone else resolved this decision first.")
+    # An edit made on an earlier tap that went nowhere is still an edit.
+    before = payload.get(EDITED_ON_TAP)
+    if not changed and isinstance(before, dict):
+        changed = before
     try:
         result = await take_the_lead.carry_out(
             {**payload, "tapped_by": resolver}, by_principal=by_principal,
-            own_card=_own_card(instance, resolver, by_principal=by_principal),
+            own_card=(own := _own_card(instance, resolver, by_principal=by_principal)), own_ask=own,
         )
     except Exception as exc:
         logger.exception("decisions/approve: As me action %d failed", instance.id)
@@ -785,6 +823,9 @@ async def _run_lead(
         _keep_allowed(grant, instance.id, resolver, changed)
         raise HTTPException(status_code=502, detail="Something went wrong, so it may not have gone through. Check before trying again.") from None
     failed = take_the_lead.result_failed(result)
+    if failed and _back_on_card(instance, payload, result, edited=changed or {}):
+        _keep_allowed(grant, instance.id, resolver, changed)
+        raise HTTPException(status_code=502, detail=_still_there(payload, result))
     finish_execution(
         instance.id,
         STATUS_FAILED if failed else STATUS_APPROVED_WITH_EDIT if changed else STATUS_APPROVED_UNCHANGED,
@@ -801,6 +842,54 @@ async def _run_lead(
         )
     _keep_allowed(grant, instance.id, resolver, changed)
     return _refresh(instance.id)
+
+
+# What an approved step that went nowhere adds to its card, after the app's
+# reason (``take_the_lead.failure_words``).
+STILL_THERE = "It's still here, so you can try again, change it or skip it."
+
+
+def _still_there(payload: dict[str, Any], result: str) -> str:
+    from openexecutive.orchestrator import take_the_lead
+
+    words = take_the_lead.failure_words(str(payload.get("tool") or ""), result)
+    return f"It couldn't do that. {words} {STILL_THERE}"
+
+
+# On a card back after a tap that went nowhere: the edit made on that tap
+# (its changed fields, or True), so the tap that finally carries it out is
+# recorded as approved with an edit.
+EDITED_ON_TAP = "edited_on_tap"
+
+
+def _back_on_card(
+    instance: DecisionInstance, payload: dict[str, Any], result: str, *, edited: dict[str, str] | bool,
+) -> bool:
+    """An approved step the app turned down before any of it went through
+    (``take_the_lead.nothing_went``) stays on its card instead of
+    vanishing with nothing done: the claim is let go, so it waits for the
+    same person as before, with any edit made on the tap kept, and the card
+    says why it didn't go. One that may have gone through, even partly,
+    is closed as failed as before, so a retry never does it twice. True
+    when it is back on its card."""
+    from openexecutive.alerts import card_talk
+    from openexecutive.alerts.store import get_alert_by_external
+    from openexecutive.memory.decision_ledger import decision_alert_external_id, release_claim
+    from openexecutive.orchestrator import take_the_lead
+
+    if not take_the_lead.nothing_went(result) or not release_claim(
+        instance.id, proposed_payload={**payload, EDITED_ON_TAP: edited} if edited else None,
+    ):
+        return False
+    logger.warning("decisions/approve: step %d failed, back on its card: %s", instance.id, result[:300])
+    try:
+        alert = get_alert_by_external(DECISION_ALERT_SOURCE, decision_alert_external_id(instance.id))
+        if alert is not None and alert.id is not None:
+            words = take_the_lead.failure_words(str(payload.get("tool") or ""), result)
+            card_talk.add_turn(alert.id, "me", f"I tried, but it didn't go through. {words} {STILL_THERE}")
+    except Exception:
+        logger.warning("decisions/approve: couldn't say why card %d didn't go", instance.id, exc_info=True)
+    return True
 
 
 def _keep_allowed(
@@ -1047,10 +1136,12 @@ async def _run_department_action(
     payload = payload if payload is not None else _parse_payload(instance)
     if not claim_for_execution(instance.id, resolver_person_id=resolver):
         raise HTTPException(status_code=409, detail="Someone else resolved this decision first.")
+    # An edit made on an earlier tap that went nowhere is still an edit.
+    edited = edited or bool(payload.get(EDITED_ON_TAP))
     try:
         result = await take_the_lead.carry_out(
             {**payload, "tapped_by": resolver}, by_principal=by_principal,
-            own_card=_own_card(instance, resolver, by_principal=by_principal),
+            own_card=(own := _own_card(instance, resolver, by_principal=by_principal)), own_ask=own,
         )
     except Exception as exc:
         logger.exception("decisions/approve: department action %d failed", instance.id)
@@ -1062,6 +1153,8 @@ async def _run_department_action(
             detail="Something went wrong, so it may not have gone through. Check before trying again.",
         ) from None
     failed = take_the_lead.result_failed(result)
+    if failed and _back_on_card(instance, payload, result, edited=edited):
+        raise HTTPException(status_code=502, detail=_still_there(payload, result))
     finish_execution(
         instance.id,
         STATUS_FAILED if failed else STATUS_APPROVED_WITH_EDIT if edited else STATUS_APPROVED_UNCHANGED,
@@ -1262,7 +1355,7 @@ def _chat_note(text: str, *, done: bool) -> ChatApprovalNote:
 
 
 async def approve_in_chat(
-    instance_id: int, request: Request, input_edits: dict[str, Any] | None = None
+    instance_id: int, request: Request, input_edits: dict[str, Any] | None = None, *, allow: bool = False,
 ) -> ChatApprovalNote:
     """Approve tapped on a card shown under a reply in the person's own chat
     (web or phone), then what that chat's next turn reads, so the Executive
@@ -1270,12 +1363,17 @@ async def approve_in_chat(
 
     The tap is the card's own Approve (``approve_decision``, with every check
     it makes on Today); ``input_edits`` are the card's changed fields, as its
-    Edit sends them. Never raises: a refusal or a failure is said in the
-    note, and the turn tells them."""
+    Edit sends them; ``allow`` is an In training card's "on its own next
+    time", as Today's tick sends it. Never raises: a refusal or a failure
+    is said in the note, and the turn tells them."""
     from openexecutive.orchestrator.content_trust import wrap_untrusted
 
     try:
-        body = ApproveBody(edits={"input": input_edits} if input_edits else None)
+        edits: dict[str, Any] = {
+            **({"input": input_edits} if input_edits else {}),
+            **({"allow": True} if allow else {}),
+        }
+        body = ApproveBody(edits=edits or None)
         instance = await approve_decision(instance_id, body, request)
     except HTTPException as exc:
         detail = exc.detail
@@ -1398,12 +1496,71 @@ async def say_on_step(instance_id: int, body: StepSayBody, request: Request) -> 
     resolver = _resolver(instance, request)
 
     async def approve(fresh: DecisionInstance, edits: dict[str, str]) -> DecisionInstance:
-        return await _spec_for(fresh).approve(fresh, ApproveBody(edits={"input": edits}), request, resolver)
+        # A go said on a card that says its Approve teaches the kind keeps
+        # that promise, as its button does.
+        learns = _card_learns(fresh) and _approver_is_principal(request) and _provably_principal(request)
+        body = {"input": edits, **({"allow": True} if learns else {})}
+        return await _spec_for(fresh).approve(fresh, ApproveBody(edits=body), request, resolver)
 
     return await say_on_held(
         instance, body.text, resolver=resolver, may_change=_may_change(instance, request, resolver),
         caller_key=api_caller.caller(request).email, seen=body.seen, approve=approve,
     )
+
+
+class StepSaidBody(BaseModel):
+    """A held step's fields put back as they read before a change on its
+    card (Undo), or as typed there: ``said`` by field. A field left out
+    goes back to how the step was filed."""
+
+    said: dict[str, str] = {}
+    # What was said on the card as the page last loaded it (its ``said``):
+    # a change made since, in a chat app or another tab, is not put back
+    # over (409). Left out, nothing is compared.
+    seen: dict[str, str] | None = None
+
+
+UNDONE_LINE = "Put it back the way it was."
+
+
+@router.put("/decisions/{instance_id}/said", response_model=StepSayResponse)
+async def put_said(instance_id: int, body: StepSaidBody, request: Request) -> StepSayResponse:
+    """Set what was said on a held step's card to ``said``: Undo of a change
+    asked for on the card ("Shorter", "Tell me what to change…") puts the
+    fields back as they read before it. The same rules as a change said
+    there: whoever may change it with Approve's own edits, and only what
+    those edits take. Nothing is carried out."""
+    from openexecutive.memory.decision_ledger import update_open_payload
+
+    instance = _visible_instance(instance_id, request)
+    if instance.decision_class not in _HELD_CLASSES:
+        raise HTTPException(status_code=409, detail="Use this card's own buttons.")
+    if instance.status != STATUS_PROPOSED:
+        raise HTTPException(status_code=409, detail="This card was already answered.")
+    resolver = _resolver(instance, request)
+    payload = _parse_payload(instance)
+    fields = said_fields(payload) if _may_change(instance, request, resolver) else []
+    if not fields:
+        raise HTTPException(status_code=409, detail="This one can't be changed from its card.")
+    if body.seen is not None and (payload.get(SAID_INPUT) or {}) != body.seen:
+        raise HTTPException(status_code=409, detail="This card changed meanwhile. Look again.")
+    original = {f.field: f.value for f in said_fields({**payload, SAID_INPUT: {}})}
+    said = {k: v for k, v in body.said.items() if v != original.get(k)}
+    # The step's own rules for a change, as for one said or typed (422).
+    _with_edits(payload, said)
+    changed = {**payload, SAID_INPUT: said}
+    if not update_open_payload(instance_id, changed, expected_json=instance.proposed_payload_json):
+        raise HTTPException(status_code=409, detail="This card changed meanwhile. Look again.")
+    # Kept in the card's talk, as a change said there is, so the talk on a
+    # reload (and in a chat app) matches the words the card now shows.
+    from openexecutive.alerts import card_talk
+    from openexecutive.alerts.store import get_alert_by_external
+    from openexecutive.memory.decision_ledger import decision_alert_external_id
+
+    alert = get_alert_by_external(DECISION_ALERT_SOURCE, decision_alert_external_id(instance_id))
+    if alert is not None and alert.id is not None:
+        card_talk.add_turn(alert.id, "me", UNDONE_LINE, person_id=resolver)
+    return StepSayResponse(reply=UNDONE_LINE, fields=said_fields(changed))
 
 
 async def say_on_held(
@@ -1679,15 +1836,14 @@ async def resolve_in_chat(
                 raise HTTPException(status_code=422, detail="This one can't be allowed from its card.")
             if principal is None or not is_principal or caller_refusal(tap, normalize_email(principal.email or "")) is not None:
                 raise HTTPException(status_code=403, detail="Only the account owner can allow this.")
-            if not take_the_lead.room_for(str(grant.get("key"))):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"It can learn at most {take_the_lead.ALLOWED_MAX} things. Remove one in Settings first.",
-                )
         # As the chat card showed it: the step with what was said on it.
         payload, changed = _with_edits(payload, _said_input(payload) if edits is None else edits or None)
+        # The tap teaches only from a card that said so: its Approve carries
+        # ALLOW (``channel_cards.card_options``), and the list still has room.
+        learning = allow and _room_for(grant)
         return await _run_lead(
-            instance, payload, person.id, by_principal=is_principal, changed=changed, grant=grant if allow else None,
+            instance, payload, person.id, by_principal=is_principal, changed=changed,
+            grant=grant if learning else None,
         )
     if instance.decision_class == _DEPARTMENT_ACTION.name:
         payload = _parse_payload(instance)
@@ -1746,8 +1902,10 @@ async def say_in_chat(instance_id: int, person: Any, text: str, *, shown: str) -
     )
 
     async def approve(fresh: DecisionInstance, edits: dict[str, str]) -> DecisionInstance:
-        # The fields the go was judged on, not a newer read of the card.
-        return await resolve_in_chat(fresh.id, person, approve=True, edits=edits)
+        # The fields the go was judged on, not a newer read of the card; a
+        # card that says its Approve teaches the kind keeps that promise.
+        learns = person.id == fresh.approver_person_id and _card_learns(fresh)
+        return await resolve_in_chat(fresh.id, person, approve=True, edits=edits, allow=learns)
 
     return await say_on_held(
         instance, text, resolver=person.id, may_change=may_change,

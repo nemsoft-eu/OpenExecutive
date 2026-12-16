@@ -399,7 +399,7 @@ def test_an_edited_private_decision_is_shared_as_edited(
     listed = changes._facts(roster.owner, True, "2000-01-01T00:00:00+00:00", None, None)
     assert "Hiring two people" not in json.dumps(listed, default=str)
     out = sam.post(f"/memories/decisions/{edited['id']}/share", json={"shared": True})
-    assert out.status_code == 200 and out.json()["waiting_for_approval"] is False
+    assert out.status_code == 200 and out.json()["private"] is False
     assert "Hiring two people" in facts.render_facts_for_prompt()
 
 
@@ -417,15 +417,17 @@ def test_retiring_or_editing_a_private_decision_leaves_its_words_out_of_the_audi
     assert "Q1 hire" not in logged
 
 
-def test_a_proposal_nobody_reviewed_cannot_be_made_private_and_shared_into_use(
+def test_a_set_aside_decision_cannot_be_made_private_and_shared_into_use(
     roster: SimpleNamespace,
 ) -> None:
+    """One that waited for an OK before nothing did is set aside on the next
+    open, and stays out of use."""
     waiting, _ = facts.record_fact(subject="Vendor", statement="Switching vendors.", source_quote="",
                                    decision=True, recorded_by_person_id=roster.owner)
     with facts._conn() as conn:
         conn.execute("UPDATE facts SET status='proposed' WHERE id=?", (waiting.id,))
     assert facts.share_decision(waiting.id, shared=False, person_id=roster.owner, is_principal=True) is None
-    assert facts.get_fact(waiting.id).status == "proposed"  # type: ignore[union-attr]
+    assert facts.get_fact(waiting.id).status == "declined"  # type: ignore[union-attr]
 
 
 def test_the_memory_page_count_leaves_private_decisions_out(roster: SimpleNamespace) -> None:

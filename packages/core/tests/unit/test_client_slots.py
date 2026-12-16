@@ -58,13 +58,18 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         return 0
 
     reseed_calls: list[dict[str, Any]] = []
+    real_rebuild_vector_state = slots._rebuild_vector_state
     monkeypatch.setattr(slots, "_rebuild_vector_state", _no_vector)
     monkeypatch.setattr(slots, "_set_honcho_client_workspace", lambda _slug: None)
     monkeypatch.setattr(
         slots, "_reseed_blank_defaults", lambda **kw: reseed_calls.append(kw)
     )
     return SimpleNamespace(
-        settings=settings, db_path=db_path, company=company, reseed_calls=reseed_calls
+        settings=settings,
+        db_path=db_path,
+        company=company,
+        reseed_calls=reseed_calls,
+        real_rebuild_vector_state=real_rebuild_vector_state,
     )
 
 
@@ -176,6 +181,96 @@ async def test_switch_round_trip_is_lossless(env: SimpleNamespace) -> None:
     assert _decision_summaries(env.db_path) == ["Beta decision"]
     assert (env.company / "docs" / "beta.md").exists()
     assert not (env.company / "docs" / "strategy.md").exists()
+
+
+async def test_a_switch_still_writes_the_sentinel_when_index_purges_fail(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ChromaDBStore.delete_documents`` raises when the store fails. The
+    rebuild runs after the live state is swapped and before the active-client
+    sentinel is written, so a purge that raises must not stop the switch."""
+    # Imported before ChromaDBStore is faked, so none of them binds the fake.
+    from openexecutive.knowledge import (
+        confluence_sync,
+        drive_sync,
+        loader,
+        notion_sync,
+        onedrive_sync,
+        retired_playbooks,
+    )
+    from openexecutive.knowledge import store as store_mod
+
+    _seed_live_company(env, "Acme Corp")
+    await create_client_slot(env.settings, display_name="Acme Corp", source="current")
+    await create_client_slot(env.settings, display_name="Beta Inc", source="blank")
+
+    purges: list[str] = []
+    resets: list[str] = []
+
+    def _fails(name: str) -> Any:
+        def purge(self: Any) -> None:
+            purges.append(name)
+            raise RuntimeError("index down")
+
+        return purge
+
+    class _IndexDown:
+        """Every purge is recorded, then fails. ``delete_company_docs`` is the
+        one the rebuild does not guard, so it succeeds."""
+
+        COMPANY_COLLECTION = "company_docs"
+        RESEARCH_COLLECTION = "research"
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def delete_company_docs(self) -> None:
+            purges.append("company docs")
+
+        def delete_documents(self, collection: str, where: dict[str, Any]) -> None:
+            purges.append(f"documents {where['type']}")
+            raise RuntimeError("index down")
+
+        delete_notion_docs = _fails("notion")
+        delete_attachment_docs = _fails("attachments")
+        delete_drive_docs = _fails("drive")
+        delete_onedrive_docs = _fails("onedrive")
+        delete_confluence_docs = _fails("confluence")
+
+    async def _no_ingest(path: Path, store: Any, **_: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(store_mod, "ChromaDBStore", _IndexDown)
+    monkeypatch.setattr(loader, "ingest_file", _no_ingest)
+    monkeypatch.setattr(retired_playbooks, "move_company_playbooks", lambda company_dir: [])
+    for name, mod in (
+        ("notion", notion_sync),
+        ("drive", drive_sync),
+        ("onedrive", onedrive_sync),
+        ("confluence", confluence_sync),
+    ):
+        monkeypatch.setattr(
+            mod, "reset_local_state", lambda _name=name, **_: resets.append(_name)
+        )
+    monkeypatch.setattr(slots, "_rebuild_vector_state", env.real_rebuild_vector_state)
+
+    result = await activate_client_slot(env.settings, "beta_inc")
+
+    assert get_active_client(env.settings) == "beta_inc"
+    assert result["slug"] == "beta_inc"
+    assert result["docs_indexed"] == 0
+    # All eight purges were attempted: one failure does not skip the rest.
+    assert purges == [
+        "company docs",
+        "documents recent_research",
+        "documents artifact",
+        "notion",
+        "attachments",
+        "drive",
+        "onedrive",
+        "confluence",
+    ]
+    assert resets == ["notion", "drive", "onedrive", "confluence"]
 
 
 async def test_generated_fixtures_survive_switches(env: SimpleNamespace) -> None:

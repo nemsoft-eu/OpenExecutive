@@ -5,39 +5,56 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import Icon from "@/components/Icon";
 import AboutYouCard from "@/components/settings/AboutYouCard";
+import FoldCard from "@/components/ui/FoldCard";
 import {
   forgetReflectionLesson,
   forgetWorkedOut,
   getHistory,
   getReflection,
   listStandingFacts,
+  listLearnedSkills,
+  listTopicPages,
   listWorkedOut,
   retireStandingFact,
+  type LearnedSkill,
   type ReflectionLesson,
   type ReflectionState,
   type StandingFact,
+  type TopicPage,
   type WorkedOutFigure,
 } from "@/lib/api";
 import type { HistoryNote } from "@/lib/history";
-import { lessonUseLine, totalUses, weekUseLine } from "@/lib/lessonUse";
+import { countLabel, foldsAboutYou } from "@/lib/folds";
+import { lessonUseLine } from "@/lib/lessonUse";
+import { useFolds } from "@/lib/useFolds";
+import { skillBadge, skillUseLine } from "@/lib/skillLines";
 import type { PulseData } from "./PulseHeader";
 import FirstLookMemory from "./FirstLookMemory";
-import { NewSinceCard } from "./MemoryChanges";
 import { Skeleton, formatDate } from "./shared";
+import { TopicsHome } from "./TopicsTab";
 
-// Memory → What it knows: three lists. About you (what it learned from
-// talking with you, and what you said); About the company (what you told it,
-// what it worked out and the projects it tracks, in one list that says where
-// each line came from); What I learned (the lessons, and where each was
-// used). The merge is on this screen only: each kind keeps its own store,
-// its own route and its own full screen (`?tab=`), where it is edited.
+// Memory → What it knows, in two views. The way in ("topics"): a search
+// box, the person's own You page, then their topic pages newest first (the
+// facts, decisions, figures and notes about a page show on it), then What I
+// learned and How I do things. Everything by kind ("everything", reached
+// from a link under it): About you (what it learned from talking with you,
+// and what you said) and About the company (what you told it and what it
+// worked out, in one list that says where each line came from). Each kind
+// keeps its own store, its own route and its own full screen (`?tab=`),
+// where it is edited. Each list folds to one line (FoldCard), closed until
+// opened; which are open is remembered in this browser.
+
+/** The folds on this screen, in page order, for "Open all". */
+export const KNOWS_FOLDS = ["about-you", "company", "learned", "skills"] as const;
+const FOLDS_KEY = "oe.memory.knows.open";
 
 const PREVIEW_NOTES = 3;
 const PREVIEW_COMPANY = 6;
 const PREVIEW_LESSONS = 5;
+const PREVIEW_SKILLS = 3;
 const COULD_NOT_LOAD = "Couldn't load this list. Try again in a moment.";
 
-type Source = "told" | "worked" | "project";
+type Source = "told" | "worked";
 
 interface CompanyRow {
   key: string;
@@ -54,7 +71,6 @@ interface CompanyRow {
 const TAG_STYLE: Record<Source, string> = {
   told: "bg-accent/10 text-accent",
   worked: "bg-emerald-500/10 text-emerald-600",
-  project: "bg-surface-overlay text-fg-muted",
 };
 
 /** "Nov 9", or with the year when it isn't this one. */
@@ -68,30 +84,13 @@ function shortDate(iso: string | null | undefined): string {
 
 function factDetail(f: StandingFact): string {
   const by = f.recorded_by_role === "teammate" ? ` · per ${f.recorded_by_name || "a teammate"}` : "";
-  if (f.status === "proposed") return `Waiting for your OK${by}`;
   const kind = f.decision ? (f.outcome ? `Decision · outcome: ${f.outcome}` : "Decision") : f.subject;
   return `${kind} · ${shortDate(f.created_at)}${by}`;
 }
 
-function Card({ id, title, description, flag, children }: {
-  id?: string;
-  title: string;
-  description: string;
-  flag?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <section id={id} className="rounded-2xl border border-line bg-surface-elevated p-5 sm:p-6 min-w-0 scroll-mt-20">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="text-base sm:text-lg font-semibold text-fg">{title}</h2>
-          <p className="mt-1 text-sm text-fg-muted leading-relaxed">{description}</p>
-        </div>
-        {flag}
-      </div>
-      <div className="mt-3">{children}</div>
-    </section>
-  );
+/** The line under a section's description, as on the full screen. */
+function Description({ children }: { children: ReactNode }) {
+  return <p className="mt-3 text-sm text-fg-muted leading-relaxed">{children}</p>;
 }
 
 function Loading() {
@@ -163,31 +162,42 @@ function MoreButton({ onClick, children }: { onClick: () => void; children: Reac
   );
 }
 
-export default function KnowsOverview({ pulse, lastVisit }: { pulse: PulseData; lastVisit: string | null }) {
+export default function KnowsOverview({
+  pulse,
+  view = "topics",
+}: {
+  pulse: PulseData;
+  /** The way in, or everything it keeps listed by kind. */
+  view?: "topics" | "everything";
+}) {
   const { data } = pulse;
-  const [facts, setFacts] = useState<{ rows: StandingFact[]; toApprove: number; retirable: Set<number> } | null>(null);
+  const [facts, setFacts] = useState<{ rows: StandingFact[]; retirable: Set<number> } | null>(null);
   // undefined while loading; null when this viewer keeps none.
   const [figures, setFigures] = useState<WorkedOutFigure[] | null | undefined>(undefined);
   const [reflection, setReflection] = useState<ReflectionState | null | undefined>(undefined);
+  const [skills, setSkills] = useState<LearnedSkill[] | null | undefined>(undefined);
+  const [topics, setTopics] = useState<TopicPage[] | null | undefined>(undefined);
   // A list that couldn't be read says so, rather than looking empty.
   const [failed, setFailed] = useState<{ facts?: boolean; figures?: boolean }>({});
   const [filter, setFilter] = useState<Source | "all">("all");
   const [allCompany, setAllCompany] = useState(false);
   const [allLessons, setAllLessons] = useState(false);
+  const folds = useFolds(FOLDS_KEY);
+  // Whether About you is folded: not when what you said couldn't be read.
+  const [aboutYouFolded, setAboutYouFolded] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
     listStandingFacts()
       .then((page) => {
         if (cancelled) return;
-        const proposed = page.can_review ? page.facts.filter((f) => f.status === "proposed") : [];
         const active = page.facts.filter((f) => f.status === "active" && f.kind !== "profile");
-        setFacts({ rows: [...proposed, ...active], toApprove: proposed.length, retirable: new Set(page.retirable_ids) });
+        setFacts({ rows: active, retirable: new Set(page.retirable_ids) });
       })
       .catch(() => {
         if (cancelled) return;
         setFailed((f) => ({ ...f, facts: true }));
-        setFacts({ rows: [], toApprove: 0, retirable: new Set() });
+        setFacts({ rows: [], retirable: new Set() });
       });
     listWorkedOut()
       .then((rows) => {
@@ -197,6 +207,20 @@ export default function KnowsOverview({ pulse, lastVisit }: { pulse: PulseData; 
         if (cancelled) return;
         setFailed((f) => ({ ...f, figures: true }));
         setFigures([]);
+      });
+    listLearnedSkills()
+      .then((rows) => {
+        if (!cancelled) setSkills(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setSkills(null);
+      });
+    listTopicPages()
+      .then((rows) => {
+        if (!cancelled) setTopics(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setTopics(null);
       });
     getReflection()
       .then((state) => {
@@ -258,24 +282,12 @@ export default function KnowsOverview({ pulse, lastVisit }: { pulse: PulseData; 
         },
       });
     }
-    for (const p of data.initiatives) {
-      const at = p.updated_at ?? p.created_at;
-      rows.push({
-        key: `project-${p.id}`,
-        source: "project",
-        title: p.title,
-        detail: `${p.status.charAt(0).toUpperCase()}${p.status.slice(1)} · ${shortDate(at)}`,
-        at: at ?? "",
-        href: "/memories?tab=initiatives",
-        tag: "Project",
-      });
-    }
     // The newest first, whatever kind it is.
     return rows.sort((a, b) => b.at.localeCompare(a.at));
   }, [data, facts, figures]);
 
   const counts = useMemo(() => {
-    const c = { told: 0, worked: 0, project: 0 };
+    const c = { told: 0, worked: 0 };
     for (const r of company ?? []) c[r.source] += 1;
     return c;
   }, [company]);
@@ -285,8 +297,14 @@ export default function KnowsOverview({ pulse, lastVisit }: { pulse: PulseData; 
   const severalPeople = new Set((lessons ?? []).map((l) => l.person_id)).size > 1;
 
   const learned = reflection?.learned_this_week ?? 0;
-  const used = totalUses(reflection?.used_this_week);
-  const usedWhere = weekUseLine(reflection?.used_this_week);
+
+  // The folds on the page now: a list that isn't offered to this person
+  // (null) has none, so "Close all" only counts what can be seen.
+  const shownFolds = KNOWS_FOLDS.filter((id) =>
+    view === "everything"
+      ? id === "company" || (id === "about-you" && aboutYouFolded)
+      : (id === "learned" && lessons !== null) || (id === "skills" && skills !== null),
+  );
 
   const chip = (id: Source | "all", label: string, n: number) => (
     <button
@@ -309,128 +327,204 @@ export default function KnowsOverview({ pulse, lastVisit }: { pulse: PulseData; 
 
   return (
     <div className="space-y-4">
-      {reflection && (
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-2xl bg-accent/10 px-5 py-3.5 text-[15px] text-fg">
-          <p className="min-w-0">
-            <span className="font-semibold">
-              {learned === 0
-                ? "Nothing new learned this week"
-                : `This week I learned ${learned} ${learned === 1 ? "thing" : "things"}`}
-            </span>
-            {used > 0 && ` and used what I know ${used} ${used === 1 ? "time" : "times"}: ${usedWhere}.`}
-            {used === 0 && "."}
-          </p>
-          <a href="#what-i-learned" className="shrink-0 text-sm font-semibold text-accent hover:underline">
-            See what
-          </a>
+      {view === "topics" && (
+        <>
+          <TopicsHome topics={topics} />
+          <FirstLookMemory />
+        </>
+      )}
+
+      {(view === "everything" || lessons !== null || skills !== null) && (
+        <div className="flex justify-end -mb-2">
+          <button
+            type="button"
+            onClick={() => folds.setAll(shownFolds, !folds.anyOpen(shownFolds))}
+            className="min-h-touch rounded-lg px-2 -mr-2 text-sm font-semibold text-accent hover:bg-surface-overlay transition-colors"
+          >
+            {folds.anyOpen(shownFolds) ? "Close all" : "Open all"}
+          </button>
         </div>
       )}
-      <NewSinceCard since={lastVisit} />
 
-      <AboutYouBlock />
-      <FirstLookMemory />
+      {view === "everything" && (
+        <>
+          <AboutYouBlock
+            fold={{
+              open: folds.isOpen("about-you"),
+              onToggle: () => folds.toggle("about-you"),
+              onFolded: setAboutYouFolded,
+            }}
+          />
 
-      <Card
-        title="About the company"
-        description="Everything it knows about the business, in one list. Each line says where it came from. Used in every answer."
-        flag={
-          facts && facts.toApprove > 0 ? (
-            <Link
-              href="/memories?tab=corrections"
-              className="shrink-0 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-500"
-            >
-              {facts.toApprove} to approve
-            </Link>
-          ) : undefined
-        }
-      >
-        {company === null ? (
-          <Loading />
-        ) : (
-          <>
-            <div className="flex flex-wrap gap-2">
-              {chip("all", "All", company.length)}
-              {chip("told", "You told me", counts.told)}
-              {figures !== null && chip("worked", "I worked it out", counts.worked)}
-              {chip("project", "Projects", counts.project)}
-            </div>
-            {(failed.facts || failed.figures) && <p className="mt-3 text-sm text-fg-muted">{COULD_NOT_LOAD}</p>}
-            {shownCompany.length === 0 ? (
-              <p className="mt-3 text-[15px] text-fg-muted">
-                Nothing yet. Tell it a fact or a correction in chat and it keeps it.
-              </p>
+          <FoldCard
+            icon="building"
+            title="About the company"
+            summary={
+              company === null
+                ? undefined
+                : company.length === 0
+                  ? "Nothing yet"
+                  : `Newest: ${company[0].title}`
+            }
+            count={company ? countLabel(company.length, "thing", "things") : undefined}
+            open={folds.isOpen("company")}
+            onToggle={() => folds.toggle("company")}
+          >
+            <Description>
+              Everything it knows about the business, in one list. Each line says where it came from. Used in every answer.
+            </Description>
+            {company === null ? (
+              <Loading />
             ) : (
-              <ul className="mt-1">
-                {(allCompany ? shownCompany : shownCompany.slice(0, PREVIEW_COMPANY)).map((r) => (
-                  <li key={r.key} className="flex items-start gap-3 py-3 border-t border-line first:border-t-0 min-w-0">
-                    <Link href={r.href} className="min-w-0 flex-1 group" title="Open to edit">
-                      <div className="text-[15px] font-semibold text-fg break-words line-clamp-2 group-hover:underline">{r.title}</div>
-                      <div className="text-sm text-fg-muted mt-0.5 break-words">{r.detail}</div>
-                    </Link>
-                    <div className="shrink-0 flex flex-wrap items-center justify-end gap-1">
-                      <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap ${TAG_STYLE[r.source]}`}>
-                        {r.tag}
-                      </span>
-                      {r.remove && <RemoveButton what={r.title} onRemove={r.remove} />}
-                    </div>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {chip("all", "All", company.length)}
+                  {chip("told", "You told me", counts.told)}
+                  {figures !== null && chip("worked", "I worked it out", counts.worked)}
+                </div>
+                {(failed.facts || failed.figures) && <p className="mt-3 text-sm text-fg-muted">{COULD_NOT_LOAD}</p>}
+                {shownCompany.length === 0 ? (
+                  <p className="mt-3 text-[15px] text-fg-muted">
+                    Nothing yet. Tell it a fact or a correction in chat and it keeps it.
+                  </p>
+                ) : (
+                  <ul className="mt-1">
+                    {(allCompany ? shownCompany : shownCompany.slice(0, PREVIEW_COMPANY)).map((r) => (
+                      <li key={r.key} className="flex items-start gap-3 py-3 border-t border-line first:border-t-0 min-w-0">
+                        <Link href={r.href} className="min-w-0 flex-1 group" title="Open to edit">
+                          <div className="text-[15px] font-semibold text-fg break-words line-clamp-2 group-hover:underline">{r.title}</div>
+                          <div className="text-sm text-fg-muted mt-0.5 break-words">{r.detail}</div>
+                        </Link>
+                        <div className="shrink-0 flex flex-wrap items-center justify-end gap-1">
+                          <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap ${TAG_STYLE[r.source]}`}>
+                            {r.tag}
+                          </span>
+                          {r.remove && <RemoveButton what={r.title} onRemove={r.remove} />}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {!allCompany && shownCompany.length > PREVIEW_COMPANY && (
+                  <MoreButton onClick={() => setAllCompany(true)}>All {shownCompany.length} ›</MoreButton>
+                )}
+              </>
             )}
-            {!allCompany && shownCompany.length > PREVIEW_COMPANY && (
-              <MoreButton onClick={() => setAllCompany(true)}>All {shownCompany.length} ›</MoreButton>
-            )}
-          </>
-        )}
-      </Card>
-
-      {lessons !== null && (
-        <Card
-          id="what-i-learned"
-          title="What I learned"
-          description="Lessons from our chats and your corrections. Each one is used everywhere: chat, 1:1s and email."
-        >
-          {lessons === undefined ? (
-            <Loading />
-          ) : lessons.length === 0 ? (
-            <p className="text-[15px] text-fg-muted">Nothing yet. What I learn from our chats shows up here.</p>
-          ) : (
-            <ul>
-              {(allLessons ? lessons : lessons.slice(0, PREVIEW_LESSONS)).map((l) => (
-                <li key={l.id} className="flex items-start gap-3 py-3 border-t border-line first:border-t-0 min-w-0">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[15px] font-semibold text-fg break-words">{l.text}</div>
-                    <div className="text-sm text-fg-muted mt-0.5 break-words">
-                      Learned {shortDate(l.created_at)} from a chat
-                      {severalPeople && l.person_name ? ` with ${l.person_name}` : ""} · {lessonUseLine(l.used_in)}
-                    </div>
-                  </div>
-                  <RemoveButton
-                    what={l.text}
-                    onRemove={async () => {
-                      await forgetReflectionLesson(l.id);
-                      setReflection((prev) =>
-                        prev ? { ...prev, lessons: prev.lessons.filter((x) => x.id !== l.id) } : prev,
-                      );
-                    }}
-                  />
-                </li>
-              ))}
-            </ul>
+          </FoldCard>
+          {olderAdvice > 0 && (
+            <Link href="/memories?tab=advice" className="inline-flex min-h-touch items-center px-1 text-sm text-fg-muted hover:underline">
+              Older advice ({olderAdvice})
+            </Link>
           )}
-          <div className="flex flex-wrap items-center gap-x-4">
-            {!allLessons && lessons !== undefined && lessons.length > PREVIEW_LESSONS && (
-              <MoreButton onClick={() => setAllLessons(true)}>All {lessons.length} ›</MoreButton>
-            )}
-            <MoreLink href="/memories?tab=reflection">How it&apos;s going</MoreLink>
-          </div>
-        </Card>
+        </>
       )}
 
-      {olderAdvice > 0 && (
-        <Link href="/memories?tab=advice" className="inline-flex min-h-touch items-center px-1 text-sm text-fg-muted hover:underline">
-          Older advice ({olderAdvice})
-        </Link>
+      {view === "topics" && (
+        <>
+          {lessons !== null && (
+            <FoldCard
+              id="what-i-learned"
+              icon="sparkles"
+              tone="emerald"
+              title="What I learned"
+              summary={
+                lessons === undefined ? undefined : lessons.length === 0 ? "Nothing yet" : `Newest: ${lessons[0].text}`
+              }
+              count={lessons ? countLabel(lessons.length, "lesson", "lessons") : undefined}
+              flag={learned > 0 ? { text: `${learned} this week`, tone: "emerald" } : undefined}
+              open={folds.isOpen("learned")}
+              onToggle={() => folds.toggle("learned")}
+            >
+              <Description>Lessons from our chats and your corrections. Each one is used everywhere: chat, 1:1s and email.</Description>
+              {lessons === undefined ? (
+                <Loading />
+              ) : lessons.length === 0 ? (
+                <p className="mt-3 text-[15px] text-fg-muted">Nothing yet. What I learn from our chats shows up here.</p>
+              ) : (
+                <ul className="mt-1">
+                  {(allLessons ? lessons : lessons.slice(0, PREVIEW_LESSONS)).map((l) => (
+                    <li key={l.id} className="flex items-start gap-3 py-3 border-t border-line first:border-t-0 min-w-0">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[15px] font-semibold text-fg break-words">{l.text}</div>
+                        <div className="text-sm text-fg-muted mt-0.5 break-words">
+                          Learned {shortDate(l.created_at)} from a chat
+                          {severalPeople && l.person_name ? ` with ${l.person_name}` : ""} · {lessonUseLine(l.used_in)}
+                        </div>
+                      </div>
+                      <RemoveButton
+                        what={l.text}
+                        onRemove={async () => {
+                          await forgetReflectionLesson(l.id);
+                          setReflection((prev) =>
+                            prev ? { ...prev, lessons: prev.lessons.filter((x) => x.id !== l.id) } : prev,
+                          );
+                        }}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex flex-wrap items-center gap-x-4">
+                {!allLessons && lessons !== undefined && lessons.length > PREVIEW_LESSONS && (
+                  <MoreButton onClick={() => setAllLessons(true)}>All {lessons.length} ›</MoreButton>
+                )}
+                <MoreLink href="/memories?tab=reflection">How it&apos;s going</MoreLink>
+              </div>
+            </FoldCard>
+          )}
+  
+          {skills !== null && (
+            <FoldCard
+              id="how-i-do-things"
+              icon="book"
+              tone="violet"
+              title="How I do things"
+              summary={
+                skills === undefined
+                  ? undefined
+                  : skills.length === 0
+                    ? "Nothing yet"
+                    : `${skills[0].name} · ${skillUseLine(skills[0])}`
+              }
+              count={skills ? countLabel(skills.length, "way", "ways") : undefined}
+              open={folds.isOpen("skills")}
+              onToggle={() => folds.toggle("skills")}
+            >
+              <Description>
+                When I finish a job that takes a few steps, I keep how I did it, so the next time goes quicker. You can change any of it.
+              </Description>
+              {skills === undefined ? (
+                <Loading />
+              ) : skills.length === 0 ? (
+                <p className="mt-3 text-[15px] text-fg-muted">Nothing yet. How I do your jobs shows up here.</p>
+              ) : (
+                <ul className="mt-1">
+                  {skills.slice(0, PREVIEW_SKILLS).map((s) => {
+                    const badge = skillBadge(s);
+                    return (
+                      <li key={s.id} className="py-3 border-t border-line first:border-t-0 min-w-0">
+                        <div className="text-[15px] font-semibold text-fg break-words">
+                          {s.name}
+                          {badge && <span className="ml-2 text-xs font-medium text-fg-muted">{badge}</span>}
+                        </div>
+                        <div className="text-sm text-fg-muted mt-0.5 break-words">{skillUseLine(s)}</div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {skills !== undefined && skills.length > 0 && (
+                <MoreLink href="/memories?tab=skills">{skills.length > PREVIEW_SKILLS ? `All ${skills.length}` : "Open"}</MoreLink>
+              )}
+            </FoldCard>
+          )}
+            <p className="px-1 text-sm text-fg-muted">
+              The facts, decisions, figures and notes it keeps show on the page they&apos;re about.{" "}
+              <Link href="/memories?tab=everything" className="font-semibold text-accent hover:underline">
+                See it all as one list ›
+              </Link>
+            </p>
+        </>
       )}
     </div>
   );
@@ -439,7 +533,12 @@ export default function KnowsOverview({ pulse, lastVisit }: { pulse: PulseData; 
 /** About you: what it learned from talking with you, with what you said
  *  under it in the same card. The caller's own, so anyone on the team may
  *  be shown this block. */
-export function AboutYouBlock() {
+export function AboutYouBlock({
+  fold,
+}: {
+  /** onFolded hears whether it ended up folded, so "Close all" counts it only then. */
+  fold?: { open: boolean; onToggle: () => void; onFolded?: (folded: boolean) => void };
+} = {}) {
   const [notes, setNotes] = useState<HistoryNote[] | null | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
@@ -454,9 +553,18 @@ export function AboutYouBlock() {
       cancelled = true;
     };
   }, []);
-  return (
+  // Without what you said (it couldn't be read) the card may have nothing to
+  // show at all, so it isn't folded behind a line that would open empty, and
+  // keeps its own title and frame.
+  const folded = foldsAboutYou(fold !== undefined, notes);
+  const onFolded = fold?.onFolded;
+  useEffect(() => {
+    onFolded?.(folded);
+  }, [onFolded, folded]);
+  const card = (
     <AboutYouCard
       title="About you"
+      bare={folded}
       description="Learned from talking with you. Remove any line that's wrong. Only you see this."
       footer={
         notes ? (
@@ -481,5 +589,21 @@ export function AboutYouBlock() {
         ) : undefined
       }
     />
+  );
+  if (!fold || !folded) return card;
+  return (
+    <FoldCard
+      icon="user"
+      tone="violet"
+      title="About you"
+      summary="Learned from talking with you. Only you see this."
+      count={notes ? countLabel(notes.length, "thing you said", "things you said") : undefined}
+      open={fold.open}
+      onToggle={fold.onToggle}
+    >
+      {/* The card mounts once what you said is known, so it never moves out
+          of the fold (and reloads) if that read then fails. */}
+      {notes === undefined ? <Loading /> : card}
+    </FoldCard>
   );
 }

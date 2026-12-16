@@ -182,7 +182,7 @@ def test_a_failed_label_mid_turn_does_not_leave_the_previous_one_standing() -> N
         items = _run_loop(provider, executive)
 
     acts = _activities(items)
-    assert [a["label"] for a in acts] == ["Sending a Slack DM…", "Working…"]
+    assert [a["label"] for a in acts] == ["Sending a Slack DM…", "Thinking it through…"]
     # One activity per sentinel, always.
     assert len(acts) == items.count(Executive._THINKING)
 
@@ -204,7 +204,7 @@ def test_labelling_failure_does_not_break_the_turn() -> None:
         items = _run_loop(provider, executive)
 
     # The label degrades to the honest fallback rather than vanishing.
-    assert [a["label"] for a in _activities(items)] == ["Working…"]
+    assert [a["label"] for a in _activities(items)] == ["Thinking it through…"]
     # The round still signals itself, and the loop still makes its follow-up
     # model call with the tool result — the specific label is all that was lost.
     assert Executive._THINKING in items

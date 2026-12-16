@@ -54,7 +54,7 @@ def test_the_alert_goes_to_the_principals_own_address_with_a_link(sent: list[dic
     assert call["person"] is OWNER and call["email_only"] is True
     assert call["label"] == "Vendor outage"
     assert call["text"] == (
-        "Vendor outage\n\nAcme is down.\n\nSuggested action: Call Acme\n\n"
+        "Vendor outage\n\nAcme is down.\n\nCall Acme\n\n"
         "[Open it on Home](https://app.example/?card=7)"
     )
 

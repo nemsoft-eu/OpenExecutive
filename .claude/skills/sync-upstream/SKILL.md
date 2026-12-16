@@ -1,6 +1,6 @@
 ---
 name: sync-upstream
-description: Merge upstream SenteLabsAI/OpenExecutive into the nemsoft fork. Use when asked to sync with upstream, pull in upstream changes, check how far behind upstream we are, or resolve a fork/upstream merge. Encodes the remote-naming trap, the conflict hotspot map, the fork-invariant checklist, and the gate.
+description: Merge upstream ForeactLabs/OpenExecutive (formerly SenteLabsAI) into the nemsoft fork. Use when asked to sync with upstream, pull in upstream changes, check how far behind upstream we are, or resolve a fork/upstream merge. Encodes the remote-naming trap, the conflict hotspot map, the fork-invariant checklist, and the gate.
 ---
 
 # sync-upstream
@@ -14,6 +14,9 @@ lands roughly 35 commits a week, so the gap compounds fast if skipped.
 origin   → github.com/SenteLabsAI/OpenExecutive   ← UPSTREAM (not ours)
 nemsoft  → github.com/nemsoft-eu/OpenExecutive    ← OUR FORK
 ```
+
+Upstream was renamed to `ForeactLabs/OpenExecutive` (December 2026). The old
+`origin` URL still works by redirect; use the new name with `gh --repo`.
 
 `origin` is **not** our repo. Every habit that says "push to origin" is wrong
 here and would push fork commits at upstream. Always name the remote explicitly:
@@ -174,6 +177,17 @@ grep -n "_dm_recipient_on_roster" packages/core/openexecutive/orchestrator/sched
 
 Finally, re-read every "the only …" / "today X is the only …" / "never" claim in
 the touched files. Post-merge most of them are false.
+
+**Classify every new upstream table.** `memory/company_tables.py` and its test
+are fork-only, so upstream never adds its own tables there. Run
+`tests/unit/test_company_tables.py` straight after the merge: its failure lists
+every unclassified `CREATE TABLE`, which is the authoritative set. A filename
+preview undercounts it (2026-12-16: the preview found 5 new tables, the test 12).
+
+**Port fork-only senders to `scheduler.notices`.** Upstream's
+`test_notices.py::test_every_feature_words_what_it_sends_through_the_one_sender`
+fails on any fork module that calls `deliver_to_person` without going through
+`scheduler.notices` (2026-12-16: `integrations/progress_updates.py`).
 
 ## Step 6 — fork-invariant checklist
 

@@ -75,6 +75,14 @@ SEVERITY_HIGH = "high"
 DECISION_ALERT_SOURCE = "decision_scheduling"
 DECISION_INSTANCE_TAG_PREFIX = "decision_instance:"
 
+# The cards for one held step: a step Approvals held (orchestrator.levels,
+# a department's: orchestrator.department_gate) and one Your rules, Careful
+# or In training held (orchestrator.take_the_lead). The one list of them:
+# every page and app shows both alike, under the reply in the chat that
+# held them (``api.routes.decisions.get_decision`` says ``held_step``), so
+# no screen checks a card's kind on its own.
+HELD_STEP_CLASSES = frozenset({"department_action", "take_the_lead_action"})
+
 
 def decision_alert_external_id(instance_id: int) -> str:
     """The alerts.external_id (and dedup_key) for instance ``instance_id``."""
@@ -422,15 +430,21 @@ def finish_execution(
         return result.rowcount == 1
 
 
-def release_claim(instance_id: int, db_path: Path | None = None) -> bool:
+def release_claim(
+    instance_id: int, db_path: Path | None = None, *, proposed_payload: dict[str, Any] | None = None,
+) -> bool:
     """executing → proposed, compare-and-set: nothing was done, so the
-    decision is back where it was, waiting on someone."""
+    decision is back where it was, waiting on someone. With
+    ``proposed_payload``, it waits with that payload, set in the same write
+    (an edit made on the tap that didn't go), so nobody can claim it in
+    between with the old one."""
+    sql = "UPDATE decision_instances SET status = ?, resolver_person_id = NULL"
+    params: tuple[Any, ...] = (STATUS_PROPOSED,)
+    if proposed_payload is not None:
+        sql += ", proposed_payload_json = ?"
+        params = (*params, json.dumps(proposed_payload))
     with _get_conn(db_path or _db_path()) as conn:
-        result = conn.execute(
-            "UPDATE decision_instances SET status = ?, resolver_person_id = NULL "
-            "WHERE id = ? AND status = ?",
-            (STATUS_PROPOSED, instance_id, STATUS_EXECUTING),
-        )
+        result = conn.execute(f"{sql} WHERE id = ? AND status = ?", (*params, instance_id, STATUS_EXECUTING))
         return result.rowcount == 1
 
 
@@ -586,6 +600,22 @@ def list_instances(
     with _get_conn(db_path or _db_path()) as conn:
         rows = conn.execute(sql, params).fetchall()
     return [DecisionInstance(**dict(r)) for r in rows]
+
+
+def threads_with_source(
+    decision_class: str, approver_person_id: int, source: str, *, db_path: Path | None = None,
+) -> set[str]:
+    """The ``thread_id`` of every ``decision_class`` card of
+    ``approver_person_id`` whose payload ``source`` is ``source``, whatever
+    its status, however old."""
+    sql = (
+        "SELECT json_extract(proposed_payload_json, '$.thread_id') FROM decision_instances "
+        "WHERE decision_class = ? AND approver_person_id = ? "
+        "AND json_valid(proposed_payload_json) AND json_extract(proposed_payload_json, '$.source') = ?"
+    )
+    with _get_conn(db_path or _db_path()) as conn:
+        rows = conn.execute(sql, (decision_class, approver_person_id, source)).fetchall()
+    return {str(r[0]) for r in rows if r[0]}
 
 
 def list_for_approver_since(

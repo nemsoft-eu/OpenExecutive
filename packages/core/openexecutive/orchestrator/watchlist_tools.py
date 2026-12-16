@@ -362,7 +362,7 @@ PROPOSE_WATCH_TOOL: dict[str, Any] = {
     "name": "propose_watch",
     "description": (
         "Propose an ongoing external source for the company to monitor, tied "
-        "to a named company entity (a competitor, vendor, ticker or initiative "
+        "to a named company entity (a competitor, vendor or ticker "
         "from the company context). Policy code decides: a proposal grounded in "
         "company data and backed by a verified finding is added on its own; "
         "anything you are not sure about becomes a suggestion the principal "
@@ -392,7 +392,7 @@ PROPOSE_WATCH_TOOL: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "The company-context entity this watch is about, by name — a "
-                    "competitor, vendor, ticker, initiative or the company itself."
+                    "competitor, vendor, ticker or the company itself."
                 ),
             },
             "rationale": {

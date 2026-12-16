@@ -179,9 +179,6 @@ def test_solo_dept_cadence_row_is_retired_without_running_or_chaining(
     assert "solo" in row.last_error
     assert _count(_isolated, "dept_cadence") == 0  # nothing chained
     assert alert_store.list_alerts(limit=10) == []  # and no approval card
-    from openexecutive.scheduler.nudge_engine import _dept_cadence_recent
-
-    assert not _dept_cadence_recent("finance", datetime.now(UTC) - timedelta(days=1))
 
 
 def test_a_check_in_running_across_the_switch_does_not_chain(_isolated: Path) -> None:

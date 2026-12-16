@@ -9,7 +9,6 @@ from openexecutive.memory.episodic import (
     delete_advice,
     delete_decision,
     delete_initiative,
-    format_for_prompt,
     get_advice,
     get_decision,
     get_initiative,
@@ -36,14 +35,9 @@ def db(tmp_path: Path) -> Path:
 
 @pytest.fixture(autouse=True)
 def _no_audit_writes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep `memory_extraction` rows out of the default `./episodic_memory.db`.
-
-    `_audit_extraction` calls `openexecutive.audit.log_event`, which targets
-    the default DB regardless of the `db_path` the extraction was given. The
-    tests below that drive `extract_and_store` therefore leak rows that other
-    modules read back as real data — visible only in a full-suite run, which
-    is the audit-log pollution trap in CLAUDE.md.
-    """
+    """Keep audit rows out of the default `./episodic_memory.db`: the audit
+    logger targets it regardless of the `db_path` a test passes (the
+    audit-log pollution trap in CLAUDE.md)."""
     monkeypatch.setattr(
         "openexecutive.audit.log_event", lambda *a, **kw: None, raising=False
     )
@@ -112,23 +106,6 @@ def test_advice_crud(db: Path) -> None:
 
     assert delete_advice(advice.id, db_path=db) is True
     assert list_advice(db_path=db) == []
-
-
-def test_format_for_prompt_empty_when_no_data(db: Path) -> None:
-    assert format_for_prompt(db_path=db) == ""
-
-
-def test_format_for_prompt_renders_only_initiatives(db: Path) -> None:
-    """Decisions are standing facts now and render in that block; advice is
-    no longer kept, so neither shows here."""
-    store_decision("strategy", "Expand to EU", rationale="Larger market", db_path=db)
-    store_advice("finance", "Should we raise?", "Yes, raise in Q3.", db_path=db)
-    store_initiative("Hire CFO", "active", "Find a CFO by Q2", db_path=db)
-
-    rendered = format_for_prompt(db_path=db, session_id="discord:thread:A")
-    assert rendered.startswith("Active initiatives:")
-    assert "Hire CFO" in rendered
-    assert "Expand to EU" not in rendered and "raise in Q3" not in rendered
 
 
 def _backdate_advice(db: Path, advice_id: int, days_ago: int) -> None:
@@ -206,15 +183,6 @@ def test_get_recent_advice_scoped_excludes_other_sessions(db: Path) -> None:
     assert scoped[0].domain == "hr"
 
 
-def test_format_for_prompt_scoped_empty_when_no_session_data(db: Path) -> None:
-    """A session with no extracted decisions/advice gets empty episodic context."""
-    store_decision("finance", "Someone else's decision", session_id="discord:thread:other", db_path=db)
-
-    prompt = format_for_prompt(db_path=db, session_id="discord:thread:mine")
-    # No decisions for this session; initiatives empty too
-    assert prompt == ""
-
-
 def test_dedup_still_works_within_same_session(db: Path) -> None:
     """Dedup should still prevent the same decision from being stored twice in
     the same session within 7 days."""
@@ -238,231 +206,6 @@ def test_initialize_db_migration_idempotent(db: Path) -> None:
         conn.close()
     assert "session_id" in decisions_cols
     assert "session_id" in advice_cols
-
-
-def test_extract_and_store_includes_existing_initiatives_in_user_turn(
-    db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The extraction LLM must see currently-active initiatives so it reuses
-    canonical titles instead of inventing new variants. Without this we
-    accumulate many rows for the same real-world project under variant names."""
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from openexecutive.memory import episodic as ep
-
-    store_initiative("AI Opportunity Assessment", "active", "x", db_path=db)
-    store_initiative("Karel soft-launch", "active", "y", db_path=db)
-
-    create_mock = AsyncMock(return_value=SimpleNamespace(content=[]))
-    fake_provider = SimpleNamespace(messages_create=create_mock)
-    monkeypatch.setattr("openexecutive.providers.get_provider", lambda _m: fake_provider)
-    monkeypatch.setattr(
-        "openexecutive.config.get_settings",
-        lambda: SimpleNamespace(routing_model="claude-test"),
-    )
-
-    asyncio.run(ep.extract_and_store("user message", "assistant response", db_path=db))
-
-    kwargs = create_mock.await_args.kwargs
-    user_content = kwargs["messages"][0]["content"]
-    assert "EXISTING ACTIVE INITIATIVES" in user_content
-    assert "AI Opportunity Assessment" in user_content
-    assert "Karel soft-launch" in user_content
-    assert "USER QUESTION:\nuser message" in user_content
-
-
-def test_extract_and_store_omits_block_when_no_active_initiatives(
-    db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With no active initiatives, the block is omitted entirely — don't waste
-    tokens on an empty header that would confuse the model."""
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from openexecutive.memory import episodic as ep
-
-    create_mock = AsyncMock(return_value=SimpleNamespace(content=[]))
-    fake_provider = SimpleNamespace(messages_create=create_mock)
-    monkeypatch.setattr("openexecutive.providers.get_provider", lambda _m: fake_provider)
-    monkeypatch.setattr(
-        "openexecutive.config.get_settings",
-        lambda: SimpleNamespace(routing_model="claude-test"),
-    )
-
-    asyncio.run(ep.extract_and_store("u", "a", db_path=db))
-
-    kwargs = create_mock.await_args.kwargs
-    user_content = kwargs["messages"][0]["content"]
-    assert "EXISTING ACTIVE INITIATIVES" not in user_content
-    assert user_content.startswith("USER QUESTION:")
-
-
-def test_extraction_prompt_includes_source_attribution_rule() -> None:
-    """The extraction LLM kept logging the executive's recommendations as user
-    commitments because the prompt only said 'the user explicitly committed' —
-    it never spelled out that prescriptive prose in the EXECUTIVE RESPONSE block
-    is a proposal, not a commitment. If a future edit drops this clause, the
-    over-logging regression returns. Guard the wording so refactors notice.
-    """
-    from openexecutive.memory.episodic import _EXTRACTION_SYSTEM, _EXTRACTION_TOOL
-
-    # The system prompt must call out source attribution explicitly.
-    assert "Source attribution" in _EXTRACTION_SYSTEM
-    assert "USER QUESTION" in _EXTRACTION_SYSTEM
-    assert "EXECUTIVE RESPONSE" in _EXTRACTION_SYSTEM
-    assert "proposal" in _EXTRACTION_SYSTEM.lower()
-
-    # The initiatives schema description must restate
-    # the USER-only attribution rule so the LLM sees it at field level too.
-    tool_desc = _EXTRACTION_TOOL["description"]
-    assert "USER QUESTION" in tool_desc
-
-    props = _EXTRACTION_TOOL["input_schema"]["properties"]
-    for field in ("initiatives",):
-        field_desc = props[field]["description"]
-        assert "USER" in field_desc, (
-            f"{field} description must mention USER attribution: {field_desc!r}"
-        )
-
-
-def test_extraction_gate_has_no_length_floor() -> None:
-    """The floor was removed, not moved.
-
-    It began as a combined user+assistant length and discarded short
-    instructions answered at length. Relocating it to the user's side only
-    relocates the bug: "Do B." (5 chars) and "Done" (4) differ by one
-    character and mean opposite things, so no threshold separates them.
-    `_is_valid_user_commitment` is the gate that actually tests for a
-    commitment.
-    """
-    from unittest.mock import patch
-
-    from openexecutive.memory import episodic
-    from openexecutive.orchestrator.session import Session
-
-    web = Session(from_web_chat=True)
-    # A single-user install: no principal on the roster yet.
-    with patch("openexecutive.people.store.find_principal_person", return_value=None):
-        for decision in ("Do B.", "Approve option B.", "Kill it.", "no, drop that"):
-            assert episodic.should_extract(decision, session=web)
-        for blank in ("", "  "):
-            assert not episodic.should_extract(blank, session=web)
-    assert not hasattr(episodic, "MIN_USER_CHARS_FOR_EXTRACTION")
-    assert not hasattr(episodic, "MIN_TURN_CHARS_FOR_EXTRACTION")
-
-
-def test_executive_call_sites_use_the_shared_gate() -> None:
-    """Every `schedule_extraction` in executive.py must be guarded by a bare
-    `should_extract(...)` call and nothing else.
-
-    Checked against the parsed syntax tree rather than the source text. A
-    string search pins yesterday's spelling: `if should_extract(user_message)
-    and len(user_message) >= 200:` re-introduces the exact defect this work
-    removed — a length floor at the call site — while still containing the
-    substring a `count(...)` assertion looks for. The AST sees the extra
-    condition.
-
-    The call sites live inside long async streaming methods that are not
-    unit-testable end-to-end, which is why the guard is pinned structurally
-    rather than by driving it.
-    """
-    import ast
-    import inspect
-
-    from openexecutive.orchestrator import executive
-
-    tree = ast.parse(inspect.getsource(executive))
-
-    def _calls_schedule(node: ast.AST) -> bool:
-        return any(
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Name)
-            and n.func.id == "schedule_extraction"
-            for n in ast.walk(node)
-        )
-
-    guards = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.If) and _calls_schedule(node)
-    ]
-    assert len(guards) == 2, (
-        "expected exactly two guarded extraction sites (stream_chat and "
-        f"stream_chat_with_committee), found {len(guards)}"
-    )
-
-    for guard in guards:
-        test = guard.test
-        assert isinstance(test, ast.Call), (
-            f"line {guard.lineno}: the guard must be a bare should_extract(...) "
-            f"call, not {type(test).__name__} — an `and len(...) >= N` clause "
-            "is the length floor coming back"
-        )
-        assert isinstance(test.func, ast.Name) and test.func.id == "should_extract", (
-            f"line {guard.lineno}: guard must call should_extract"
-        )
-        # The speaker's own words (`memory_text` when given), not the prompt:
-        # a quoted Executive email or a briefing card's body in the prompt
-        # would satisfy the verbatim-quote gate with the Executive's words.
-        assert [a.id for a in test.args if isinstance(a, ast.Name)] == ["speaker_text"], (
-            f"line {guard.lineno}: guard must read speaker_text, not the prompt"
-        )
-        # The speaker check is not optional: a channel turn carries someone
-        # else's words, and the quote validator cannot tell whose they are.
-        # The session is what names the surface and the speaker
-        # (`content_trust.principal_speaking`).
-        assert {kw.arg for kw in test.keywords} == {"session"}, (
-            f"line {guard.lineno}: guard must pass the turn's session"
-        )
-
-    # No extraction may be scheduled outside a guard.
-    guarded = {id(n) for g in guards for n in ast.walk(g)}
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "schedule_extraction"
-        ):
-            assert id(node) in guarded, f"line {node.lineno}: unguarded extraction"
-
-
-# ---------------------------------------------------------------------------
-# user_commitment_quote validator + schema enforcement
-#
-# These tests pin the structural fix added after PR #227 shipped: the
-# prompt-only approach kept losing — even with the source-attribution rule
-# in three places, the extraction LLM still logged the executive's
-# recommendations as user commitments (see decision #258, 2026-05-27).
-# The fix makes every item carry a `user_commitment_quote` that must:
-#   (a) actually appear in the USER QUESTION text, and
-#   (b) not end in a question mark.
-# A deterministic post-LLM validator drops items that fail. These tests
-# guard the schema fields, the validator's rules, and the drop behaviour.
-# ---------------------------------------------------------------------------
-
-
-def test_extraction_schema_requires_user_commitment_quote_on_every_item() -> None:
-    """All three item types must require a user_commitment_quote so the LLM
-    can't ship an item without quoting the user. If a future refactor drops
-    the field from one category, the over-attribution bug returns there.
-    """
-    from openexecutive.memory.episodic import _EXTRACTION_TOOL
-
-    props = _EXTRACTION_TOOL["input_schema"]["properties"]
-    assert set(props) == {"initiatives"}, "decisions and advice are no longer extracted"
-    for field in ("initiatives",):
-        item_schema = props[field]["items"]
-        item_props = item_schema["properties"]
-        required = item_schema["required"]
-        assert "user_commitment_quote" in item_props, (
-            f"{field} item schema is missing user_commitment_quote property"
-        )
-        assert "user_commitment_quote" in required, (
-            f"{field} item schema does not REQUIRE user_commitment_quote"
-        )
 
 
 def test_is_valid_user_commitment_accepts_real_declarative_quote() -> None:
@@ -631,52 +374,3 @@ def test_is_valid_user_commitment_treats_newline_as_sentence_terminator() -> Non
         "OK, going with fixed POC\n\nShould we do a midpoint demo?",
     ) is True
 
-
-def test_extract_and_store_drops_initiative_with_hallucinated_quote(
-    db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If the LLM invents a quote the user never said, drop the initiative
-    even though the title and summary read plausibly.
-    """
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from openexecutive.memory import episodic as ep
-
-    fake_tool_use = SimpleNamespace(
-        type="tool_use",
-        name="store_memories",
-        input={
-            "decisions": [],
-            "initiatives": [
-                {
-                    "title": "Synchrony POC",
-                    "status": "planned",
-                    "summary": "Fixed-scope POC for the Synchrony account.",
-                    "user_commitment_quote": "we're kicking off the Synchrony POC next week",
-                }
-            ],
-            "advice": [],
-        },
-    )
-    fake_response = SimpleNamespace(content=[fake_tool_use])
-    create_mock = AsyncMock(return_value=fake_response)
-    fake_provider = SimpleNamespace(messages_create=create_mock)
-    monkeypatch.setattr("openexecutive.providers.get_provider", lambda _m: fake_provider)
-    monkeypatch.setattr(
-        "openexecutive.config.get_settings",
-        lambda: SimpleNamespace(routing_model="claude-test"),
-    )
-
-    # User never said anything resembling the quote.
-    user_msg = "How should I think about the Synchrony opportunity?"
-    asst_msg = "Here's what I'd do for Synchrony..."
-    asyncio.run(ep.extract_and_store(user_msg, asst_msg, db_path=db))
-
-    assert ep.list_initiatives(db_path=db) == [], (
-        "initiative with hallucinated user_commitment_quote must be dropped"
-    )
-    assert create_mock.await_count == 2, (
-        "a bad quote earns one corrective call; the replayed quote is rejected again"
-    )

@@ -42,6 +42,7 @@ from openexecutive.providers.feature_gate import (
     FeatureSpec,
     apply_feature_gates,
     fit_claude_generation,
+    pictures_as_notes,
     relax_forced_tool_choice,
 )
 from openexecutive.providers.translator import (
@@ -57,6 +58,16 @@ logger = logging.getLogger(__name__)
 # be on for an agent that was previously parked on a model where it was a
 # silent no-op — one log line per model per process makes that visible.
 _reasoning_announced: set[str] = set()
+
+
+def _seen_pictures(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """``kwargs`` as they may go to ``model``: a picture the person sent
+    stays for a model that can see it (``registry.sees_images``), and is a
+    note for any other, whichever caller built the request (the Executive's
+    loop, the committee's revision, a specialist)."""
+    from openexecutive.providers.registry import sees_images
+
+    return kwargs if sees_images(model) else pictures_as_notes(kwargs)
 
 
 def _announce_reasoning(slug: str, body: dict[str, Any]) -> None:
@@ -252,7 +263,7 @@ class OpenAICompatibleProvider:
         # Fitted before the gate, so a backend whose spec takes no thinking
         # (a local gateway serving a Claude slug) drops the added field too.
         gated = apply_feature_gates(
-            spec, fit_claude_generation(slug, relax_forced_tool_choice(slug, kwargs))
+            spec, fit_claude_generation(slug, relax_forced_tool_choice(slug, _seen_pictures(model, kwargs)))
         )
         body = to_openai_request(
             slug, gated, include_usage=self._include_usage_accounting
@@ -285,7 +296,7 @@ class OpenAICompatibleProvider:
         # Fitted before the gate, so a backend whose spec takes no thinking
         # (a local gateway serving a Claude slug) drops the added field too.
         gated = apply_feature_gates(
-            spec, fit_claude_generation(slug, relax_forced_tool_choice(slug, kwargs))
+            spec, fit_claude_generation(slug, relax_forced_tool_choice(slug, _seen_pictures(model, kwargs)))
         )
         body = to_openai_request(
             slug, gated, include_usage=self._include_usage_accounting

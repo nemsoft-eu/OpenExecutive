@@ -10,6 +10,7 @@ the person who set it, and nothing runs when it fires.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime, time, timedelta
@@ -25,8 +26,8 @@ REMIND_ME_TOOL: dict[str, Any] = {
     "name": REMIND_ME,
     "description": (
         "Set a reminder for the person you are speaking with: at `when` they get "
-        "`text` from you as a message on their own channel (Slack, Discord, "
-        "Telegram or email). It goes to them alone, exactly as written, with links "
+        "`text` from you as a message, in this chat when they are asking in the app's "
+        "chat, else on their own channel (Slack, Discord, Telegram or email). It goes to them alone, exactly as written, with links "
         "and addresses taken out. Use it for \"remind me Friday to reply to Dana\". "
         "Write `text` as what they should do, in a line. `when` is a local date and "
         "time, e.g. 2026-10-10T09:00 (a date alone means 9:00)."
@@ -65,6 +66,15 @@ def parse_when(value: str, now: datetime) -> datetime | str:
     return parsed
 
 
+def _quiet(check: Any, *args: Any) -> bool:
+    """``check(*args)``, False when it can't be read."""
+    try:
+        return bool(check(*args))
+    except Exception:
+        logger.warning("remind_me: couldn't read the chat", exc_info=True)
+        return False
+
+
 async def handle_remind_me(tool_input: dict[str, Any]) -> str:
     from openexecutive.audit import log_event
     from openexecutive.delegation import reminders
@@ -81,7 +91,20 @@ async def handle_remind_me(tool_input: dict[str, Any]) -> str:
     text = reminders.clean_text(str(tool_input.get("text") or ""))
     if not text or text == "[link]":
         return _error("Pass `text`: what to remind them of, in words.")
-    if not delivery_order(writer.person, email_ready=email_ready()):
+    # Asked in the app's chat: it is posted back in this chat when due.
+    from openexecutive.orchestrator.schedule_tools import current_session
+    from openexecutive.scheduler.runner import own_private_chat
+
+    turn = current_session.get()
+    chat_id = (
+        str(turn.session_id) if turn is not None and getattr(turn, "from_web_chat", False)
+        and getattr(turn, "session_id", None) else None
+    )
+    # Only their own chat that nobody else reads: a reminder goes to them alone.
+    if chat_id is not None and not await asyncio.to_thread(_quiet, own_private_chat, writer.person, chat_id):
+        chat_id = None
+    reachable = bool(delivery_order(writer.person, email_ready=email_ready()))
+    if chat_id is None and not reachable:
         return _error("I have no way to reach them on their own (no DM or email set up), so I can't remind them.")
     pinned = writer.pinned
     if getattr(pinned, "reminders", 0) >= REMINDERS_PER_TURN:
@@ -94,7 +117,7 @@ async def handle_remind_me(tool_input: dict[str, Any]) -> str:
         return _error("Couldn't check their reminders just now. Try again in a moment.")
     pinned.reminders = getattr(pinned, "reminders", 0) + 1
     try:
-        reminder_id = reminders.add(writer.person.id, text, when, now=now)
+        reminder_id = reminders.add(writer.person.id, text, when, now=now, session_id=chat_id)
     except Exception:
         pinned.reminders -= 1
         logger.warning("remind_me: couldn't store the reminder", exc_info=True)
@@ -109,7 +132,10 @@ async def handle_remind_me(tool_input: dict[str, Any]) -> str:
         "status": "set",
         "when": when.strftime("%a %d %b %Y, %H:%M %Z").strip(),
         "text": text,
-        "note": "It goes to them alone, as this text, at that time.",
+        "note": "It goes to them alone, as this text, at that time"
+                + (", here in this chat." if chat_id else ".")
+                + (" If they delete this chat first, it can't reach them."
+                   if chat_id and not reachable else ""),
     })
 
 

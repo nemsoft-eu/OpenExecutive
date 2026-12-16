@@ -20,6 +20,7 @@ from openexecutive.orchestrator.reading import (
     CUT_OFF_RESULT,
     FULL_NOTE,
     MAX_EMPTY_CUT_ROUNDS,
+    PRESS_REPEAT_LIMIT,
     REPEAT_LIMIT,
     REPEATING_NOTE,
     STEPS_NOTE,
@@ -118,6 +119,26 @@ async def test_a_call_that_keeps_coming_back_the_same_writes_up() -> None:
     done = await _run(model, run_call)
     assert done.ended == "repeating" and done.text == "It kept saying busy."
     assert len(model.requests) == REPEAT_LIMIT + 1
+    assert model.requests[-1]["messages"][-1]["content"][-1] == {"type": "text", "text": REPEATING_NOTE}
+
+
+@pytest.mark.asyncio
+async def test_a_press_that_never_changes_anything_writes_up_before_the_step_cap() -> None:
+    """A press answers "done" whether or not anything moved (a disabled
+    Next): pressed blind, once a round, the turn ends as a repeat at
+    PRESS_REPEAT_LIMIT, well before its rounds run out."""
+    async def run_call(_use: dict[str, Any]) -> str:
+        return '{"done": true, "clicked": "Next"}'
+
+    def reply(n: int, kw: dict[str, Any]) -> Any:
+        if kw.get("tool_choice") == {"type": "none"}:
+            return _answer("Next didn't move the page.")
+        return _calls(_use("browser_click", {"ref": 12}, f"t{n}"))
+
+    model = _Model(reply)
+    done = await _run(model, run_call, max_rounds=40)
+    assert done.ended == "repeating" and done.text == "Next didn't move the page."
+    assert PRESS_REPEAT_LIMIT < 40 and len(model.requests) == PRESS_REPEAT_LIMIT + 1
     assert model.requests[-1]["messages"][-1]["content"][-1] == {"type": "text", "text": REPEATING_NOTE}
 
 

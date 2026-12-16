@@ -132,3 +132,20 @@ export const EFFECT_HINT: Record<LeadRuleEffect, string> = {
   wait: "Always waits for your yes, on every level.",
   go: "Goes without asking on Balanced and Hands-off. Careful and In training still hold it.",
 };
+
+/**
+ * The Next time rule to add once a card's yes went through: the offer
+ * chosen as one of the card's choices, else the one picked in the box,
+ * and none when the offers aren't shown or the step wasn't carried out.
+ */
+export async function ruleAfterYes<T>(
+  offers: readonly T[],
+  shown: boolean,
+  chosen: number | undefined,
+  pick: number,
+  went: () => Promise<boolean> | boolean,
+): Promise<T | null> {
+  const at = chosen ?? pick;
+  const offer = shown && at >= 0 ? (offers[at] ?? null) : null;
+  return offer !== null && (await went()) ? offer : null;
+}

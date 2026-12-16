@@ -399,7 +399,7 @@ def test_a_taps_outcome_is_recorded_apart_from_its_choice() -> None:
     assert channel_cards.outcome_of(channel_cards.CHANGED) == "changed"
 
 
-def test_a_card_that_can_teach_offers_on_its_own_next_time(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_executives_training_card_needs_no_next_time_button(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace as NS
 
     teaching = NS(id=7, decision_class="take_the_lead_action", approver_person_id=1,
@@ -408,11 +408,20 @@ def test_a_card_that_can_teach_offers_on_its_own_next_time(monkeypatch: pytest.M
                proposed_payload_json=json.dumps({"kind": "level"}))
     cards = {7: teaching, 8: plain}
     monkeypatch.setattr("openexecutive.memory.decision_ledger.get_decision_instance", lambda i, **k: cards.get(i))
-    def labelled(card: int) -> tuple[tuple[str, str], ...]:
-        return tuple((label, channel_cards.choice_of(data)) for label, data in channel_cards.card_options(card, ""))
+    def labelled(card: int, shown: str = "") -> tuple[tuple[str, str], ...]:
+        return tuple((label, channel_cards.choice_of(data)) for label, data in channel_cards.card_options(card, shown))
 
-    assert labelled(7) == (("Do it", "a"), ("Do it, and do this on its own next time", "n"), ("Skip", "s"))
+    # In training asks once: a card that says its Do it allows the kind
+    # carries that on its Do it; one that doesn't say so only does the step.
+    monkeypatch.setattr("openexecutive.people.store.find_principal_person", lambda: NS(id=1))
+    monkeypatch.setattr("openexecutive.orchestrator.take_the_lead.room_for", lambda key, **k: True)
+    says = f"Waiting for your OK\n\n{channel_cards.LEARNS} Message Sam."
+    assert labelled(7, says) == (("Do it", channel_cards.ALLOW), ("Skip", "s"))
+    assert labelled(7, "Waiting for your OK") == (("Do it", "a"), ("Skip", "s"))
     assert labelled(8) == (("Do it", "a"), ("Skip", "s"))
+    # A step's own text that only reads like the line is just the step.
+    assert labelled(8, f"Text: hi\n\n{channel_cards.LEARNS} Message Sam.") == (("Do it", "a"), ("Skip", "s"))
+    assert labelled(7, f"Text: hi\n\n{channel_cards.LEARNS} Something else.") == (("Do it", "a"), ("Skip", "s"))
     # A held step's button says its own verb, as on the app's card.
     cards[9] = NS(id=9, decision_class="take_the_lead_action", approver_person_id=1,
                   proposed_payload_json=json.dumps({
@@ -449,6 +458,22 @@ def test_a_tap_on_on_its_own_approves_and_allows(monkeypatch: pytest.MonkeyPatch
         tapped = channel_cards.Choice(7, choice, shown)
         assert asyncio.run(channel_cards.tap(tapped, SimpleNamespace(id=3))) == channel_cards.Tapped("Approved.")
     assert calls == [(7, True, False), (7, True, True), (7, False, False)]
+
+
+def test_an_approve_that_went_nowhere_shows_the_card_again_with_its_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app turned the step down and the card waits again
+    (``decisions._back_on_card``): the chat shows it again with Approve and
+    Skip, so it can be tried again there."""
+    async def resolve(decision_id: int, who: Any, *, approve: bool, allow: bool = False, shown_at: str | None = None, shown: str | None = None) -> str:
+        return "Not done: It couldn't do that. It's still here, so you can try again, change it or skip it."
+
+    monkeypatch.setattr(channel_cards, "resolve", resolve)
+    monkeypatch.setattr(channel_cards, "card_text", lambda i: "Book Prep")
+    monkeypatch.setattr(channel_cards, "card_options", lambda i, shown: (("Approve", "a"), ("Skip", "s")))
+    monkeypatch.setattr(channel_cards, "_waits", lambda i: True)
+    shown = channel_cards.version(7, "Book Prep")
+    out = asyncio.run(channel_cards.tap(channel_cards.Choice(7, "a", shown), SimpleNamespace(id=3)))
+    assert out.line.startswith("Not done:") and out.options == (("Approve", "a"), ("Skip", "s"))
 
 
 def test_a_tap_on_a_card_that_says_something_else_now_shows_it_again(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -703,3 +728,63 @@ def test_words_on_a_card_already_being_decided_are_turned_away(monkeypatch: pyte
     finally:
         channel_cards._resolving.discard(7)
     assert said == channel_cards.Tapped(channel_cards.BUSY)
+
+
+def test_the_executives_training_card_says_its_yes_allows_the_kind(
+    roster: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The chat card has no "next time" button, so it says what its yes
+    # teaches, as the web cards do: only when the yes will teach it.
+    from openexecutive.orchestrator import take_the_lead as ttl
+
+    ttl.set_(ttl.SCOPE_EXECUTIVE, enabled=True, training=True, updated_by="t")
+    card = ttl.hold("message_person", {"person_id": roster.teammate, "text": "Note"},
+                    ttl.Hit(ttl.TRAINING, "it's in training"), source="reflection", mcp=False)
+    assert card is not None
+    text = channel_cards.card_text(card)
+    assert text is not None
+    assert text.endswith("Approving lets me do this on my own from now on: Send messages and emails.")
+    shown = channel_cards.version(card, text)
+    # With the allowed list full, a yes does it once and says nothing more.
+    # The card posted with the line no longer shows what it says now: a tap
+    # on it is turned away and the card shown again, so nothing teaches, or
+    # fails to, without the card saying so.
+    monkeypatch.setattr(ttl, "room_for", lambda key: False)
+    assert "on my own from now on" not in (channel_cards.card_text(card) or "")
+    assert not channel_cards.shows(get_decision_instance(card), shown)
+
+
+def test_the_training_line_never_changes_whether_a_long_card_shows(
+    roster: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The line goes on after the length checks: a card that fits without it
+    # still shows with it, and shows as before once the list fills again.
+    from openexecutive.orchestrator import take_the_lead as ttl
+
+    ttl.set_(ttl.SCOPE_EXECUTIVE, enabled=True, training=True, updated_by="t")
+    monkeypatch.setattr(ttl, "room_for", lambda key: False)
+    card = ttl.hold("message_person", {"person_id": roster.teammate, "text": "Note"},
+                    ttl.Hit(ttl.TRAINING, "it's in training"), source="reflection", mcp=False)
+    assert card is not None
+    bare = channel_cards.card_text(card)
+    assert bare is not None
+    # A limit the card only just fits under, without the line.
+    monkeypatch.setattr(channel_cards, "CARD_MAX", len(bare) + 5)
+    full = channel_cards.card_text(card)
+    assert full == bare
+    shown = channel_cards.version(card, full)
+    monkeypatch.setattr(ttl, "room_for", lambda key: True)
+    with_line = channel_cards.card_text(card)
+    assert with_line is not None and with_line.startswith(full)
+    assert "on my own from now on" in with_line
+    monkeypatch.setattr(ttl, "room_for", lambda key: False)
+    assert channel_cards.shows(get_decision_instance(card), shown)
+
+
+def test_the_training_line_always_fits_what_a_chat_app_shows() -> None:
+    # Added after the CARD_MAX cut, the line (with its blank line) still
+    # fits under Discord's limit, however long the kind's name.
+    from openexecutive.integrations import discord_bot
+
+    longest = f"{channel_cards.LEARNS} {'x' * channel_cards.LEARNS_LABEL_MAX}."
+    assert channel_cards.CARD_MAX + 2 + len(longest) <= discord_bot._MAX_CARD_TEXT

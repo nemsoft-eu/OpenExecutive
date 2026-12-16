@@ -147,7 +147,6 @@ async def test_discord_dm_inbound_hydrates_from_linkage() -> None:
         patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile") as mock_profile,
         patch("openexecutive.orchestrator.executive.Executive") as MockExec,
         patch("openexecutive.orchestrator.mcp_gateway.get_active_gateway", return_value=None),

@@ -94,6 +94,20 @@ _ALLOWED: frozenset[str] = frozenset({
     # fallback doesn't resolve another founder; the private live reads it
     # feeds are taken only on a one-principal roster (take_on_maker._live).
     "briefing/take_on_maker.py::person_for",
+    # Added by the 2026-12-16 upstream sync, each decided:
+    # Shared: the owner's id as the "reader" a card's owner note is worded
+    # against ("on Sam's list, not the reader's"); it names who a card is
+    # routed to, which every principal may see on /today, and reads nothing
+    # private to the owner.
+    "briefing/brief_state.py::principal_person_id",
+    # Shared: the owner's daily-or-weekly summaries choice, which decides
+    # whether the shared brief row writes today and what it is called. A
+    # setting, not data private to them (co-principals follow the owner's
+    # rhythm, a product gap rather than a leak). The week-ahead calendar and
+    # dues it turns on are read under `own_private_ok` in morning_brief.
+    "briefing/summary_rhythm.py::principal_today",
+    "briefing/summary_rhythm.py::principal_weekly",
+    "briefing/summary_rhythm.py::principal_weekly_strict",
     # Added by the 2026-10-26 upstream sync, each decided. (Its
     # brief_requests._principal_id entry went in the 2026-12-03 sync: upstream
     # keys those lines by the reader's person id, `render_parts(person_id)`.)

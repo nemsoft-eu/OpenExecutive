@@ -91,3 +91,21 @@ test("a teammate's morning brief switch is sent only when the backend has one", 
   assert.match(morningBriefDescription(true), /Nothing comes on a day with nothing new/);
   assert.match(morningBriefDescription(false), /^Off/);
 });
+
+test("summaries say what each choice sends", async () => {
+  const { summariesDescription, summariesSchedule, digestDescription: digest } = await import(
+    "../src/lib/notifications.ts"
+  );
+  assert.match(summariesDescription("weekly", true), /Monday morning/);
+  assert.match(summariesDescription("weekly", false), /Mondays only/);
+  assert.deepEqual(summariesSchedule("weekly", true)[2], ["Morning brief and end-of-day digest", "Off"]);
+  assert.deepEqual(summariesSchedule("daily", false), [["Morning brief", "Every day"]]);
+  assert.match(digest(true, "weekly"), /Monday week-ahead brief or Friday wrap-up/);
+  assert.equal(digest(true), digest(true, "daily"));
+});
+
+test("the update carries summaries only when there is a choice", () => {
+  const base = { quiet_hours: NIGHT, delivery: "instant", urgent_through: true, timezone: "" };
+  assert.equal(toUpdate({ ...base, summaries: "weekly" }, null).summaries, "weekly");
+  assert.ok(!("summaries" in toUpdate(base, null)));
+});

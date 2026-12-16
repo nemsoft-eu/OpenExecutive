@@ -190,7 +190,6 @@ def test_the_reply_ends_with_the_offer(entry, composed, tmp_path, monkeypatch):
             "openexecutive.orchestrator.executive._sync_consulted_departments_to_honcho",
             new=lambda *a, **k: None,
         ),
-        patch("openexecutive.memory.episodic.schedule_extraction", new=lambda *a, **k: None),
         patch("openexecutive.attunement.open_loops.schedule_open_loop_pass", new=lambda *a, **k: None),
     ):
         asyncio.run(_run())

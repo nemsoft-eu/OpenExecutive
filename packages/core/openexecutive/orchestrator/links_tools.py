@@ -137,8 +137,13 @@ def _fact_lines(ids: list[str], reader: int) -> list[str]:
         found.append(fact)
     # Newest first, then the cut: the index's own order is not by date.
     found.sort(key=lambda f: (f.created_at, f.id), reverse=True)
+    return fact_lines_in_order(found[:MAX_FACTS])
+
+
+def fact_lines_in_order(found: list[Any]) -> list[str]:
+    """One line per fact, in the order given."""
     lines: list[str] = []
-    for fact in found[:MAX_FACTS]:
+    for fact in found:
         label = "decided" if fact.decision else "fact"
         if fact.decision and fact.department:
             label += f", {_clean(fact.department, 40)}"

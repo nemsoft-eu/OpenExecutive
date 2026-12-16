@@ -149,16 +149,22 @@ def gather_engagement_activity(
             ]
 
         if "initiatives" in tables:
+            # The team's only: one from someone's own chat is theirs until
+            # they share it. A slot from before the column has none private.
+            init_cols = {r["name"] for r in conn.execute("PRAGMA table_info(initiatives)")}
+            team_initiatives = (
+                " AND private_to_person_id IS NULL" if "private_to_person_id" in init_cols else ""
+            )
             activity.initiatives_total = _count(
                 conn,
                 "SELECT COUNT(*) FROM initiatives "
                 "WHERE updated_at >= ? AND updated_at <= ? "
-                "AND TRIM(COALESCE(title, '')) != ''",
+                f"AND TRIM(COALESCE(title, '')) != ''{team_initiatives}",
                 rng,
             )
             rows = conn.execute(
                 "SELECT title, status, summary FROM initiatives "
-                "WHERE updated_at >= ? AND updated_at <= ? "
+                f"WHERE updated_at >= ? AND updated_at <= ?{team_initiatives} "
                 "ORDER BY updated_at DESC LIMIT ?",
                 (*rng, _MAX_LISTED),
             ).fetchall()

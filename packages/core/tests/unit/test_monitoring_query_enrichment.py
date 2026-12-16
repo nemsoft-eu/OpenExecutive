@@ -486,7 +486,6 @@ async def test_enrichment_persisted_and_in_alert_body(
         return SignalEnrichment(
             relevance_score=0.9,
             why_it_matters="Threatens our AWS-dependent launch",
-            matched_initiative="Launch",
         )
 
     monkeypatch.setattr(mp, "enrich_signal", fake_enrich)
@@ -849,8 +848,8 @@ def test_enrichment_column_migration_is_idempotent(
 def test_the_watch_notes_set_the_score_when_they_say_what_to_tell() -> None:
     # A watch set up for one kind of change ("tell me if the usage terms
     # change") reaches the principal when that change comes, whether or not it
-    # touches an initiative; the initiatives decide only without such notes.
+    # touches the company context; that context decides only without such notes.
     prompt = me._EnrichmentAgent().get_system_prompt()
     assert "they set the score" in prompt
     assert "scores 0.8 or more" in prompt
-    assert "The initiatives decide only when the notes don't say" in prompt
+    assert "The company context decides only when the notes don't say" in prompt

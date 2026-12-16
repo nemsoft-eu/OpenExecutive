@@ -106,7 +106,6 @@ class BaseAgent(ABC):
         query: str,
         context: str = "",
         retrieved_knowledge: str = "",
-        episodic_context: str = "",
         failure_cases: str = "",
         department_memory: str = "",
         *,
@@ -159,10 +158,6 @@ class BaseAgent(ABC):
             user_content = (
                 f"<failure_cases>\n{failure_cases}\n</failure_cases>\n\n{user_content}"
             )
-        if episodic_context:
-            user_content = (
-                f"<past_decisions>\n{episodic_context}\n</past_decisions>\n\n{user_content}"
-            )
         if standing_facts:
             # The principal's kept corrections (memory.facts), next to the
             # institutional memory it overrides. User turn, never the cached
@@ -171,11 +166,11 @@ class BaseAgent(ABC):
                 f"<standing_facts>\n{standing_facts}\n</standing_facts>\n\n{user_content}"
             )
         if department_memory:
-            # Placed adjacent to past_decisions so the specialist sees both
-            # forms of institutional context together: the structured ledger
-            # (past_decisions, from SQL) and the dept peer's synthesized
+            # Placed next to the standing facts so the specialist sees both
+            # forms of institutional context together: the kept corrections
+            # (standing_facts, from SQL) and the dept peer's synthesized
             # voice (department_memory, from Honcho). Order is intentional —
-            # past_decisions stays closest to the query for cache stability
+            # standing_facts stays closer to the query for cache stability
             # across turns; department_memory wraps it.
             user_content = (
                 f"<department_memory>\n{department_memory}\n</department_memory>\n\n{user_content}"
@@ -272,8 +267,8 @@ class BaseAgent(ABC):
           - ``tools`` is required; the model is expected to call one of
             them rather than emit prose.
           - The user_content is passed verbatim — no
-            ``<conversation_context>`` / ``<retrieved_knowledge>`` /
-            ``<past_decisions>`` wrappers (those are chat-time
+            ``<conversation_context>`` / ``<retrieved_knowledge>``
+            wrappers (those are chat-time
             primitives). The caller owns context formatting.
           - Returns the raw ``Message`` instead of joined text so the
             caller can pick out the tool_use block it expects.

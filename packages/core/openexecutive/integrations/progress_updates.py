@@ -8,7 +8,9 @@ payload (``progress_guard``), stores it in one atomic step
 ingest, and relays it. Nothing on this path calls a model.
 
 The relay goes to every active principal, each through
-``scheduler.runner.deliver_to_person(..., chat_only=True)``, so the roster
+``scheduler.notices.tell(..., chat_only=True)`` (a follow-up's kind: the text
+goes as written, their phone or browser told too) and so
+``scheduler.runner.deliver_to_person``, so the roster
 gate, the outbound guard (dedup, rate cap, availability), quiet hours and "In
 my briefs" all apply as to any proactive DM. A founder the DM did not reach
 (suppressed, failed, no chat app) gets the same text as a held message with
@@ -219,8 +221,11 @@ async def _send(person: Person, text: str, source: str, update_id: int) -> tuple
     from openexecutive.orchestrator.people_tools import restrict_to_principal
     from openexecutive.orchestrator.schedule_tools import recorded_as, set_session
     from openexecutive.people.held_messages import track_holds
-    from openexecutive.scheduler.runner import deliver_to_person
+    from openexecutive.scheduler import notices
 
+    # The relay is the message itself (a follow-up's kind: it goes as written,
+    # with their phone or browser told too), sent through the one sender.
+    note = notices.Notice(notices.FOLLOW_UP, LABEL, detail=text, line=text.strip().split("\n", 1)[0], label=LABEL)
     # sessionless on every surface: a session bound by the MCP request would
     # write reply linkage and an attunement outcome, and lift availability
     with (
@@ -232,7 +237,7 @@ async def _send(person: Person, text: str, source: str, update_id: int) -> tuple
         track_holds() as held_ids,
     ):
         try:
-            delivery = await deliver_to_person(person, text, label=LABEL, chat_only=True)
+            delivery = await notices.tell(person, note, chat_only=True)
             ok = delivery.ok
             if not ok:
                 logger.info(

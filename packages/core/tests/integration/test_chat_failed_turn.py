@@ -228,3 +228,176 @@ def test_failure_mid_rewrite_streams_the_first_reply_back(
     done = next(e for e in events if e.get("type") == "done")
     history = session_store.load_messages(done["session_id"], db_path=temp_db)
     assert history[-1]["content"] == expected
+
+
+def test_a_second_look_saves_the_first_reply_with_the_new_one(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _LooksAgain:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[Any]:
+            yield "Delivery is on the 14th."
+            yield {"type": "second_look", "claim": "on the 14th"}
+            yield {"type": "rewrite"}
+            yield "Delivery is on the 18th."
+            # A tidy-up after it is not what they saw first.
+            yield {"type": "rewrite"}
+            yield "Delivery is on the 18th!"
+
+    monkeypatch.setattr(exec_mod, "Executive", _LooksAgain)
+    seen: list[tuple[str, str, str]] = []
+
+    async def _matters(first: str, second: str, claim: str = "") -> bool:
+        seen.append((first, second, claim))
+        return True
+
+    monkeypatch.setattr(chat_route.claim_check, "rewrite_matters", _matters)
+    app = FastAPI()
+    app.include_router(chat_route.router)
+
+    events = _events(TestClient(app).post("/chat", json={"message": "When?"}).text)
+
+    assert {"type": "second_look", "claim": "on the 14th"} in events
+    done = next(e for e in events if e.get("type") == "done")
+    reply = session_store.load_messages(done["session_id"], db_path=temp_db)[-1]
+    assert reply["content"] == "Delivery is on the 18th!"
+    assert reply["edited_from"] == "Delivery is on the 14th."
+    assert seen == [("Delivery is on the 14th.", "Delivery is on the 18th!", "on the 14th")]
+
+
+def test_a_second_look_that_only_rewords_keeps_the_first_reply(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _Rewords:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[Any]:
+            yield "Noted: you leave Monday. Monday looks better."
+            yield {"type": "second_look"}
+            yield {"type": "rewrite"}
+            yield "You now leave Monday. That's a better day to drive."
+
+    async def _same_facts(_first: str, _second: str, _claim: str = "") -> bool:
+        return False
+
+    monkeypatch.setattr(exec_mod, "Executive", _Rewords)
+    monkeypatch.setattr(chat_route.claim_check, "rewrite_matters", _same_facts)
+    app = FastAPI()
+    app.include_router(chat_route.router)
+
+    events = _events(TestClient(app).post("/chat", json={"message": "Leaving Monday"}).text)
+
+    first = "Noted: you leave Monday. Monday looks better."
+    # Every page ends on the first reply: it is sent back whole.
+    tail = [e for e in events if e.get("type") in ("rewrite", "chunk")][-2:]
+    assert tail[0]["type"] == "rewrite"
+    assert tail[1]["content"] == first
+    done = next(e for e in events if e.get("type") == "done")
+    reply = session_store.load_messages(done["session_id"], db_path=temp_db)[-1]
+    assert reply["content"] == first
+    assert "edited_from" not in reply
+
+
+def test_a_second_look_that_changes_nothing_is_not_edited(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _Same:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[Any]:
+            yield "Same answer."
+            yield {"type": "second_look"}
+            yield {"type": "rewrite"}
+            yield "Same answer."
+
+    monkeypatch.setattr(exec_mod, "Executive", _Same)
+    app = FastAPI()
+    app.include_router(chat_route.router)
+
+    events = _events(TestClient(app).post("/chat", json={"message": "hi"}).text)
+
+    done = next(e for e in events if e.get("type") == "done")
+    reply = session_store.load_messages(done["session_id"], db_path=temp_db)[-1]
+    assert "edited_from" not in reply
+
+
+
+def test_a_stop_while_the_rewrite_is_compared_keeps_the_new_reply(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    stop = asyncio.Event()
+    stop.set()
+
+    async def _slow(_first: str, _second: str, _claim: str = "") -> bool:
+        await asyncio.sleep(30)
+        return True
+
+    monkeypatch.setattr(chat_route.claim_check, "rewrite_matters", _slow)
+    assert asyncio.run(chat_route._rewrite_matters_or_stop("a", "b", "", stop)) is True
+
+    async def _fast(_first: str, _second: str, _claim: str = "") -> bool:
+        return False
+
+    monkeypatch.setattr(chat_route.claim_check, "rewrite_matters", _fast)
+    assert asyncio.run(chat_route._rewrite_matters_or_stop("a", "b", "", asyncio.Event())) is False
+    assert asyncio.run(chat_route._rewrite_matters_or_stop("a", "b", "", None)) is False
+
+
+def test_a_kept_first_reply_is_what_the_live_session_holds(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openexecutive.orchestrator import executive as exec_mod
+
+    held: dict[str, Any] = {}
+
+    class _RewordsAndKeeps:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **kwargs: Any) -> AsyncIterator[Any]:
+            session = kwargs["session"]
+            held["session"] = session
+            yield "Leave at 8 AM, not 6."
+            yield {"type": "second_look", "claim": "not 6"}
+            yield {"type": "rewrite"}
+            yield "Leave around 8 AM rather than 6."
+            # As the Executive's own post-turn block does.
+            session.add_user_message(kwargs["user_message"])
+            session.add_assistant_message("Leave around 8 AM rather than 6.")
+
+    async def _same(_first: str, _second: str, _claim: str = "") -> bool:
+        return False
+
+    monkeypatch.setattr(exec_mod, "Executive", _RewordsAndKeeps)
+    monkeypatch.setattr(chat_route.claim_check, "rewrite_matters", _same)
+    app = FastAPI()
+    app.include_router(chat_route.router)
+
+    events = _events(TestClient(app).post("/chat", json={"message": "When?"}).text)
+
+    done = next(e for e in events if e.get("type") == "done")
+    reply = session_store.load_messages(done["session_id"], db_path=temp_db)[-1]
+    assert reply["content"] == "Leave at 8 AM, not 6."
+    history = held["session"].conversation_history
+    assert [m["role"] for m in history] == ["user", "assistant"]
+    assert history[-1]["content"] == "Leave at 8 AM, not 6."

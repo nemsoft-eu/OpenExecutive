@@ -16,9 +16,14 @@ import {
   quietSummary,
   RIGHT_NOW_LABEL,
   rightNowDescription,
+  SUMMARIES_LABEL,
+  SUMMARIES_REALTIME,
+  summariesDescription,
+  summariesSchedule,
   toUpdate,
   type Delivery,
   type RightNowPings,
+  type Summaries,
   type QuietDays,
   type QuietHours,
 } from "@/lib/notifications";
@@ -80,7 +85,7 @@ export default function NotificationsCard() {
 
   async function save(
     change: Partial<
-      Pick<NotificationSettings, "quiet_hours" | "delivery" | "urgent_through" | "right_now" | "morning_brief" | "timezone">
+      Pick<NotificationSettings, "quiet_hours" | "delivery" | "urgent_through" | "right_now" | "morning_brief" | "summaries" | "timezone">
     >,
   ) {
     setBusy(true);
@@ -98,6 +103,10 @@ export default function NotificationsCard() {
 
   const held = heldLine(current.held_count, current.delivery);
   const zone = current.effective_timezone;
+  // How often summaries come: shown to the owner, and to a teammate whose
+  // morning brief is on (an older backend sends no `summaries`).
+  const summaries = current.summaries;
+  const showSummaries = summaries !== undefined && (current.gets_briefs || current.morning_brief !== false);
 
   return (
     <>
@@ -110,6 +119,57 @@ export default function NotificationsCard() {
         <p role="status" className="rounded-xl border border-line bg-surface px-4 py-3 text-[15px] text-fg">
           {held}
         </p>
+      )}
+
+      {showSummaries && summaries && (
+        <SettingsCard
+          title="How often your summaries come"
+          titleId="summaries-label"
+          description={
+            current.gets_briefs
+              ? "For the morning brief and end-of-day digest. Reminders, follow-ups and alerts aren't affected."
+              : "For your morning brief. Reminders, follow-ups and alerts aren't affected."
+          }
+        >
+          <div className="space-y-4">
+            <div role="radiogroup" aria-labelledby="summaries-label" className="flex flex-col gap-2">
+              {(Object.keys(SUMMARIES_LABEL) as Summaries[]).map((choice) => {
+                const selected = summaries === choice;
+                return (
+                  <button
+                    key={choice}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={busy}
+                    onClick={() => {
+                      if (!selected) void save({ summaries: choice });
+                    }}
+                    className={`w-full rounded-xl border px-4 py-3 text-left transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                      selected ? "border-accent bg-accent/5" : "border-line bg-surface hover:border-line-strong"
+                    }`}
+                  >
+                    <span className="block text-[15px] font-semibold text-fg">{SUMMARIES_LABEL[choice]}</span>
+                    <span className="mt-0.5 block text-sm text-fg-muted leading-relaxed">
+                      {summariesDescription(choice, current.gets_briefs)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <dl className="border-t border-line pt-3">
+              {summariesSchedule(summaries, current.gets_briefs).map(([name, when]) => (
+                <div key={name} className="flex items-baseline justify-between gap-4 py-2">
+                  <dt className="text-[15px] font-medium text-fg">{name}</dt>
+                  <dd className="text-sm text-fg-muted text-right">{when}</dd>
+                </div>
+              ))}
+            </dl>
+            {summaries === "weekly" && (
+              <p className="rounded-xl bg-accent/10 px-4 py-3 text-sm text-fg leading-relaxed">{SUMMARIES_REALTIME}</p>
+            )}
+          </div>
+        </SettingsCard>
       )}
 
       <SettingsCard
@@ -227,7 +287,7 @@ export default function NotificationsCard() {
               >
                 <span className="block text-[15px] font-semibold text-fg">{DELIVERY_LABEL[d]}</span>
                 <span className="mt-0.5 block text-sm text-fg-muted leading-relaxed">
-                  {d === "instant" ? "Sent to you as soon as there's something." : digestDescription(current.gets_briefs)}
+                  {d === "instant" ? "Sent to you as soon as there's something." : digestDescription(current.gets_briefs, current.summaries)}
                 </span>
               </button>
             );
@@ -303,7 +363,9 @@ export default function NotificationsCard() {
 
       {current.gets_briefs && (
         <p className="text-[15px] text-fg-muted">
-          Your morning brief and end-of-day digest still come at their usual times.
+          {current.summaries === "weekly"
+            ? "Your week-ahead brief and Friday wrap-up still come at their usual times."
+            : "Your morning brief and end-of-day digest still come at their usual times."}
         </p>
       )}
     </>

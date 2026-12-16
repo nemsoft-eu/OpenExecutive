@@ -149,7 +149,7 @@ def test_render_research_context_includes_existing_watchlist(db: Path) -> None:
     )
     existing = monitoring_store.list_watchlist(db_path=db)
     rendered = _render_research_context(
-        profile=profile, initiatives=[], existing_watchlist=existing, note="",
+        profile=profile, existing_watchlist=existing, note="",
     )
     assert "ALREADY ON THE WATCHLIST" in rendered
     assert "stock-aapl" in rendered
@@ -171,7 +171,7 @@ def test_render_research_context_names_department_watch_interests() -> None:
         SimpleNamespace(config=None),
     ]
     rendered = _render_research_context(
-        profile=profile, initiatives=[], existing_watchlist=[], note="",
+        profile=profile, existing_watchlist=[], note="",
         departments=departments,
     )
     assert "DEPARTMENT WATCH INTERESTS" in rendered
@@ -179,7 +179,7 @@ def test_render_research_context_names_department_watch_interests() -> None:
     assert "\nUSER NOTE:" not in rendered
     assert "- ops" not in rendered
     without = _render_research_context(
-        profile=profile, initiatives=[], existing_watchlist=[], note="",
+        profile=profile, existing_watchlist=[], note="",
     )
     assert "DEPARTMENT WATCH INTERESTS" not in without
 
@@ -218,7 +218,7 @@ def test_render_research_context_anchors_today_and_recency_window() -> None:
     profile = MagicMock()
     profile.to_prompt_block.return_value = ""
     rendered = _render_research_context(
-        profile=profile, initiatives=[], existing_watchlist=[], note="",
+        profile=profile, existing_watchlist=[], note="",
     )
     today = datetime.now(UTC).date()
     cutoff = today - timedelta(days=30)

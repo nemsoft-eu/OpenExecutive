@@ -67,15 +67,14 @@ def _run_executive_patches() -> Any:
             return_value=SimpleNamespace(is_empty=lambda: True),
         ),
         patch("openexecutive.knowledge.retriever.retrieve", new=lambda **_k: ""),
-        patch("openexecutive.memory.episodic.format_for_prompt", new=lambda: ""),
     )
 
 
 def test_a_turn_past_the_ceiling_is_cut_off() -> None:
     _SlowExecutive.cancelled = False
-    a, b, c, d = _run_executive_patches()
+    a, b, c = _run_executive_patches()
     with (
-        a, b, c, d,
+        a, b, c,
         patch.object(poller, "get_settings", return_value=_settings()),
         pytest.raises(poller.EmailTurnTimeout) as info,
     ):
@@ -102,10 +101,10 @@ def test_a_timeout_from_inside_the_turn_is_not_reported_as_the_deadline() -> Non
         async def chat(self, **_kwargs: Any) -> str:
             raise TimeoutError("something inside")
 
-    _a, b, c, d = _run_executive_patches()
+    _a, b, c = _run_executive_patches()
     with (
         patch("openexecutive.orchestrator.executive.Executive", new=_Raises),
-        b, c, d,
+        b, c,
         patch.object(poller, "get_settings", return_value=_settings(timeout_s=5)),
         pytest.raises(TimeoutError) as info,
     ):
@@ -242,10 +241,10 @@ def test_a_turn_the_ai_service_refused_before_sending_is_not_run() -> None:
         async def chat(self, **_kwargs: Any) -> str:
             raise _busy()
 
-    _a, b, c, d = _run_executive_patches()
+    _a, b, c = _run_executive_patches()
     with (
         patch("openexecutive.orchestrator.executive.Executive", new=_Busy),
-        b, c, d,
+        b, c,
         patch.object(poller, "get_settings", return_value=_settings(timeout_s=5)),
         pytest.raises(poller.TurnNotRun) as info,
     ):
@@ -269,10 +268,10 @@ def test_a_refused_turn_that_already_sent_is_not_run_again() -> None:
             session.mail_sent_to.add(TEAMMATE)
             raise _busy()
 
-    _a, b, c, d = _run_executive_patches()
+    _a, b, c = _run_executive_patches()
     with (
         patch("openexecutive.orchestrator.executive.Executive", new=_SentThenBusy),
-        b, c, d,
+        b, c,
         patch.object(poller, "get_settings", return_value=_settings(timeout_s=5)),
         pytest.raises(Exception) as info,
     ):

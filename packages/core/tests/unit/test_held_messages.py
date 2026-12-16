@@ -72,7 +72,7 @@ def test_quiet_hours_messages_go_once_when_due(ids: dict[str, int], sent: list[t
     later = NOW + timedelta(hours=2)
     assert asyncio.run(held.release_due(later)) == 1
     [(to, text)] = sent
-    assert to == pid and text.startswith(f"**{held.HEADING}**")
+    assert to == pid and text.startswith(f"{held.HEADING}: 2 messages came in.")
     assert "First thing" in text and "Second thing" in text
     assert held.held_count(pid) == 0
     assert asyncio.run(held.release_due(later)) == 0 and len(sent) == 1

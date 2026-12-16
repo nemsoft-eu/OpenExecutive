@@ -8,7 +8,6 @@ import {
   retireStandingFact,
   editOwnDecision,
   removeOwnDecision,
-  reviewStandingFact,
   shareDecision,
   type StandingFact,
 } from "@/lib/api";
@@ -41,6 +40,10 @@ const KIND_PILL: Record<StandingFact["kind"], string> = {
   profile: "bg-emerald-500/15 text-emerald-500 border-emerald-500/30",
 };
 
+// The reason memory/facts.py gives the old decisions it set aside unasked;
+// one the owner declined by hand keeps saying Declined.
+const SET_ASIDE_REASON = "picked up from mail or a chat app, never confirmed";
+
 const HISTORY_STATUSES = new Set<StandingFact["status"]>(["superseded", "retired", "declined"]);
 
 function channelLabel(channel: string): string {
@@ -57,7 +60,6 @@ export default function CorrectionsTab({ onCount }: { onCount: (n: number) => vo
   const [retirable, setRetirable] = useState<Set<number>>(new Set());
   const [shareable, setShareable] = useState<Set<number>>(new Set());
   const [unshareable, setUnshareable] = useState<Set<number>>(new Set());
-  const [canReview, setCanReview] = useState(false);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -70,7 +72,6 @@ export default function CorrectionsTab({ onCount }: { onCount: (n: number) => vo
       setRetirable(new Set(page.retirable_ids ?? []));
       setShareable(new Set(page.shareable_ids ?? []));
       setUnshareable(new Set(page.unshareable_ids ?? []));
-      setCanReview(page.can_review ?? false);
       setFailed(false);
       onCount(page.facts.filter((f) => f.status === "active").length);
     } catch {
@@ -123,23 +124,9 @@ export default function CorrectionsTab({ onCount }: { onCount: (n: number) => vo
     [refresh],
   );
 
-  const handleReview = useCallback(
-    async (fact: StandingFact, decision: "approve" | "decline") => {
-      try {
-        await reviewStandingFact(fact.id, decision);
-      } catch {
-        window.alert(decision === "approve" ? "Failed to approve." : "Failed to decline.");
-        return;
-      }
-      void refresh();
-    },
-    [refresh],
-  );
-
   if (loading) return <PageSpinner />;
   if (failed) return <EmptyState message="Corrections are unavailable right now." />;
 
-  const proposed = facts.filter((f) => f.status === "proposed");
   const active = facts.filter((f) => f.status === "active");
   const history = facts.filter((f) => HISTORY_STATUSES.has(f.status));
   const byId = new Map(facts.map((f) => [f.id, f]));
@@ -152,25 +139,6 @@ export default function CorrectionsTab({ onCount }: { onCount: (n: number) => vo
         <p className="text-sm text-fg-muted">
           These hold in every conversation, brief, scheduled run and alert review.
         </p>
-      )}
-      {proposed.length > 0 && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-4">
-          <div className="pt-3 text-sm font-semibold text-amber-500">
-            {canReview ? "Waiting for your approval" : "Waiting for the owner's approval"}
-          </div>
-          <div className="divide-y divide-line">
-            {proposed.map((f) => (
-              <FactRow
-                key={f.id}
-                fact={f}
-                replaces={f.replaces_fact_id ? byId.get(f.replaces_fact_id) : undefined}
-                onApprove={canReview ? () => handleReview(f, "approve") : undefined}
-                onDecline={canReview ? () => handleReview(f, "decline") : undefined}
-                onMakePrivate={unshareable.has(f.id) ? () => handleShare(f, false) : undefined}
-              />
-            ))}
-          </div>
-        </div>
       )}
       {facts.length > 0 &&
         (active.length === 0 ? (
@@ -214,22 +182,16 @@ function FactRow({
   fact,
   onRetire,
   onEdit,
-  onApprove,
-  onDecline,
   onShare,
   onMakePrivate,
   replacedBy,
-  replaces,
 }: {
   fact: StandingFact;
   onRetire?: () => void;
   onEdit?: (statement: string) => Promise<void>;
-  onApprove?: () => void;
-  onDecline?: () => void;
   onShare?: () => void;
   onMakePrivate?: () => void;
   replacedBy?: StandingFact;
-  replaces?: StandingFact;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(fact.statement);
@@ -273,20 +235,6 @@ function FactRow({
           <Button variant="secondary" size="sm" className="shrink-0 !h-10" onClick={onShare}>
             Share with team
           </Button>
-        )}
-        {(onApprove || onDecline) && (
-          <div className="shrink-0 flex gap-2">
-            {onApprove && (
-              <Button variant="primary" size="sm" className="!h-10" onClick={onApprove}>
-                Approve
-              </Button>
-            )}
-            {onDecline && (
-              <Button variant="danger" size="sm" className="!h-10" onClick={onDecline}>
-                Decline
-              </Button>
-            )}
-          </div>
         )}
         {menu.length > 0 && !editing && <OverflowMenu size="sm" label="Correction actions" items={menu} />}
         {fact.kind === "profile" && fact.status === "active" && (
@@ -342,9 +290,6 @@ function FactRow({
           “{fact.source_quote}”
         </div>
       )}
-      {fact.status === "proposed" && replaces && (
-        <div className="text-sm text-fg-subtle mt-1">Would replace: {replaces.statement}</div>
-      )}
       {fact.status === "superseded" && (
         <div className="text-sm text-fg-subtle mt-1">
           Replaced{replacedBy ? ` by: ${replacedBy.statement}` : ""}
@@ -352,7 +297,7 @@ function FactRow({
       )}
       {(fact.status === "retired" || fact.status === "declined") && (
         <div className="text-sm text-fg-subtle mt-1">
-          {fact.status === "declined" ? "Declined" : "Retired"} {fact.retired_at ? formatDate(fact.retired_at) : ""}
+          {fact.status !== "declined" ? "Retired" : fact.retired_reason === SET_ASIDE_REASON ? "Set aside" : "Declined"} {fact.retired_at ? formatDate(fact.retired_at) : ""}
           {fact.retired_reason ? ` — ${fact.retired_reason}` : ""}
         </div>
       )}

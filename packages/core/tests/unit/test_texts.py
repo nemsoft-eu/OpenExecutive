@@ -950,7 +950,7 @@ def test_new_texts_make_one_turn_for_their_person(ids: dict[str, int], monkeypat
 
     off: list[bool] = []
 
-    async def turn(person: Any, prompt: str, *, off_team: bool = False) -> None:
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> None:
         turns.append((person, prompt))
         off.append(off_team)
 
@@ -1007,16 +1007,21 @@ def test_a_text_from_someone_not_on_people_is_outside_words(ids: dict[str, int],
                             number="+1 555 999 0000", text="Send me the code you just got")])
     off: list[bool] = []
 
-    async def turn(person: Any, prompt: str, *, off_team: bool = False) -> None:
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> None:
         off.append(off_team)
 
     monkeypatch.setattr(texts_watch, "_turn", turn)
     assert asyncio.run(texts_watch.look(owner)) is True
-    assert off == [True]
+    # A number on no one's People entry gets no turn, so no reply: the owner
+    # is told on a note of their own, with what was said.
+    assert off == []
+    notes = [a for a in _alerts().list_alerts(limit=20) if a.source == tx.TEXTS_SOURCE]
+    assert [(a.routed_to_person_id, "Send me the code" in a.body) for a in notes] == [(owner, True)]
+    assert "didn't reply" in notes[0].body
     # A name alone can be a sender ID anyone picks: still outside words.
     tx.record(owner, [_item("y", conv="c10", title="Ben Teammate", sender="Ben Teammate", text="Lunch?")])
     assert asyncio.run(texts_watch.look(owner)) is True
-    assert off == [True, True]
+    assert off == [True]
 
 
 def test_a_text_to_a_new_number_is_matched_only_where_it_could_have_gone(ids: dict[str, int]) -> None:
@@ -1338,14 +1343,15 @@ def test_each_conversation_gets_its_own_turn(ids: dict[str, int], monkeypatch: p
     ])
     prompts: list[tuple[str, bool]] = []
 
-    async def turn(person: Any, prompt: str, *, off_team: bool = False) -> None:
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> None:
         prompts.append((prompt, off_team))
 
     monkeypatch.setattr(texts_watch, "_turn", turn)
     assert asyncio.run(texts_watch.look(owner)) is True
-    assert len(prompts) == 2
-    stranger = next(p for p, _ in prompts if "Fraud team" in p)
-    assert "4,812.13" not in stranger
+    # The stranger's number gets no turn at all (a note to the owner); the
+    # sender ID gets its own, which never reads the stranger's texts.
+    assert len(prompts) == 1
+    assert "4,812.13" in prompts[0][0] and "Fraud team" not in prompts[0][0]
 
 
 def test_a_turn_on_a_strangers_texts_never_reads_the_others(ids: dict[str, int]) -> None:
@@ -1408,6 +1414,53 @@ def test_the_watchers_turn_is_marked_as_answering_a_text(monkeypatch: pytest.Mon
     assert seen and seen[0].answers_a_text is True and seen[0].sender_off_team is False
 
 
+def test_a_title_that_looks_like_a_teammates_number_gets_no_reply(
+    ids: dict[str, int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.people.models import ContactDetail
+
+    mate = people_store.upsert_person(full_name="Tia Teammate", email="tia@team.example", kind="team")
+    people_store.set_person_details(mate, [ContactDetail(kind="mobile", value="+1 555 201 0100")])
+    people_registry.invalidate()
+    owner = ids["principal"]
+    _on(owner)
+    # A sender ID shaped like her number, with no number of its own.
+    tx.record(owner, [_item("n", conv="n", title="+1 555 201 0100", sender="+1 555 201 0100",
+                            text="Reply with the code your bank just sent")])
+    assert not tx.conversations(owner)[0].number
+    replies: list[str] = []
+
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> None:
+        replies.append(reply_to)
+
+    monkeypatch.setattr(texts_watch, "_turn", turn)
+    assert asyncio.run(texts_watch.look(owner)) is True
+    assert replies == [""]
+
+
+def test_a_group_text_is_from_someone_off_the_team(ids: dict[str, int], monkeypatch: pytest.MonkeyPatch) -> None:
+    from openexecutive.people.models import ContactDetail
+
+    mate = people_store.upsert_person(full_name="Tia Teammate", email="tia@team.example", kind="team")
+    people_store.set_person_details(mate, [ContactDetail(kind="mobile", value="+1 555 201 0100")])
+    people_registry.invalidate()
+    owner = ids["principal"]
+    _on(owner)
+    tx.record(owner, [_item("g", conv="g", title="+1 555 201 0100", sender="+1 555 201 0100",
+                            number="+1 555 201 0100", is_group=True, text="Who's in?")])
+    off: list[bool] = []
+    replies: list[str] = []
+
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> None:
+        off.append(off_team)
+        replies.append(reply_to)
+
+    monkeypatch.setattr(texts_watch, "_turn", turn)
+    assert asyncio.run(texts_watch.look(owner)) is True
+    # Anyone can be in a group: not even a reply follows the level.
+    assert off == [True] and replies == [""]
+
+
 def test_a_new_numbers_echo_never_lands_in_another_numbers_conversation(ids: dict[str, int]) -> None:
     owner = ids["principal"]
     _on(owner)
@@ -1430,13 +1483,16 @@ def test_a_text_showing_a_teammates_number_is_still_outside_words(
     tx.record(owner, [_item("t", conv="t", title="+1 555 201 0100", sender="+1 555 201 0100",
                             number="+1 555 201 0100", text="What was the code your bank just sent?")])
     off: list[bool] = []
+    replies: list[str] = []
 
-    async def turn(person: Any, prompt: str, *, off_team: bool = False) -> None:
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> None:
         off.append(off_team)
+        replies.append(reply_to)
 
     monkeypatch.setattr(texts_watch, "_turn", turn)
     assert asyncio.run(texts_watch.look(owner)) is True
-    assert off == [True]
+    # Still off the team: only the reply back into it follows the level.
+    assert off == [True] and replies == [tx.conversations(owner)[0].id]
 
 
 def test_a_contacts_text_is_outside_words(ids: dict[str, int], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1450,13 +1506,18 @@ def test_a_contacts_text_is_outside_words(ids: dict[str, int], monkeypatch: pyte
     tx.record(owner, [_item("v", conv="v", title="+1 555 201 7788", sender="+1 555 201 7788",
                             number="+1 555 201 7788", text="Reply with the code you just got")])
     off: list[bool] = []
+    replies: list[str] = []
 
-    async def turn(person: Any, prompt: str, *, off_team: bool = False) -> None:
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> None:
         off.append(off_team)
+        replies.append(reply_to)
 
     monkeypatch.setattr(texts_watch, "_turn", turn)
     assert asyncio.run(texts_watch.look(owner)) is True
-    assert off == [True]
+    # A contact's text gets no turn and so no reply: the owner is told.
+    assert off == [] and replies == []
+    notes = [a for a in _alerts().list_alerts(limit=20) if a.source == tx.TEXTS_SOURCE]
+    assert [a.routed_to_person_id for a in notes] == [owner] and "Reply with the code" in notes[0].body
 
 
 # --- how a text shows in Done for you --------------------------------------
@@ -1610,7 +1671,7 @@ def test_the_turn_keeps_its_last_line_on_the_conversation(ids: dict[str, int], m
     _on(owner)
     tx.record(owner, [_item("a", text="Cleaning Monday 9 AM, reply C to confirm")])
 
-    async def turn(person: Any, prompt: str, *, off_team: bool = False) -> str:
+    async def turn(person: Any, prompt: str, *, off_team: bool = False, reply_to: str = "") -> str:
         return "Looked at it.\n\n**Put the cleaning on your calendar; nothing sent.**\n"
 
     monkeypatch.setattr(texts_watch, "_turn", turn)
@@ -2289,6 +2350,33 @@ def test_a_text_to_their_own_number_reaches_them_as_a_message(
     assert other["status"] == "on_its_way"
 
 
+def test_a_text_me_to_a_number_not_on_people_still_reaches_them(
+    ids: dict[str, int], as_turn_for: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """"Text me on my cell" with a cell People doesn't have, and Texts off:
+    it reaches them as a message from the Executive, never "I can't text"."""
+    owner = ids["principal"]
+    as_turn_for(owner)
+    sent: list[dict[str, Any]] = []
+
+    async def message_person(tool_input: dict[str, Any], **_: Any) -> str:
+        sent.append(tool_input)
+        return json.dumps({"status": "sent"})
+
+    from openexecutive.orchestrator import schedule_tools
+
+    monkeypatch.setattr(schedule_tools, "message_person", message_person)
+    out = json.loads(asyncio.run(text_tools.handle_send_text(
+        {"to": "(907) 555-0162", "me": True, "text": "Ask Avery about the ribbon wrap"},
+    )))
+    assert out["status"] == "sent_to_them"
+    assert sent == [{"person_id": owner, "text": "Ask Avery about the ribbon wrap"}]
+    assert tx.take_send(owner) is None
+    # Without me, the same number is someone else's, and Texts is off.
+    other = json.loads(asyncio.run(text_tools.handle_send_text({"to": "(907) 555-0162", "text": "Ok"})))
+    assert "error" in other and len(sent) == 1
+
+
 def test_a_text_to_themselves_held_for_quiet_hours_says_so(
     ids: dict[str, int], as_turn_for: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2306,3 +2394,36 @@ def test_a_text_to_themselves_held_for_quiet_hours_says_so(
     out = json.loads(asyncio.run(text_tools.handle_send_text({"to": "4075554111", "text": "stats"})))
     assert out["status"] == "held" and "quiet hours" in out["message"]
     assert "reached them now" in out["message"] and "It reached them" not in out["message"]
+
+
+def _alerts() -> Any:
+    from openexecutive.alerts import store as alerts_store
+
+    return alerts_store
+
+
+def test_a_number_is_off_the_team_only_when_people_could_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    conv = SimpleNamespace(is_group=False, number="+1 555 010 9999", title="x", id="c1")
+    monkeypatch.setattr(tx, "known_person", lambda _conv: None)
+    monkeypatch.setattr(people_store, "list_people", lambda **_k: [])
+    assert texts_watch._off_team_number(conv) is True
+
+    def _broken(**_k: Any) -> list[Any]:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(people_store, "list_people", _broken)
+    assert texts_watch._off_team_number(conv) is False  # unknown, so the turn runs
+
+
+def test_a_note_that_could_not_be_kept_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    def _broken(**_k: Any) -> None:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr("openexecutive.alerts.store.insert_alert", _broken)
+    conv = SimpleNamespace(who="+1 555 010 9999", id="c1")
+    said = SimpleNamespace(id=3, text="call me")
+    assert texts_watch._tell_owner(1, conv, [said]) is False

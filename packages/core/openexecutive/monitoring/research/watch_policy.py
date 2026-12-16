@@ -11,7 +11,7 @@ in itself.
 Two tiers:
 
 - **direct** — added live, quietly (daily cadence, keyword trigger). Requires the grounding entity to be *in company data* (a named
-  competitor / vendor / ticker / initiative / priority / the company itself,
+  competitor / vendor / ticker / priority / the company itself,
   or an entity a department lists under its watched entities) plus enough
   corroboration (see :func:`classify`). This is the "high likelihood, worth
   watching — just add it" case.
@@ -109,7 +109,6 @@ KIND_COMPANY = "company"
 KIND_COMPETITOR = "competitor"
 KIND_VENDOR = "vendor"
 KIND_TICKER = "ticker"
-KIND_INITIATIVE = "initiative"
 KIND_PRIORITY = "priority"
 # A department's explicit `watched_entities` list: a named external entity,
 # like a profile vendor, so it may ground a direct add.
@@ -119,11 +118,11 @@ KIND_DEPARTMENT_ENTITY = "department_entity"
 KIND_DEPARTMENT_SCOPE = "department_scope"
 KIND_WATCH = "watch"  # already watched (label/target) — corroborates, never grounds
 GROUNDING_KINDS: frozenset[str] = frozenset({
-    KIND_COMPANY, KIND_COMPETITOR, KIND_VENDOR, KIND_TICKER, KIND_INITIATIVE, KIND_PRIORITY,
+    KIND_COMPANY, KIND_COMPETITOR, KIND_VENDOR, KIND_TICKER, KIND_PRIORITY,
     KIND_DEPARTMENT_ENTITY, KIND_DEPARTMENT_SCOPE,
 })
 # Kinds that name an external ENTITY the company deals with. Only these can
-# ground a direct add: an initiative title or a priority sentence is company
+# ground a direct add: a priority sentence is company
 # data too, but it is a bag of common words ("growth", "platform") that a
 # planted finding can echo, so a watch grounded only in one is a suggestion.
 STRONG_GROUNDING_KINDS: frozenset[str] = frozenset({
@@ -135,7 +134,7 @@ STRONG_GROUNDING_KINDS: frozenset[str] = frozenset({
 # applying to it) and merely gains Finance as its department.
 _KIND_RANK: dict[str, int] = {
     KIND_COMPANY: 9, KIND_COMPETITOR: 8, KIND_VENDOR: 7, KIND_TICKER: 6,
-    KIND_DEPARTMENT_ENTITY: 5, KIND_INITIATIVE: 4, KIND_PRIORITY: 3,
+    KIND_DEPARTMENT_ENTITY: 5, KIND_PRIORITY: 3,
     KIND_DEPARTMENT_SCOPE: 2, KIND_WATCH: 1,
 }
 # Recent decisions are consulted this far back, and only this many.
@@ -459,7 +458,6 @@ def ticker_symbol(raw: str) -> str:
 
 def grounding_vocabulary(
     profile: Any,
-    initiatives: list[Any],
     existing: list[WatchlistItem],
     departments: list[Any] | None = None,
 ) -> Vocabulary:
@@ -504,8 +502,6 @@ def grounding_vocabulary(
         host = registrable_domain(item.target)
         add(_site_label(host) if host else item.target, KIND_WATCH)
         add(item.slug.replace("-", " "), KIND_WATCH)
-    for i in initiatives:
-        add(str(getattr(i, "title", "") or ""), KIND_INITIATIVE)
     def add_entity(raw: str, kind: str, department: str = "") -> None:
         # Named-entity lists: only the parsed name(s) ground; a parenthesised
         # ticker is a ticker term of its own; parenthesised domains pin the

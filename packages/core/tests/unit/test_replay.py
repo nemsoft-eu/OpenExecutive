@@ -498,19 +498,19 @@ def test_a_replay_is_offered_no_act_as_me_history_or_extension_tools() -> None:
 
     src = inspect.getsource(Executive._stream_agent_loop)
     assert "not mcp_client and not replaying\n            and pinned_delegation is not None" in src
-    assert "not mcp_client and not replaying and recall_person(" in src
+    assert "not mcp_client and not replaying and search_person(" in src
     assert "and not mcp_client and not replaying:\n            extra_tools = (\n" in src
     assert "extensions.offered_unattended_tools(" in src and "extensions.offered_tools(" in src
 
 
 def test_a_replay_turn_is_kept_nowhere(roster: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    from openexecutive.memory import episodic as ep
     from openexecutive.memory import history_chat
 
     session = Session(replay=True, from_web_chat=True, web_caller_signed_in=True, caller_person_id=roster.principal.id)
-    assert ep.should_extract("Approve option B.", session=session) is False
     noted: list[Any] = []
-    monkeypatch.setattr(history_chat, "note_chat_message", lambda *a, **k: noted.append(a))
+    # Neither queued for the quiet-chat pass nor noted at once.
+    monkeypatch.setattr(history_chat, "_queue", lambda *a, **k: noted.append(a))
+    monkeypatch.setattr(history_chat, "_take_now", lambda *a, **k: noted.append(a))
     history_chat.schedule_chat_notes("Remember the vendor renewal is on Thursday", session=session,
                                      person_id=roster.principal.id)
     assert noted == []

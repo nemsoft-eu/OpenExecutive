@@ -135,13 +135,68 @@ def test_message_person_refuses_non_artifact_alert() -> None:
     send.assert_not_awaited()
 
 
-def test_message_person_refuses_a_link_the_recipient_cannot_open() -> None:
+def test_message_person_shares_a_document_with_a_teammate() -> None:
+    from openexecutive.orchestrator.artifact_records import viewer_for_person
+    from openexecutive.orchestrator.artifact_shares import open_for, people_shared_with
+
     cid = _artifact()  # the principal's own
     teammate = people_store.upsert_person(
         full_name="Sam", discord_user_id="100000000000000002", preferred_channel="discord",
     )
     result, send = _dm({"person_id": teammate, "text": "hi", "artifact_id": cid})
-    assert "opens only for its owner" in result["error"]
+    assert result["status"] == "sent"
+    assert send.await_args.args[1].endswith(f"https://oe.example.com/artifacts/{cid}")
+    assert people_shared_with([cid]) == {cid: [teammate]}
+    assert open_for(cid, viewer=viewer_for_person(teammate)).id == cid
+
+
+def test_message_person_shares_nothing_when_the_message_did_not_go() -> None:
+    from openexecutive.orchestrator.artifact_shares import people_shared_with
+
+    cid = _artifact()
+    teammate = people_store.upsert_person(
+        full_name="Sam", discord_user_id="100000000000000002", preferred_channel="discord",
+    )
+    with patch(
+        "openexecutive.orchestrator.schedule_tools._alert_undeliverable_person",
+        AsyncMock(return_value=json.dumps({"error": "could not deliver"})),
+    ):
+        send = AsyncMock(side_effect=RuntimeError("discord down"))
+        with (
+            patch("openexecutive.config.get_settings", return_value=_dm_settings()),
+            patch("openexecutive.integrations.discord_bot.send_dm", send),
+            patch("openexecutive.orchestrator.schedule_tools._record_send_to_activity"),
+        ):
+            result = json.loads(asyncio.run(handle_message_person(
+                {"person_id": teammate, "text": "hi", "artifact_id": cid},
+            )))
+    assert "error" in result
+    assert people_shared_with([cid]) == {}
+
+
+def test_a_share_that_fails_after_the_message_went_still_reports_it_sent() -> None:
+    import sqlite3
+
+    cid = _artifact()
+    teammate = people_store.upsert_person(
+        full_name="Sam", discord_user_id="100000000000000002", preferred_channel="discord",
+    )
+    with patch(
+        "openexecutive.orchestrator.artifact_shares.share_with",
+        side_effect=sqlite3.OperationalError("database is locked"),
+    ):
+        result, send = _dm({"person_id": teammate, "text": "hi", "artifact_id": cid})
+    assert "error" not in result
+    send.assert_awaited_once()
+
+
+def test_message_person_refuses_a_link_a_contact_cannot_open() -> None:
+    cid = _artifact()
+    contact = people_store.upsert_person(
+        full_name="Quinn", kind="contact", discord_user_id="100000000000000003", preferred_channel="discord",
+    )
+    result, send = _dm({"person_id": contact, "text": "hi", "artifact_id": cid})
+    assert "link would not open for this person" in result["error"]
     send.assert_not_awaited()
 
 

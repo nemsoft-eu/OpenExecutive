@@ -43,7 +43,7 @@ def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture()
 def calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
     """Stub the Executive, profile, retriever and delivery; record calls."""
-    seen: dict[str, list[Any]] = {"chat": [], "sent": [], "episodic": []}
+    seen: dict[str, list[Any]] = {"chat": [], "sent": []}
 
     class _StubExec:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
@@ -61,17 +61,12 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
         seen["sent"].append((person.id, plan, text))
         return PrincipalDelivery(True, "ok", "delivered", plan[0])
 
-    def _episodic(**kwargs: Any) -> str:
-        seen["episodic"].append(kwargs)
-        return "decisions"
-
     monkeypatch.setattr("openexecutive.orchestrator.executive.Executive", _StubExec)
     monkeypatch.setattr(
         "openexecutive.onboarding.profile_builder.load_or_create_profile",
         lambda: _EmptyProfile(),
     )
     monkeypatch.setattr("openexecutive.knowledge.retriever.retrieve", lambda query: "")
-    monkeypatch.setattr("openexecutive.memory.episodic.format_for_prompt", _episodic)
     monkeypatch.setattr(runner, "_send_on_plan", _send)
     return seen
 
@@ -112,21 +107,7 @@ def test_a_teammates_row_runs_as_them_and_reaches_only_them(
     assert session.set_by_person_id == sam
     # Nothing it may send or schedule to: the runner delivers.
     assert "Reply with the message text alone" in chat["user_message"]
-    # Only the conversation that queued it, never the company-wide list.
-    assert calls["episodic"] == [{"session_id": "s-1"}]
     assert calls["sent"] == [(sam, ["telegram"], "Board prep is tomorrow at 10.")]
-
-
-def test_without_its_conversation_the_run_gets_no_decisions(
-    db: Path, calls: dict[str, list[Any]]
-) -> None:
-    sam = people_store.upsert_person(full_name="Sam", telegram_chat_id="77")
-    _due("77", sam, session_id=None)
-
-    _run()
-
-    assert calls["episodic"] == []
-    assert calls["chat"][0]["episodic_context"] == ""
 
 
 def test_a_teammates_row_aimed_at_someone_else_runs_as_them(

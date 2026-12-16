@@ -26,8 +26,19 @@ from openexecutive.orchestrator import step_icons, tool_labels
 
 # Shown when a round contains only tools with no entry in `_LABELS`. Going
 # silent is not an option — a round with no label is the exact failure this
-# event exists to fix, and the UI would fall back to its own placeholder.
-FALLBACK_LABEL = "Working…"
+# event exists to fix, and the UI would fall back to its own placeholder. It
+# says what the Executive is doing, never a bare "Working…".
+FALLBACK_LABEL = "Thinking it through…"
+
+# What older servers and clients sent for an unnamed round. Still read as
+# unnamed, so a step list never shows it.
+_LEGACY_FALLBACK = "Working…"
+
+
+def is_unnamed(label: Any) -> bool:
+    """True for an empty label or the unnamed-round one (old or new)."""
+    text = " ".join(str(label or "").split())
+    return not text or text in (FALLBACK_LABEL, _LEGACY_FALLBACK)
 
 SPECIALIST_LABEL = "Consulting specialists…"
 
@@ -96,6 +107,8 @@ _LABELS: dict[str, str] = {
     "record_decision_outcome": "Recording how a decision turned out…",
     "remember_fact": "Noting that for good…",
     "keep_figure": "Keeping that figure…",
+    "keep_skill": "Saving how I did this…",
+    "open_skill": "Reading how I did this before…",
     "forget_fact": "Dropping an old fact…",
     "update_company_profile": "Updating the company profile…",
 
@@ -154,6 +167,7 @@ _LABELS: dict[str, str] = {
     # Earlier chats: the speaker's own
     "search_past_chats": "Checking our earlier chats…",
     "look_up": "Looking up what I know…",
+    "recall": "Checking what I know…",
 
     # MCP gateway. `call_tool` is dynamic and handled in `_label_for`.
     "search_tools": "Looking for the right tool…",
@@ -208,6 +222,8 @@ _PRIORITY: tuple[frozenset[str], ...] = (
         "forget_fact",
         "update_company_profile",
         "keep_figure",
+        "keep_skill",
+        "open_skill",
         "close_open_loop",
         "reopen_open_loop",
         "update_open_loop",
@@ -286,8 +302,10 @@ def _app_site(tool_use: dict[str, Any]) -> str:
     if name == "call_tool":
         raw = tool_input.get("name") if isinstance(tool_input, dict) else None
         return step_icons.app_site(raw) if isinstance(raw, str) else ""
-    if not isinstance(name, str) or name in _LABELS:
+    if not isinstance(name, str):
         return ""
+    if name in _LABELS:
+        return _own_site(name)
     from openexecutive.orchestrator import extensions
 
     # An extension tool's site is only what it says, even with "__" in its
@@ -295,6 +313,71 @@ def _app_site(tool_use: dict[str, Any]) -> str:
     if extensions.registered(name):
         return extensions.site_for(name, tool_input)
     return step_icons.app_site(name) if "__" in name else ""
+
+
+# The Executive's tools on the speaker's own mailbox and calendar (Act as
+# me), which show Gmail's or Outlook's icon by the mailbox they connected.
+_OWN_MAIL = frozenset({
+    "search_my_email",
+    "read_my_email",
+    "read_my_email_attachment",
+    "save_my_email_attachment",
+    "ghostwrite_email",
+    "my_email_awaiting_reply",
+    "my_email_read_before",
+})
+_OWN_CALENDAR = frozenset({"my_calendar"})
+# The company calendar the Executive books on (``CALENDAR_PROVIDER``).
+_COMPANY_CALENDAR = frozenset({"create_calendar_event", "cancel_calendar_event", "create_instant_meeting"})
+# Messages sent through a chat app.
+_CHAT_SITES = {
+    "send_slack_dm": "slack.com",
+    "send_discord_dm": "discord.com",
+    "send_telegram_message": "telegram.org",
+}
+
+
+def _own_site(name: str) -> str:
+    """The site whose icon an Executive tool's step shows: Gmail or Outlook
+    for the speaker's own mail and calendar, the company calendar's
+    service, or the chat app a message went through; ``""`` when it
+    reaches none or which one can't be told."""
+    if name in _CHAT_SITES:
+        return _CHAT_SITES[name]
+    if name in _COMPANY_CALENDAR:
+        from openexecutive.config import get_settings
+
+        return step_icons.calendar_site(str(getattr(get_settings(), "calendar_provider", "") or ""))
+    if name in _OWN_MAIL or name in _OWN_CALENDAR:
+        provider = _speakers_mailbox()
+        return step_icons.mail_site(provider) if name in _OWN_MAIL else step_icons.calendar_site(provider)
+    return ""
+
+
+def _speakers_mailbox() -> str:
+    """Which mailbox the turn's speaker connected (``google`` or
+    ``microsoft``), or ``""`` when they have connected none."""
+    try:
+        from openexecutive.delegation.gmail import credential_path, credential_provider
+        from openexecutive.delegation.settings import DelegationOverride, turn_delegation
+        from openexecutive.orchestrator.schedule_tools import current_session
+        from openexecutive.people.store import get_person
+
+        session = current_session.get()
+        override = getattr(session, "delegation_override", None)
+        if isinstance(override, DelegationOverride):
+            person = override.person
+        else:
+            pinned = turn_delegation(session)
+            person_id = getattr(pinned, "person_id", None)
+            person = get_person(person_id) if person_id is not None else None
+        email = getattr(person, "email", "") or ""
+        if not email or not credential_path(email).exists():
+            return ""
+        return credential_provider(email)
+    except Exception:
+        # An icon is never worth failing the step's line over.
+        return ""
 
 
 def _is_nameable(tool_use: dict[str, Any]) -> bool:
@@ -308,7 +391,7 @@ def _pick(tool_uses: list[dict[str, Any]]) -> dict[str, Any]:
     Ranked tools win first. Failing that, prefer any block we can actually
     name over block order — otherwise an unlabelled tool sitting in position
     zero would shadow a nameable one behind it and the round would render
-    "Working…" despite having something to say. Only a round where nothing is
+    the fallback despite having something to say. Only a round where nothing is
     nameable falls back to the first block.
     """
     for bucket in _PRIORITY:
@@ -327,7 +410,7 @@ def fallback_activity(*, iteration: int | None = None) -> dict[str, Any]:
     The agent loop pairs every `_THINKING` sentinel with exactly one `activity`
     event. Yielding nothing here would break that pairing, and a client that
     keeps the last label it saw would then caption this round with the previous
-    round's work — a stale label is worse than an honest "Working…".
+    round's work — a stale label is worse than an honest fallback.
     """
     payload: dict[str, Any] = {
         "type": "activity",

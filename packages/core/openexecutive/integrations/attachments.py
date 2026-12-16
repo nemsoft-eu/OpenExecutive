@@ -314,7 +314,7 @@ def format_attached_text(
     text with runs of whitespace collapsed — all inside an
     ``<untrusted_content>`` block (``orchestrator.content_trust``). A file's
     words are never the speaker's, whoever shared it: the block says so to
-    the model, and the extractor reads only what lies outside it."""
+    the model, and the memory passes read only what lies outside it."""
     truncated = len(text) > max_chars
     if truncated:
         text = text[:max_chars]

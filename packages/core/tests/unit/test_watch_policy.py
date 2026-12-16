@@ -104,10 +104,9 @@ def _proposal(**kw: Any) -> wp.WatchProposal:
 
 def _ctx(existing: list[Any] | None = None, **kw: Any) -> wp.PolicyContext:
     profile = _profile()
-    initiatives = [SimpleNamespace(title="Launch Helios API", status="active")]
     existing = existing or []
     return wp.PolicyContext(
-        vocabulary=wp.grounding_vocabulary(profile, initiatives, existing),
+        vocabulary=wp.grounding_vocabulary(profile, existing),
         priority_terms=wp.priority_terms(profile),
         existing=existing,
         **kw,
@@ -119,19 +118,17 @@ def _ctx(existing: list[Any] | None = None, **kw: Any) -> wp.PolicyContext:
 # --------------------------------------------------------------------- #
 
 
-def test_vocabulary_covers_profile_initiatives_and_watch_labels(db: Path) -> None:
+def test_vocabulary_covers_profile_and_watch_labels(db: Path) -> None:
     ms.insert_watchlist_item(
         slug="stock-hubs", signal_type="stock", target="HUBS",
         config={"display_name": "HubSpot"}, db_path=db,
     )
-    vocab = wp.grounding_vocabulary(
-        _profile(), [SimpleNamespace(title="Launch Helios API")], ms.list_watchlist(db_path=db),
-    )
+    vocab = wp.grounding_vocabulary(_profile(), ms.list_watchlist(db_path=db))
     assert vocab["sente labs"].kind == wp.KIND_COMPANY
     assert vocab["acme corp"].kind == wp.KIND_COMPETITOR
     assert vocab["stripe"].kind == wp.KIND_VENDOR
     assert vocab["acme"].kind == wp.KIND_TICKER
-    assert vocab["launch helios api"].kind == wp.KIND_INITIATIVE
+    assert vocab["expand into eu enterprise accounts"].kind == wp.KIND_PRIORITY
     assert vocab["hubspot"].kind == wp.KIND_WATCH and vocab["hubs"].kind == wp.KIND_WATCH
     assert all(entry.department == "" for entry in vocab.values())
 
@@ -187,7 +184,7 @@ def test_ticker_is_own_source_only_when_it_is_the_entity() -> None:
         "name": "Sente Labs", "competitive_landscape": {"primary_competitors": ["Acme Corp"]},
         "tickers": ["MSFT"],
     })
-    ctx = wp.PolicyContext(vocabulary=wp.grounding_vocabulary(profile, [], []), priority_terms=[], existing=[])
+    ctx = wp.PolicyContext(vocabulary=wp.grounding_vocabulary(profile, []), priority_terms=[], existing=[])
     d2 = wp.classify(other, _finding(), ctx)
     assert d2.tier == wp.TIER_SUGGEST and "own source" not in " ".join(d2.reasons)
 
@@ -290,7 +287,7 @@ def test_own_source_uses_the_site_label_only() -> None:
 
 def test_vocabulary_prefers_the_strongest_kind() -> None:
     profile = CompanyProfile.model_validate({"name": "Acme", "vendors": ["Acme"], "tickers": ["ACME"]})
-    vocab = wp.grounding_vocabulary(profile, [SimpleNamespace(title="Acme")], [])
+    vocab = wp.grounding_vocabulary(profile, [])
     assert vocab["acme"].kind == wp.KIND_COMPANY
 
 
@@ -608,13 +605,14 @@ def test_direct_add_requires_the_entitys_own_source() -> None:
     assert "not the entity's own source" in d.reasons
 
 
-def test_initiative_or_priority_grounding_is_never_direct() -> None:
-    p = _proposal(slug="rss-helios", target="https://helios.com/feed.xml", grounding_entity="Helios API")
-    f = _finding(title="Helios API launch", summary="Launch Helios API shipped.",
-                 relevant_urls=["https://helios.com/launch"])
+def test_priority_grounding_is_never_direct() -> None:
+    p = _proposal(slug="rss-eu", target="https://eu-enterprise.com/feed.xml",
+                  grounding_entity="Expand into EU enterprise accounts")
+    f = _finding(title="EU enterprise accounts", summary="Expand into EU enterprise accounts this year.",
+                 relevant_urls=["https://eu-enterprise.com/news"])
     d = wp.classify(p, f, _ctx())
-    assert d.grounding_kind == wp.KIND_INITIATIVE and d.score >= wp.DIRECT_THRESHOLD
-    assert d.tier == wp.TIER_SUGGEST and "needs a named competitor" in d.reasons[-1]
+    assert d.grounding_kind == wp.KIND_PRIORITY
+    assert d.tier == wp.TIER_SUGGEST
 
 
 def test_generic_tokens_do_not_ground() -> None:
@@ -629,7 +627,7 @@ def test_generic_tokens_do_not_ground() -> None:
 def test_vocabulary_from_url_targets_uses_the_site_label(db: Path) -> None:
     ms.insert_watchlist_item(slug="vendor-stripe", signal_type="vendor_status",
                              target="https://status.stripe.com/history.atom", db_path=db)
-    vocab = wp.grounding_vocabulary(CompanyProfile(name="X"), [], ms.list_watchlist(db_path=db))
+    vocab = wp.grounding_vocabulary(CompanyProfile(name="X"), ms.list_watchlist(db_path=db))
     assert vocab["stripe"].kind == wp.KIND_WATCH
     assert not any(t.startswith("https") for t in vocab)
     assert wp.match_entity("Status Labs", vocab) is None
@@ -728,7 +726,7 @@ def _dept_ctx(*departments: Any, existing: list[Any] | None = None, **kw: Any) -
     departments = departments or (_finance(),)
     existing = existing or []
     return wp.PolicyContext(
-        vocabulary=wp.grounding_vocabulary(profile, [], existing, list(departments)),
+        vocabulary=wp.grounding_vocabulary(profile, existing, list(departments)),
         priority_terms=wp.priority_terms(profile),
         existing=existing,
         departments=wp.department_refs(list(departments)),
@@ -753,7 +751,7 @@ def _brex_proposal(**kw: Any) -> wp.WatchProposal:
 def test_department_vocabulary_kinds_and_department_merge() -> None:
     finance = _department("finance", "Finance", watched=["Brex", "Acme Corp"],
                           scope=["Expense card programs"], goals=["Close the books in 5 days"])
-    vocab = wp.grounding_vocabulary(_profile(), [], [], [finance])
+    vocab = wp.grounding_vocabulary(_profile(), [], [finance])
     assert vocab["brex"] == wp.VocabEntry(wp.KIND_DEPARTMENT_ENTITY, "finance")
     assert vocab["expense card programs"] == wp.VocabEntry(wp.KIND_DEPARTMENT_SCOPE, "finance")
     assert vocab["close the books in 5 days"].kind == wp.KIND_DEPARTMENT_SCOPE
@@ -761,12 +759,12 @@ def test_department_vocabulary_kinds_and_department_merge() -> None:
     # and still routes to Finance; so does a profile vendor (profile kinds
     # outrank department kinds, so the vendor history keeps applying).
     assert vocab["acme corp"] == wp.VocabEntry(wp.KIND_COMPETITOR, "finance")
-    stripe_vocab = wp.grounding_vocabulary(_profile(), [], [], [_department("finance", "Finance", watched=["Stripe"])])
+    stripe_vocab = wp.grounding_vocabulary(_profile(), [], [_department("finance", "Finance", watched=["Stripe"])])
     assert stripe_vocab["stripe"] == wp.VocabEntry(wp.KIND_VENDOR, "finance")
     # Two departments: the one supplying the winning kind owns the term.
     eng = _department("eng", "Engineering", scope=["Acme Migration"])
     fin = _department("finance", "Finance", watched=["Acme Migration"])
-    both = wp.grounding_vocabulary(None, [], [], [eng, fin])
+    both = wp.grounding_vocabulary(None, [], [eng, fin])
     assert both["acme migration"] == wp.VocabEntry(wp.KIND_DEPARTMENT_ENTITY, "finance")
     # Legacy plain-kind dicts still match.
     assert wp.match_entity("Brex Inc", vocab) == ("brex", wp.KIND_DEPARTMENT_ENTITY)
@@ -1075,7 +1073,7 @@ def test_entity_names_parse_profile_entries() -> None:
     assert wp.ticker_symbol("NVDA — our supplier") == "NVDA"
     assert wp.ticker_symbol("1211.HK (BYD)") == "1211.HK"
     profile = CompanyProfile.model_validate({"name": "X", "tickers": ["NVDA — our supplier", "f"]})
-    tick_vocab = wp.grounding_vocabulary(profile, [], [])
+    tick_vocab = wp.grounding_vocabulary(profile, [])
     assert wp.match_entity("NVDA", tick_vocab) == ("nvda", wp.KIND_TICKER)
     assert wp.match_entity("F", tick_vocab) == ("f", wp.KIND_TICKER)
     assert wp.entity_names("https://status.stripe.com") == (["stripe"], [], ["status.stripe.com"])
@@ -1098,7 +1096,7 @@ def _descriptive_profile() -> CompanyProfile:
 
 
 def test_descriptive_profile_entries_ground_by_name_only() -> None:
-    vocab = wp.grounding_vocabulary(_descriptive_profile(), [], [])
+    vocab = wp.grounding_vocabulary(_descriptive_profile(), [])
     assert vocab["tesla"].kind == wp.KIND_COMPETITOR and vocab["tsla"].kind == wp.KIND_TICKER
     assert vocab["byd"].kind == wp.KIND_COMPETITOR and vocab["gm"].kind == wp.KIND_COMPETITOR
     assert vocab["chevrolet"].kind == wp.KIND_COMPETITOR and vocab["kia"].kind == wp.KIND_COMPETITOR
@@ -1118,7 +1116,7 @@ def test_descriptive_profile_entries_ground_by_name_only() -> None:
 
 def test_short_names_get_own_source_and_finding_support() -> None:
     profile = _descriptive_profile()
-    vocab = wp.grounding_vocabulary(profile, [], [])
+    vocab = wp.grounding_vocabulary(profile, [])
     ctx = wp.PolicyContext(vocabulary=vocab, priority_terms=[], existing=[])
     f = _finding(title="BYD enters Mexico", summary="BYD launched the Seal in Mexico on 2026-09-05.",
                  relevant_urls=["https://www.byd.com/news/mexico"], source_specialist="cso")
@@ -1133,7 +1131,7 @@ def test_short_names_get_own_source_and_finding_support() -> None:
     pinned = CompanyProfile.model_validate({
         "name": "X", "competitive_landscape": {"primary_competitors": ["BYD (byd.com) — cost leader"]},
     })
-    pinned_ctx = wp.PolicyContext(vocabulary=wp.grounding_vocabulary(pinned, [], []), priority_terms=[], existing=[])
+    pinned_ctx = wp.PolicyContext(vocabulary=wp.grounding_vocabulary(pinned, []), priority_terms=[], existing=[])
     assert pinned_ctx.vocabulary["byd"].domains == ("byd.com",)
     fake_d = wp.classify(look_alike, fake_f, pinned_ctx)
     assert fake_d.tier == wp.TIER_SUGGEST and "target is the entity's own source" not in fake_d.reasons
@@ -1228,7 +1226,7 @@ def test_auto_link_prefers_the_finding_that_cites_the_source() -> None:
     # evidence slot.
     pinned = CompanyProfile.model_validate({"name": "X", "competitive_landscape": {
         "primary_competitors": ["GM (gm.com)"]}})
-    pctx = wp.PolicyContext(vocabulary=wp.grounding_vocabulary(pinned, [], []), priority_terms=[], existing=[])
+    pctx = wp.PolicyContext(vocabulary=wp.grounding_vocabulary(pinned, []), priority_terms=[], existing=[])
     gm_findings = [
         _finding(title="GM recall", summary="GM recalled the Blazer EV.", relevant_urls=["https://news.gm.com/x"],
                  confidence="medium"),

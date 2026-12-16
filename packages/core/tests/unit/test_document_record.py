@@ -460,6 +460,41 @@ def test_a_delete_whose_chunks_cant_be_dropped_changes_nothing(env: dict[str, An
     assert client.get("/documents/earlier").json()["earlier"] == []
 
 
+def test_a_store_that_cant_drop_the_chunks_keeps_the_document(env: dict[str, Any]) -> None:
+    """The test above swaps ``delete_documents`` for a function that raises, so
+    it never reaches the real method. This one runs the real
+    ``ChromaDBStore.delete_documents`` over a collection whose delete fails:
+    the delete must fail and roll back, not report the document removed while
+    its chunks stay searchable."""
+    from openexecutive.knowledge.store import ChromaDBStore
+
+    client = TestClient(env["client"].app, raise_server_exceptions=False)
+    assert _upload(client, b"v1").status_code == 200
+    store = env["store"]
+    attempts: list[dict[str, Any]] = []
+
+    class _BrokenCollection:
+        def delete(self, where: dict[str, Any]) -> None:
+            attempts.append(where)
+            raise RuntimeError("store down")
+
+    # The real method, run on the store the route already holds.
+    store._get_or_create_collection = lambda collection: _BrokenCollection()
+    store.delete_documents = lambda collection, where: ChromaDBStore.delete_documents(
+        store, collection, where
+    )
+    env["caller"]["id"] = 2
+    assert client.delete("/documents/plan.md").status_code == 500
+
+    # The real method reached the failing collection, and nothing changed.
+    assert attempts == [{"filename": "plan.md"}]
+    assert (env["docs"] / "plan.md").read_bytes() == b"v1"
+    assert _listed(client)["plan.md"]["added_by"] == "Dana Reyes"
+    assert client.get("/documents/earlier").json()["earlier"] == []
+    assert "plan.md" in store.filenames()
+    assert [e[2]["how"] for e in env["events"]] == ["added"]
+
+
 def test_a_document_with_a_long_name_can_still_be_replaced_and_deleted(env: dict[str, Any]) -> None:
     """Copies are named by id on disk, so a name near the 255-byte limit
     still fits."""
@@ -823,3 +858,36 @@ def test_earlier_copies_no_entry_points_at_are_removed_once_old(tmp_path: Path) 
     assert not old_orphan.exists()
     assert new_orphan.exists()
     assert listed_path.exists()
+
+
+def test_removing_a_company_guide_stops_following_it_until_put_back(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import openexecutive.config as config
+    from openexecutive.knowledge import retired_playbooks as rp
+    from openexecutive.workflows import guides
+
+    client = env["client"]
+    docs: Path = env["docs"]
+    company = docs.parent
+    monkeypatch.setattr(
+        config, "get_settings", lambda: type("S", (), {"company_profile_path": company / "profile.yaml"})()
+    )
+    monkeypatch.setattr(guides, "_in_review_or_rejected", lambda path: False)
+    skill = company / "skills" / "general" / "weekly-review.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: weekly-review\ndescription: d\n---\n\n# Our weekly review\n")
+    rp.move_company_playbooks(company)
+    assert guides.load_guide("weekly-review") == "# Our weekly review"
+
+    resp = client.delete("/documents/weekly-review.md")
+    assert resp.status_code == 200, resp.text
+    shipped = guides.load_guide("weekly-review")
+    assert shipped and shipped != "# Our weekly review"
+    # A new upload with that name is not followed.
+    _upload(client, b"# Meeting notes", name="weekly-review.md")
+    assert guides.load_guide("weekly-review") == shipped
+
+    # Putting back the copy kept at removal follows it again.
+    assert client.post(f"/documents/earlier/{resp.json()['earlier_id']}/put-back").status_code == 200
+    assert guides.load_guide("weekly-review") == "# Our weekly review"

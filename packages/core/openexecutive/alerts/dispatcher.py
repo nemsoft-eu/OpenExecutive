@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -51,12 +52,12 @@ async def dispatch_slack_dm(alert: Alert) -> bool:
     never for a personal card, ``PERSONAL_SOURCES``, which is its person's or
     no one's),
     on the first of their Slack, Discord or Telegram DMs that sends
-    (``people.reach``; ``scheduler.runner.deliver_to_person``, chat apps
-    only). Not during their quiet hours, unless it is urgent and they let
+    (``people.reach``; ``scheduler.notices``, chat apps only), opened with
+    the alert's line, unless their phone or browser already showed it. Not during their quiet hours, unless it is urgent and they let
     urgent things through; it still waits on Home. The channel keeps its old
     name, ``slack_dm``, in stored preferences."""
     from openexecutive.alerts.models import SEVERITY_RANK
-    from openexecutive.scheduler.runner import deliver_to_person
+    from openexecutive.scheduler import notices
 
     if SEVERITY_RANK.get(str(alert.severity), 0) < SEVERITY_RANK[_CHAT_DM_MIN_SEVERITY]:
         return False
@@ -67,7 +68,10 @@ async def dispatch_slack_dm(alert: Alert) -> bool:
         if not _awake_for(person, alert):
             logger.info("dispatch_slack_dm: alert=%s waits on Home (quiet hours)", alert.id)
             return False
-        delivery = await deliver_to_person(person, _format_broadcast_body(alert), label="Alert", chat_only=True)
+        link, words = _open_link(alert, person.id)
+        # Not again when their phone or browser already showed it
+        # (scheduler.notices): one copy.
+        delivery = await notices.tell(person, alert_notice(alert, link=link, words=words), chat_only=True)
     except Exception:
         logger.exception("dispatch_slack_dm failed for alert=%s", alert.id)
         return False
@@ -106,11 +110,10 @@ def _awake_for(person: Any, alert: Alert) -> bool:
 async def dispatch_email(alert: Alert) -> bool:
     """The alert to its person's own address (``_alert_person``), outside
     their quiet hours like the chat DM (``_awake_for``), the way a brief
-    reaches them (``scheduler.runner.deliver_to_person``, email only),
-    with the headline as the subject and a link to where it is answered
-    (``card_refs.open_link``)."""
-    from openexecutive.alerts.card_refs import keep_app_links, open_link
-    from openexecutive.scheduler.runner import deliver_to_person
+    reaches them (``scheduler.notices``, email only), with the headline as
+    the subject and a link to where it is answered (``card_refs.open_link``).
+    Not when their phone or browser already showed it: one copy."""
+    from openexecutive.scheduler import notices
 
     try:
         person = _alert_person(alert)
@@ -121,15 +124,11 @@ async def dispatch_email(alert: Alert) -> bool:
             return False
         # The headline and body quote outside mail and pages: like a brief,
         # only links into the app stay clickable.
-        text = keep_app_links(_format_broadcast_body(alert))
-        # Where it is answered: the chat a held step came from when it is
-        # theirs, the run that failed, else the card on Home
-        # (card_refs.card_target).
-        link, words = open_link(alert, person.id)
-        if link:
-            text += f"\n\n[{words}]({link})"
+        link, words = _open_link(alert, person.id)
+        note = alert_notice(alert, link=link, words=words)
         subject = f"Urgent: {alert.headline}" if str(alert.severity) == "urgent" else alert.headline
-        delivery = await deliver_to_person(person, text, label=subject, email_only=True)
+        note = replace(note, label=subject)
+        delivery = await notices.tell(person, note, email_only=True)
     except Exception:
         logger.exception("dispatch_email failed for alert=%s", alert.id)
         return False
@@ -182,6 +181,41 @@ def _violates_privacy_invariant(alert: Alert) -> bool:
     if not alert.topic_tags:
         return False
     return any(tag.lower() in _PRIVACY_SENSITIVE_TAGS for tag in alert.topic_tags)
+
+
+def _open_link(alert: Alert, person_id: Any) -> tuple[str, str]:
+    """Where the alert is answered: the chat a held step came from when it
+    is theirs, the run that failed, else the card on Home
+    (``card_refs.open_link``)."""
+    from openexecutive.alerts.card_refs import open_link
+
+    try:
+        link, words = open_link(alert, person_id)
+    except Exception:
+        logger.warning("dispatcher: no link for alert=%s", alert.id, exc_info=True)
+        return "", ""
+    return link, words
+
+
+def alert_notice(alert: Alert, *, link: str = "", words: str = "") -> Any:
+    """An alert as ``scheduler.notices`` takes it: its headline and body
+    are the facts; its body, what to do and the link go under the line. The
+    body quotes outside mail and pages: like a brief, only links into the
+    app stay clickable (``card_refs.keep_app_links``)."""
+    from openexecutive.alerts.card_refs import keep_app_links
+    from openexecutive.scheduler import notices
+
+    parts = [str(alert.body or "").strip()]
+    if alert.suggested_action:
+        parts.append(str(alert.suggested_action).strip())
+    if link:
+        parts.append(f"[{words or 'Open it in the app'}]({link})")
+    headline = keep_app_links(str(alert.headline or ""))
+    return notices.Notice(
+        notices.ALERT, headline, keep_app_links(str(alert.body or "")),
+        detail=keep_app_links("\n\n".join(p for p in parts if p)), line=headline, label="Alert",
+        ref={"alert_id": alert.id},
+    )
 
 
 def _format_broadcast_body(alert: Alert) -> str:

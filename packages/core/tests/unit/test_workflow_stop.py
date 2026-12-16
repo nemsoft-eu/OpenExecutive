@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from openexecutive.api.routes import people as people_route
 from openexecutive.api.routes import workflows as workflows_route
 from openexecutive.memory import episodic
+from openexecutive.orchestrator.reading import PRESS_REPEAT_LIMIT, REPEAT_LIMIT
 from openexecutive.workflows import action_step as act
 from openexecutive.workflows import persistence as wf_persistence
 from openexecutive.workflows import run_control
@@ -279,7 +280,7 @@ async def test_the_same_result_four_times_ends_the_step(monkeypatch: pytest.Monk
     monkeypatch.setattr(act, "_audit", lambda *a, **k: None)
     monkeypatch.setattr(act, "_counts_on_step_budget", lambda name: True)
     calls = _calls()
-    for _ in range(act.REPEAT_LIMIT):
+    for _ in range(REPEAT_LIMIT):
         content, is_error = await calls.call("oe__browser_look", {})
         assert not is_error
     assert calls.ended is not None and "found nothing new" in calls.ended
@@ -330,7 +331,7 @@ async def test_a_read_polled_for_a_status_is_not_a_repeat(monkeypatch: pytest.Mo
     monkeypatch.setattr(act, "_audit", lambda *a, **k: None)
     monkeypatch.setattr(act, "_counts_on_step_budget", lambda name: False)
     calls = _calls()
-    for _ in range(act.REPEAT_LIMIT + 2):
+    for _ in range(REPEAT_LIMIT + 2):
         content, is_error = await calls.call("oe__browser_look", {})
         assert not is_error
     assert calls.ended is None
@@ -341,3 +342,16 @@ def test_progress_counts_the_calls_used() -> None:
     budget.used = 6
     assert act._counted("Scrolling…", budget) == "Scrolling (6 of 20)"
     assert act._counted("Listing items · Drive", budget) == "Listing items · Drive (6 of 20)"
+
+
+def test_a_workflow_presses_a_picker_past_the_usual_repeat_limit() -> None:
+    """A press that went through is how a calendar's next month moves: a
+    step goes on past REPEAT_LIMIT of them, and ends at PRESS_REPEAT_LIMIT."""
+    calls = _calls()
+    pressed = '{"done": true, "clicked": "Next month"}'
+    for _ in range(REPEAT_LIMIT + 1):
+        calls._note_repeat("oe__browser_click", {"ref": 7}, pressed)
+    assert calls.ended is None
+    for _ in range(PRESS_REPEAT_LIMIT - REPEAT_LIMIT - 1):
+        calls._note_repeat("oe__browser_click", {"ref": 7}, pressed)
+    assert calls.ended is not None and "found nothing new" in calls.ended

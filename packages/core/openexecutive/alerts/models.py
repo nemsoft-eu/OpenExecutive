@@ -45,7 +45,9 @@ def artifact_visible_to(
 # from one person's own inbox: theirs alone.
 MAILBOX_SOURCE = "mailbox"
 # "texts": a text from their own phone that didn't go (delegation.texts).
-PERSONAL_SOURCES: frozenset[str] = frozenset({"browser_handover", MAILBOX_SOURCE, "texts"})
+# "roster_note": a teammate's own heads-up that someone not on People wrote
+# (people/roster_requests.TEAM_NOTE_SOURCE).
+PERSONAL_SOURCES: frozenset[str] = frozenset({"browser_handover", MAILBOX_SOURCE, "texts", "roster_note"})
 
 
 def visible_alert(

@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 import re
+import weakref
 from typing import Any
 
 import httpx
@@ -26,17 +27,58 @@ _MAX_MSG_LEN = 2000
 # Module-level client — reused across requests to avoid per-call TLS handshakes.
 _http_client: httpx.AsyncClient | None = None
 
-# Per-chat lock so two messages from the same chat serialize — without this,
-# concurrent handlers both load stale history and write interleaved turns.
-_chat_locks: dict[int, asyncio.Lock] = {}
+# Per-stream lock so two messages from the same chat (or the same topic of a
+# forum group) serialize — without this, concurrent handlers both load stale
+# history and write interleaved turns. Topics are separate conversations, so
+# they don't wait on each other. Weak values: a lock lives while a turn holds
+# or awaits it, so the map doesn't keep one per stream ever seen (a forged
+# topic id on an unverified webhook would otherwise grow it for good).
+_chat_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
-def _chat_lock(chat_id: int) -> asyncio.Lock:
-    lock = _chat_locks.get(chat_id)
+def _chat_lock(chat_id: int, topic_id: int | None = None) -> asyncio.Lock:
+    key = stream_id(chat_id, topic_id)
+    lock = _chat_locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        _chat_locks[chat_id] = lock
+        _chat_locks[key] = lock
     return lock
+
+
+def stream_id(chat_id: int, topic_id: int | None = None) -> str:
+    """The base session id of a chat's conversation stream
+    (``memory.conversation_ids``): ``telegram:{chat_id}``, or
+    ``telegram:{chat_id}:t{topic_id}`` for a topic of a forum group, so each
+    topic is a conversation of its own. The ``t`` keeps a topic apart from
+    the chat's later conversations once ids are flattened for Honcho
+    (``telegram:-100:t5`` and ``telegram:-100~5`` would otherwise both
+    become ``telegram_-100_5``)."""
+    base = f"telegram:{chat_id}"
+    return base if topic_id is None else f"{base}:t{topic_id}"
+
+
+# Telegram's message ids (a topic is named by its first message's) are
+# 32-bit signed integers.
+_MAX_TOPIC_ID = 2**31 - 1
+
+
+def _topic_id(message: dict[str, Any]) -> int | None:
+    """The forum topic a group message was posted in, or None. Telegram also
+    sets ``message_thread_id`` on a reply thread in a plain group, so only
+    ``is_topic_message`` marks a topic. General has no thread id: it stays the
+    group's own stream, as before topics."""
+    if message.get("is_topic_message") is not True:
+        return None
+    thread = message.get("message_thread_id")
+    if isinstance(thread, bool) or not isinstance(thread, int) or not 0 < thread <= _MAX_TOPIC_ID:
+        return None
+    return thread
+
+
+def _in_topic(payload: dict[str, Any], topic_id: int | None) -> dict[str, Any]:
+    """``payload`` addressed to ``topic_id`` when there is one: without it
+    Telegram posts to a forum group's General topic."""
+    return payload if topic_id is None else {**payload, "message_thread_id": topic_id}
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -77,8 +119,9 @@ def _split_message(text: str) -> list[str]:
     return [c for c in chunks if c]
 
 
-async def send_message(token: str, chat_id: int, text: str) -> str | None:
+async def send_message(token: str, chat_id: int, text: str, *, topic_id: int | None = None) -> str | None:
     """Send one or more messages to a Telegram chat, splitting if needed.
+    ``topic_id`` posts into that topic of a forum group.
 
     Returns the Telegram message_id of the last chunk sent (best-effort —
     ``None`` if no chunk delivered or the response lacks one), so callers can
@@ -93,7 +136,9 @@ async def send_message(token: str, chat_id: int, text: str) -> str | None:
         # No link previews: Telegram's server would fetch a link in the
         # text on its own, and a reply can quote mail a sender wrote to
         # carry data out in one.
-        base: dict[str, Any] = {"chat_id": chat_id, "link_preview_options": {"is_disabled": True}}
+        base: dict[str, Any] = _in_topic(
+            {"chat_id": chat_id, "link_preview_options": {"is_disabled": True}}, topic_id
+        )
         # The reply is Markdown, which Telegram shows as typed: send it as
         # Telegram's HTML instead. Should Telegram refuse that (an entity it
         # can't parse, or escaping that pushed it over the length cap), the
@@ -127,7 +172,7 @@ async def send_message(token: str, chat_id: int, text: str) -> str | None:
 
 async def send_card(
     token: str, chat_id: int, decision_id: int, text: str, *,
-    options: tuple[tuple[str, str], ...], raise_on_error: bool = False,
+    options: tuple[tuple[str, str], ...], raise_on_error: bool = False, topic_id: int | None = None,
 ) -> None:
     """Send an approval card as a message with its buttons, one to a row,
     the Executive's pick first and Skip last (``channel_cards.card_options``).
@@ -136,12 +181,12 @@ async def send_card(
 
     resp = await _get_http_client().post(
         _tg_url(token, "sendMessage"),
-        json={
+        json=_in_topic({
             "chat_id": chat_id,
             "text": text[:_MAX_MSG_LEN],
             "link_preview_options": {"is_disabled": True},
             "reply_markup": _keyboard(options),
-        },
+        }, topic_id),
     )
     if resp.is_error:
         logger.error("Telegram: sending card %d failed: %s %s", decision_id, resp.status_code, resp.text)
@@ -153,7 +198,7 @@ def _keyboard(options: tuple[tuple[str, str], ...]) -> dict[str, Any]:
     return {"inline_keyboard": [[{"text": label, "callback_data": data}] for label, data in options]}
 
 
-async def _send_cards(token: str, chat_id: int, cards: list[int]) -> None:
+async def _send_cards(token: str, chat_id: int, cards: list[int], topic_id: int | None = None) -> None:
     from openexecutive.integrations import channel_cards
 
     for decision_id in cards[: channel_cards.MAX_CARDS]:
@@ -161,7 +206,7 @@ async def _send_cards(token: str, chat_id: int, cards: list[int]) -> None:
             text = await asyncio.to_thread(channel_cards.card_text, decision_id)
             if text:
                 options = await asyncio.to_thread(channel_cards.card_options, decision_id, text)
-                await send_card(token, chat_id, decision_id, text, options=options)
+                await send_card(token, chat_id, decision_id, text, options=options, topic_id=topic_id)
         except Exception:
             logger.exception("Telegram: couldn't send card %d", decision_id)
 
@@ -293,6 +338,7 @@ async def _process_and_reply(
     token: str,
     attachment_file_ids: list[TelegramFile] | None = None,
     reply_context: str = "",
+    topic_id: int | None = None,
 ) -> None:
     """Handle one inbound Telegram message.
 
@@ -301,15 +347,19 @@ async def _process_and_reply(
     ``reply_context`` is the message it answers (``_reply_context``): added
     for the Executive's turn and its history, not for a workflow's waiting
     question or alert triage, which read the person's own words.
+    ``topic_id`` is the forum topic it was posted in (``_topic_id``): the
+    topic is its own conversation, and every reply goes back into it.
     """
     # Per-conversation session id — stamped on every audit row (inbound,
     # chat_turn, specialist_consult, tool_invocation) so a single request can
     # be followed end-to-end in /audit. Must match the value used when the
-    # Session is constructed below. The chat is one stream, `telegram:{chat_id}`,
-    # cut into conversations after a quiet gap or a /new (memory.conversations).
+    # Session is constructed below. The chat (or its topic) is one stream,
+    # `stream_id`, cut into conversations after a quiet gap or a /new
+    # (memory.conversations).
     from openexecutive.integrations.conversations import conversation_for
 
-    session_id = await asyncio.to_thread(conversation_for, f"telegram:{chat_id}")
+    stream = stream_id(chat_id, topic_id)
+    session_id = await asyncio.to_thread(conversation_for, stream)
 
     from openexecutive.audit import log_event as audit_log
     audit_log(
@@ -321,6 +371,7 @@ async def _process_and_reply(
             "channel": "telegram",
             "chat_id": chat_id,
             "message_id": message_id,
+            **({"topic_id": topic_id} if topic_id is not None else {}),
             "sender": sender_name,
             "text_len": len(message_text),
         },
@@ -330,7 +381,7 @@ async def _process_and_reply(
     from openexecutive.workflows.inbound_resolver import resolve_and_acknowledge
 
     async def _send_ack(text: str) -> None:
-        await send_message(token, chat_id, text)
+        await send_message(token, chat_id, text, topic_id=topic_id)
 
     _tg_person = find_person_by_telegram_chat_id(str(chat_id))
     if (
@@ -410,10 +461,10 @@ async def _process_and_reply(
 
     from openexecutive.integrations import channel_turn
 
-    async with _chat_lock(chat_id):
+    async with _chat_lock(chat_id, topic_id):
         # Again under the lock: a /new queued behind an earlier turn may have
         # started the next conversation since this message was picked up.
-        session_id = await asyncio.to_thread(conversation_for, f"telegram:{chat_id}")
+        session_id = await asyncio.to_thread(conversation_for, stream)
         try:
             # No match leaves the turn with no person: nothing is kept under
             # their name, and the chat shows in the principal's list.
@@ -452,10 +503,10 @@ async def _process_and_reply(
             from openexecutive.orchestrator.disclosure import with_chat_line
 
             await send_message(
-                token, chat_id, with_chat_line(response, f"telegram:{session_id}")
+                token, chat_id, with_chat_line(response, f"telegram:{session_id}"), topic_id=topic_id
             )
             if result.cards:
-                await _send_cards(token, chat_id, result.cards)
+                await _send_cards(token, chat_id, result.cards, topic_id)
         except Exception:
             logger.exception("Telegram: handler error for message %s", message_id)
             try:
@@ -463,6 +514,7 @@ async def _process_and_reply(
                     token,
                     chat_id,
                     "I encountered an error processing your request. Please try again.",
+                    topic_id=topic_id,
                 )
             except Exception:
                 logger.exception("Telegram: also failed to send error reply")
@@ -484,18 +536,19 @@ async def _process_and_reply(
             title_after_turn(session_id, own_text, response)
 
 
-async def _start_fresh_and_reply(chat_id: int, token: str) -> None:
-    """Answer /new: start a new conversation in this chat and say so."""
+async def _start_fresh_and_reply(chat_id: int, token: str, topic_id: int | None = None) -> None:
+    """Answer /new: start a new conversation in this chat (or only in this
+    topic of a forum group) and say so."""
     from openexecutive.integrations.conversations import start_fresh
     from openexecutive.people.store import find_person_by_telegram_chat_id
 
-    async with _chat_lock(chat_id):
+    async with _chat_lock(chat_id, topic_id):
         person = await asyncio.to_thread(find_person_by_telegram_chat_id, str(chat_id))
         reply = await asyncio.to_thread(
-            start_fresh, f"telegram:{chat_id}", person.id if person is not None else None
+            start_fresh, stream_id(chat_id, topic_id), person.id if person is not None else None
         )
     try:
-        await send_message(token, chat_id, reply)
+        await send_message(token, chat_id, reply, topic_id=topic_id)
     except Exception:
         logger.exception("Telegram: failed to confirm /new for chat %s", chat_id)
 
@@ -775,9 +828,10 @@ async def telegram_webhook(request: Request, background_tasks: BackgroundTasks) 
 
     from openexecutive.integrations.conversations import is_new_conversation_command
 
+    topic_id = _topic_id(message)
     if not attachment_file_ids and is_new_conversation_command(text):
         background_tasks.add_task(
-            _start_fresh_and_reply, chat_id=chat_id, token=settings.telegram_bot_token
+            _start_fresh_and_reply, chat_id=chat_id, token=settings.telegram_bot_token, topic_id=topic_id
         )
         return {}
 
@@ -790,5 +844,6 @@ async def telegram_webhook(request: Request, background_tasks: BackgroundTasks) 
         token=settings.telegram_bot_token,
         attachment_file_ids=attachment_file_ids or None,
         reply_context=_reply_context(message, settings.telegram_bot_token or ""),
+        topic_id=topic_id,
     )
     return {}

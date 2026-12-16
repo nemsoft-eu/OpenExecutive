@@ -32,6 +32,8 @@ interface PanelMessage {
   patches?: PatchCardData[];
   /** The user stopped this reply mid-stream. */
   stopped?: boolean;
+  /** What it said before a second look wrote it again. */
+  editedFrom?: string;
   /** What the reply looked at, and any part of the analysis it left out. */
   sources?: AnswerSources;
   /** Persisted row id (from `done`), needed to rate the reply. */
@@ -97,6 +99,8 @@ export default function AskOEPanel() {
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [streamingContent, setStreamingContent] = useState("");
+  // The streaming reply is being looked at again (`second_look`).
+  const [secondLook, setSecondLook] = useState(false);
   const [activityLabel, setActivityLabel] = useState<string | null>(null);
   const turnClock = useTurnClock(streaming);
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
@@ -158,7 +162,14 @@ export default function AskOEPanel() {
       const { clientTurnId, signal } = beginTurn();
 
       let content = "";
+      // Written again whole (`rewrite`): what shows stays until new words come.
+      let rewriting = false;
+      // Taking a second look: the first reply stays shown, the new one comes
+      // in whole at the end with its changes marked.
+      let lookedFrom: string | null = null;
       let wasStopped = false;
+      // The turn errored or failed before it finished.
+      let failed = false;
       let messageId: number | undefined;
       const actions: ActionTaken[] = [];
       const patches: PatchCardData[] = [];
@@ -174,13 +185,24 @@ export default function AskOEPanel() {
         })) {
           turnClock.markEvent();
           if (item.type === "chunk" && item.content) {
+            // Only words replace the answer, never blank space ahead of them.
+            if (rewriting && !item.content.trim()) continue;
+            if (rewriting) {
+              content = "";
+              rewriting = false;
+            }
             content += item.content;
             setActivityLabel(null);
-            setStreamingContent(content);
+            if (lookedFrom === null) setStreamingContent(content);
+          } else if (item.type === "second_look") {
+            if (lookedFrom === null && content.trim()) {
+              lookedFrom = content;
+              setSecondLook(true);
+            }
           } else if (item.type === "rewrite") {
-            // Written again whole: the next chunks replace what came so far.
-            content = "";
-            setStreamingContent("");
+            // Written again whole: the next chunks replace what came so far,
+            // and until they come the answer stays on screen.
+            rewriting = true;
           } else if (item.type === "activity") {
             setActivityLabel(item.label);
           } else if (item.type === "form_patch") {
@@ -190,6 +212,7 @@ export default function AskOEPanel() {
           } else if (item.type === "sources") {
             sources = answerSourcesFrom(item);
           } else if (item.type === "error") {
+            failed = true;
             setError(item.message ?? "Something went wrong.");
           } else if (item.type === "stopped") {
             // The server is winding the turn down itself and will close with
@@ -206,6 +229,9 @@ export default function AskOEPanel() {
             // pointing at no session.
             setSessionId(item.session_id);
             if (item.type === "done" && item.message_id) messageId = item.message_id;
+            // Broke during a second look: the first reply was sent back
+            // whole and kept, unedited.
+            if (item.type === "done" && item.failed) lookedFrom = null;
           }
           // thinking / phase / debug_event: no panel surface needed.
           // `activity` is surfaced — it fills the streaming placeholder.
@@ -215,9 +241,13 @@ export default function AskOEPanel() {
           // Our own safety-net abort. A stop is not an error.
           wasStopped = true;
         } else {
+          failed = true;
           setError(e instanceof Error ? e.message : "Request failed.");
         }
       } finally {
+        // Stopped or failed during a second look: the first reply, all they
+        // saw and what the server saved, stands.
+        if ((wasStopped || failed) && lookedFrom !== null) content = lookedFrom;
         // Don't append an empty assistant turn when the request failed
         // before producing anything — the error box is the only signal.
         if (content || actions.length > 0 || patches.length > 0) {
@@ -229,6 +259,8 @@ export default function AskOEPanel() {
               actions: actions.length ? actions : undefined,
               patches: patches.length ? patches : undefined,
               stopped: wasStopped || undefined,
+              editedFrom:
+                lookedFrom !== null && content.trim() !== lookedFrom.trim() ? lookedFrom : undefined,
               sources,
               messageId,
             },
@@ -236,6 +268,7 @@ export default function AskOEPanel() {
         }
         endTurn();
         setStreamingContent("");
+        setSecondLook(false);
         setActivityLabel(null);
         setStreaming(false);
         sendingRef.current = false;
@@ -387,6 +420,7 @@ export default function AskOEPanel() {
                 content={m.content}
                 actions={m.actions}
                 stopped={m.stopped}
+                editedFrom={m.role === "assistant" ? m.editedFrom : undefined}
                 sources={m.role === "assistant" ? m.sources : undefined}
                 feedback={m.feedback}
                 onFeedback={
@@ -406,9 +440,10 @@ export default function AskOEPanel() {
               role="assistant"
               content={streamingContent || status.label || activityLabel || "…"}
               isStreaming
+              secondLook={secondLook}
               status={
                 streamingContent && status.show ? (
-                  <TurnStatusRow status={status} committeePhase={null} />
+                  <TurnStatusRow status={status} />
                 ) : undefined
               }
             />

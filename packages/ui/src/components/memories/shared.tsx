@@ -20,7 +20,6 @@ export const DOMAINS = [
   "general",
 ];
 
-export const STATUSES = ["active", "paused", "completed", "planned"];
 
 /** ISO timestamp → YYYY-MM-DD. */
 export function formatDate(iso: string): string {
@@ -94,7 +93,7 @@ export const KIND_META: Record<string, KindMeta> = {
   nudge_scan: {
     label: "Nudge scan",
     group: "system",
-    blurb: "Chases stalled commitments and idle initiatives.",
+    blurb: "Chases stalled commitments and open loops.",
   },
   external_monitor_scan: {
     label: "External monitor",

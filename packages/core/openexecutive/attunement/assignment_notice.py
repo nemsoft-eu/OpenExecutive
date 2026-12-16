@@ -4,7 +4,7 @@
 form) used to store the loop silently: the owner first heard of it when the
 nudge engine chased them after it fell due. Now, when someone assigns a task
 to somebody else, the owner gets one short message on their own channel the
-way the reminders reach people (``scheduler.runner.deliver_to_person``: their
+way the reminders reach people (``scheduler.notices``: their
 Slack or Discord DM, their private Telegram chat, or email).
 
 The text is fixed, never a model's: the assigner's name, the task in the
@@ -87,7 +87,7 @@ def _quoted_task(task: str) -> str:
 def notice_text(*, assigner_name: str, task: str, due_at: str | None) -> str:
     """The message the owner gets."""
     due = _due_phrase(due_at)
-    lines = [f"{assigner_name} asked you to take this on: {_quoted_task(task)}."]
+    lines = [f"{assigner_name} gave you a new task: {_quoted_task(task)}."]
     if due:
         lines.append(f"It's due {due}.")
     lines.append("Reply here when it's done, or if you can't do it.")
@@ -164,7 +164,7 @@ async def _notify(
     from openexecutive.people import held_messages
     from openexecutive.people.notifications import hold_for
     from openexecutive.people.store import get_person
-    from openexecutive.scheduler.runner import deliver_to_person
+    from openexecutive.scheduler import notices
 
     owner = get_person(owner_person_id)
     assigner = get_person(assigned_by_person_id)
@@ -185,7 +185,9 @@ async def _notify(
     # The DM handlers re-check the hold under this tag; the answer is the
     # same one hold_for just gave, so nothing is held twice.
     with tag_proactive(SOURCE_TASK_ASSIGNED, ref), rows_for_person(owner.id):
-        delivery = await deliver_to_person(owner, text, label=LABEL)
+        delivery = await notices.tell(
+            owner, notices.Notice(notices.TASK, LABEL, text, detail=text, line=text, label=LABEL, ref={"loop_id": loop_id}),
+        )
     if delivery.ok:
         return NoticeResult("sent", channel=delivery.channel)
     return NoticeResult("not_reached", detail=delivery.reason)

@@ -228,3 +228,34 @@ def test_upload_binds_the_files_as_sent_for_that_turn_only(
     # And kept for the conversation, so a later message still finds it.
     kept = [p.name for p in (tmp_path / "conversation_files").rglob("*") if p.is_file()]
     assert "Q1 bundle.pdf" in kept and "x.pdf" in kept
+
+
+def test_upload_with_words_names_the_pictures_after_them(
+    client: TestClient, captured: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scanned pages sent with "attach this to my email to Kyle": the words
+    stay the speaker's own, and the note naming the files follows the
+    pictures, so the Executive can attach them by name (``file:<name>``)."""
+    block = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AA=="}}
+
+    async def _fake_output(filename, data, content_type, **_kw):
+        return "", [dict(block)]
+
+    monkeypatch.setattr(chat_route, "build_attachment_output", _fake_output)
+    resp = client.post(
+        "/chat/upload",
+        data={"message": "Draft an email with this attached to Kyle."},
+        files=[
+            ("files", ("Document page 1.jpg", b"\xff\xd8", "image/jpeg")),
+            ("files", ("Document page 2.jpg", b"\xff\xd8", "image/jpeg")),
+        ],
+    )
+    assert resp.status_code == 200
+    _ = resp.text
+    kwargs = captured["stream_chat"]
+    assert kwargs["user_message"] == "Draft an email with this attached to Kyle."
+    assert kwargs["attachment_blocks"] == [
+        block,
+        block,
+        {"type": "text", "text": "(Attached files: Document page 1.jpg, Document page 2.jpg)"},
+    ]

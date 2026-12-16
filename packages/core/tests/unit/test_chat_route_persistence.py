@@ -791,3 +791,34 @@ def test_a_reply_its_asker_left_mid_answer_is_new_to_them(
     (row,) = _all_sessions(temp_db)
     assert row["message_count"] == 2
     assert session_store.unread_chat_count(7) == 1
+
+
+def test_a_reply_its_asker_moved_away_from_is_new_to_them(
+    temp_db: Path, patched_deps: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page kept the stream open but the person went to another chat or
+    screen (POST /chat/away): the reply that finishes there is new to them."""
+    from openexecutive.orchestrator import executive as exec_mod
+
+    class _RealExecutive:
+        _THINKING = exec_mod.Executive._THINKING
+
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def stream_chat(self, **_kwargs: Any) -> AsyncIterator[str]:
+            entry = chat_route._active_stops["away-turn-0001"]
+            assert chat_route._set_away("away-turn-0001", entry.owner, True) == entry.turn_id
+            yield "Via Napoli has no tables for 7."
+
+    monkeypatch.setattr(exec_mod, "Executive", _RealExecutive)
+    monkeypatch.setattr(chat_route, "_resolve_caller_person_id", lambda _req: 7)
+
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    client = TestClient(app)
+
+    resp = client.post("/chat", json={"message": "What about Via Napoli?", "client_turn_id": "away-turn-0001"})
+    assert '"type": "done"' in resp.text
+    assert session_store.unread_chat_count(7) == 1
+    assert not chat_route._turns_away

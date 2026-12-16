@@ -38,6 +38,10 @@ TEXT_SENDS_TABLE = "delegation_text_sends"
 # (``delegation.mail_context``).
 NOTICED_TABLE = "delegation_noticed"
 MAIL_CONTEXT_TABLE = "delegation_mail_context"
+# What a person chose for each of their own mailboxes (``delegation.mailboxes``):
+# a name, and which one a brand-new email starts from. The mailboxes
+# themselves are their credential files.
+MAILBOXES_TABLE = "delegation_mailboxes"
 
 TABLES: tuple[str, ...] = (
     SETTINGS_TABLE,
@@ -64,9 +68,23 @@ TABLES: tuple[str, ...] = (
     TEXT_SENDS_TABLE,
     NOTICED_TABLE,
     MAIL_CONTEXT_TABLE,
+    MAILBOXES_TABLE,
 )
 
 _DDL: tuple[str, ...] = (
+    f"CREATE TABLE IF NOT EXISTS {MAILBOXES_TABLE} ("
+    "  person_id INTEGER NOT NULL,"
+    "  mailbox TEXT NOT NULL,"
+    "  name TEXT NOT NULL DEFAULT '',"
+    "  is_default INTEGER NOT NULL DEFAULT 0,"
+    # An added mailbox's own Check for replies (the first one's is the inbox
+    # watch's switch), since when, and how its last check went.
+    "  checking INTEGER NOT NULL DEFAULT 0,"
+    "  watch_since TEXT,"
+    "  status TEXT,"
+    "  updated_at TEXT,"
+    "  PRIMARY KEY (person_id, mailbox)"
+    ")",
     # One row per thing that came in for a person (an email, a phone
     # alert), theirs alone, deleted after ``noticed.KEEP``. ``item_key`` is
     # the source's own id; ``match_key`` the same item seen another way.
@@ -230,6 +248,8 @@ _DDL: tuple[str, ...] = (
     # watch_since resets on every off → on, so it never drafts for old mail.
     # mailbox_drafts: also save each reply in their mailbox's Drafts (off: the
     # reply lives on its card alone until they send it).
+    # follow_ups: also chase their own unanswered email (delegation.follow_ups).
+    # Off unless they turn it on: it writes to people they wrote to first.
     f"CREATE TABLE IF NOT EXISTS {INBOX_WATCH_TABLE} ("
     "  person_id INTEGER PRIMARY KEY,"
     "  enabled INTEGER NOT NULL DEFAULT 0,"
@@ -239,6 +259,7 @@ _DDL: tuple[str, ...] = (
     "  backoff_until TEXT,"
     "  failures INTEGER NOT NULL DEFAULT 0,"
     "  mailbox_drafts INTEGER NOT NULL DEFAULT 0,"
+    "  follow_ups INTEGER NOT NULL DEFAULT 0,"
     "  updated_at TEXT,"
     "  updated_by TEXT"
     ")",
@@ -300,7 +321,10 @@ _DDL: tuple[str, ...] = (
     "  created_at TEXT NOT NULL,"
     "  claimed_at TEXT,"
     "  sent_at TEXT,"
-    "  cancelled_at TEXT"
+    "  cancelled_at TEXT,"
+    # The app chat it was set in, where it is posted when due; NULL: set
+    # somewhere else, so it goes on their own channel.
+    "  session_id TEXT"
     ")",
     f"CREATE INDEX IF NOT EXISTS idx_{REMINDERS_TABLE}_due "
     f"ON {REMINDERS_TABLE}(claimed_at, cancelled_at, due_at)",
@@ -427,6 +451,16 @@ def _add_mailbox_drafts(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def _add_follow_ups(conn: sqlite3.Connection) -> None:
+    """Give a watch table made before ``follow_ups`` existed the column, off
+    for everyone: follow-ups used to come on with replies to the inbox, and
+    now only the person turns them on."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({INBOX_WATCH_TABLE})")}
+    if "follow_ups" not in columns:
+        conn.execute(f"ALTER TABLE {INBOX_WATCH_TABLE} ADD COLUMN follow_ups INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+
+
 def _add_draft_gone_at(conn: sqlite3.Connection) -> None:
     """Give a drafts table made before ``gone_at`` existed the column."""
     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({DRAFTS_TABLE})")}
@@ -503,12 +537,54 @@ def _add_text_conversation_note(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def _add_reminder_session_id(conn: sqlite3.Connection) -> None:
+    """Give a reminders table made before ``session_id`` existed the column."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({REMINDERS_TABLE})")}
+    if "session_id" not in columns:
+        conn.execute(f"ALTER TABLE {REMINDERS_TABLE} ADD COLUMN session_id TEXT")
+        conn.commit()
+
+
+def _add_mailbox_checking(conn: sqlite3.Connection) -> None:
+    """Give a mailboxes table made before Check for replies its columns."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({MAILBOXES_TABLE})")}
+    for name, ddl in (("checking", "INTEGER NOT NULL DEFAULT 0"), ("watch_since", "TEXT"), ("status", "TEXT")):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE {MAILBOXES_TABLE} ADD COLUMN {name} {ddl}")
+    conn.commit()
+
+
+def _add_draft_mailbox(conn: sqlite3.Connection) -> None:
+    """Give the drafts table the mailbox a draft was saved in: an added
+    mailbox's id (the hash its file is named by, never its address); empty
+    for the person's first one."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({DRAFTS_TABLE})")}
+    if "mailbox_id" not in columns:
+        conn.execute(f"ALTER TABLE {DRAFTS_TABLE} ADD COLUMN mailbox_id TEXT")
+        conn.commit()
+
+
+def _add_inbox_header_id(conn: sqlite3.Connection) -> None:
+    """Give the inbox ledger the email's own Message-ID, so one email that
+    reached two of a person's mailboxes (each with its own ids) is answered
+    once."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({INBOX_MESSAGES_TABLE})")}
+    if "header_id" not in columns:
+        conn.execute(f"ALTER TABLE {INBOX_MESSAGES_TABLE} ADD COLUMN header_id TEXT")
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{INBOX_MESSAGES_TABLE}_header "
+        f"ON {INBOX_MESSAGES_TABLE}(person_id, header_id)"
+    )
+    conn.commit()
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the tables if missing. Idempotent."""
     for statement in _DDL:
         conn.execute(statement)
     _add_handle_it_mode(conn)
     _add_mailbox_drafts(conn)
+    _add_follow_ups(conn)
     _add_draft_gone_at(conn)
     _add_draft_session_id(conn)
     _add_draft_replaced_by(conn)
@@ -518,3 +594,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     _add_text_send_asked_in(conn)
     _add_text_send_at(conn)
     _add_text_conversation_note(conn)
+    _add_reminder_session_id(conn)
+    _add_mailbox_checking(conn)
+    _add_inbox_header_id(conn)
+    _add_draft_mailbox(conn)

@@ -60,16 +60,21 @@ from ._agent_loop_fakes import FinalMsg, ScriptedProvider, TextBlock, ToolUseBlo
 # And again: Format asks for plain Markdown links, with no {target="_blank"} after them.
 # And again: When Something Is Out of Reach says what works instead of "I can't".
 # And again: a step waits "on a card for an OK" (the card's yes says its own verb, not Approve).
+# And again: Format keeps to everyday words, never the system's (no sandbox, API, tool names).
+# And again: playbooks were retired; How work is done points at the knowledge
+# library, the workflows and learned skills.
+# And again: the background it is shown names topics, not past projects.
+# And again: the Length ladder has a rung for telling it something to keep.
 #
 # FORK DELTA (2026-10-07 upstream sync, recomputed 2026-11-03, 2026-11-12,
-# 2026-11-24 and 2026-12-03): this digest necessarily differs from upstream's.
-# The fork adds a "## Consulting Your Leadership Team" section — the local model
-# ignores `tool_choice`, so the persona has to ask for the consult in prose — and
-# it lives in the SHARED _PERSONA_TAIL so BOTH the team and solo prompts carry
-# it. Upstream's value is
-# defc4843a49d8307eb2a31d016f88fc4c0c2b0e375b4a00a5f6e2d908434f984.
+# 2026-11-24, 2026-12-03 and 2026-12-16): this digest necessarily differs from
+# upstream's. The fork adds a "## Consulting Your Leadership Team" section — the
+# local model ignores `tool_choice`, so the persona has to ask for the consult in
+# prose — and it lives in the SHARED _PERSONA_TAIL so BOTH the team and solo
+# prompts carry it. Upstream's value is
+# d26fa17e6c9224aaf32794221040e0ab96f7bb4ece35a4811856af3d3c2b71db.
 # The test keeps its purpose: any *unintended* byte change still fails here.
-TEAM_PERSONA_SHA256 = "6f1403d89fad91b3965526e49731029b879f3ea80508ac617280c36f394405ec"
+TEAM_PERSONA_SHA256 = "049a079b25fd91ed65e13acb4793d71cebc3b6543f384d44f7bfe90c04a2db41"
 
 SOLO_HEADINGS = (
     "## You Work for One Person",

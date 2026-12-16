@@ -45,6 +45,13 @@ _ALWAYS: dict[str, tuple[str, str]] = {
     "principal_brief_eod": ("End-of-day digest", "every day"),
     "principal_weekly_review": ("Weekly review", "every week"),
 }
+# On weekly summaries (briefing.summary_rhythm) the owner's morning brief is
+# the Monday week-ahead brief and the digest is not written.
+_WEEK_AHEAD = ("Week-ahead brief", "every Monday")
+# The cadence when the next run is a catch-up for a Monday that didn't send.
+_WEEK_AHEAD_LATE = "every Monday; this week's comes late"
+_WEEKLY_OFF = frozenset({"principal_brief_eod"})
+_NOTIFICATIONS_HREF = "/settings/notifications"
 _DEPT_CHECK_IN = "dept_cadence"
 # Handled → Standing work, where standing work is given and stopped.
 _STANDING_HREF = "/delegate#standing"
@@ -193,9 +200,15 @@ def _always(*, owner: bool, on_team: bool) -> list[ScheduleItem]:
             }
         except Exception:
             logger.warning("schedule: reading departments failed", exc_info=True)
+    weekly = False
+    if owner:
+        from openexecutive.briefing.summary_rhythm import principal_weekly
+
+        weekly = principal_weekly()
     items: list[ScheduleItem] = []
     seen: set[str] = set()
     for row in rows:
+        at: str | None = row.run_at
         if row.kind == _DEPT_CHECK_IN:
             slug = row.department or row.channel_ref or ""
             if slug not in departments:
@@ -207,11 +220,46 @@ def _always(*, owner: bool, on_team: bool) -> list[ScheduleItem]:
             key = f"always:{row.kind}"
             name, cadence = _ALWAYS[row.kind]
             href = "/settings/executive"
+            if weekly and row.kind in _WEEKLY_OFF:
+                continue
+            if weekly and row.kind == "principal_brief_morning":
+                name, cadence = _WEEK_AHEAD
+                href = _NOTIFICATIONS_HREF
+                at, late = _next_week_ahead_run(row.run_at)
+                if late:
+                    cadence = _WEEK_AHEAD_LATE
         if key in seen:
             continue
         seen.add(key)
-        items.append(ScheduleItem(key=key, kind="always", title=name, at=row.run_at, cadence=cadence, href=href))
+        items.append(ScheduleItem(key=key, kind="always", title=name, at=at, cadence=cadence, href=href))
     return items
+
+
+def _next_week_ahead_run(run_at: str | None) -> tuple[str | None, bool]:
+    """The morning brief row's first run on or after ``run_at`` that writes
+    the week-ahead brief (a Monday, or a later morning through Friday when
+    this week's has not gone out: ``summary_rhythm.principal_today``), and
+    whether that run is such a catch-up. ``(run_at, False)`` when it can't
+    be worked out."""
+    if not run_at:
+        return run_at, False
+    try:
+        from openexecutive.briefing.summary_rhythm import is_week_ahead_day, principal_today
+        from openexecutive.people.store import find_principal_person
+        from openexecutive.scheduler.runner import _next_principal_run_at
+
+        principal = find_principal_person()
+        pid = principal.id if principal else None
+        at: datetime | None = datetime.fromisoformat(run_at.replace("Z", "+00:00"))
+        for _ in range(8):
+            if at is None:
+                break
+            if principal_today("principal_brief_morning", at) == "week_ahead":
+                return at.isoformat(), not is_week_ahead_day(at, pid)
+            at = _next_principal_run_at("principal_brief_morning", at)
+    except Exception:
+        logger.warning("schedule: working out the week-ahead brief's time failed", exc_info=True)
+    return run_at, False
 
 
 def _sort_key(item: ScheduleItem) -> tuple[int, float]:

@@ -69,6 +69,7 @@ class _Turns:
         self, request: Any, *, message: str, memory_text: str | None = None,
         on_finished: Callable[[bool], None] | None = None, session_id: str | None = None,
         title: str | None = None, notes_text: str | None = None, notes_context: str = "",
+        run_now: bool | None = None,
     ) -> str:
         sid = session_id or f"session-{len(self.calls) + 1}"
         self.chats.add(sid)

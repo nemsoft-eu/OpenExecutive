@@ -228,7 +228,6 @@ async def test_handle_message_calls_audit_log():
         patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile") as mock_profile,
         patch("openexecutive.orchestrator.executive.Executive") as MockExec,
         patch("openexecutive.orchestrator.mcp_gateway.get_active_gateway", return_value=None),
@@ -326,7 +325,6 @@ async def test_handle_message_long_response_split_into_multiple_sends():
         patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile") as mock_profile,
         patch("openexecutive.orchestrator.executive.Executive") as MockExec,
         patch("openexecutive.orchestrator.mcp_gateway.get_active_gateway", return_value=None),
@@ -443,7 +441,6 @@ async def test_handle_message_loads_history_and_seeds_conversation():
         patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile") as mock_profile,
         patch("openexecutive.orchestrator.executive.Executive") as MockExec,
         patch("openexecutive.orchestrator.mcp_gateway.get_active_gateway", return_value=None),
@@ -493,7 +490,6 @@ async def test_handle_message_persists_user_and_assistant_messages_after_success
         patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile") as mock_profile,
         patch("openexecutive.orchestrator.executive.Executive") as MockExec,
         patch("openexecutive.orchestrator.mcp_gateway.get_active_gateway", return_value=None),
@@ -546,7 +542,6 @@ async def test_handle_message_does_not_persist_on_chat_failure():
         patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.onboarding.profile_builder.load_or_create_profile") as mock_profile,
         patch("openexecutive.orchestrator.executive.Executive") as MockExec,
         patch("openexecutive.orchestrator.mcp_gateway.get_active_gateway", return_value=None),
@@ -701,7 +696,6 @@ def _patches_for_handle(history: list[dict] | None = None):
         "person": patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         "alerts": patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         "retrieve": patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        "episodic": patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         "profile": patch("openexecutive.onboarding.profile_builder.load_or_create_profile"),
         "exec": patch("openexecutive.orchestrator.executive.Executive"),
         "gateway": patch("openexecutive.orchestrator.mcp_gateway.get_active_gateway", return_value=None),
@@ -722,7 +716,7 @@ async def test_handle_message_fires_first_turn_hook_when_history_empty():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -759,7 +753,7 @@ async def test_handle_message_does_not_fire_hook_when_history_present():
 
     p = _patches_for_handle(history=prior)
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -794,7 +788,7 @@ async def test_handle_message_does_not_fire_hook_on_chat_failure():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1089,7 +1083,7 @@ async def test_handle_message_thread_prefixes_user_content_for_executive_and_sav
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"] as mock_save, p["touch"],
@@ -1130,7 +1124,7 @@ async def test_handle_message_dm_does_not_prefix_even_with_display_name():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"] as mock_save, p["touch"],
@@ -1171,7 +1165,7 @@ async def test_handle_message_gate_skips_when_haiku_says_no():
 
     p = _patches_for_handle(history=prior)
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"] as mock_create, p["save"] as mock_save, p["touch"],
@@ -1219,7 +1213,7 @@ async def test_handle_message_gate_passes_when_haiku_says_yes():
 
     p = _patches_for_handle(history=prior)
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"] as mock_save, p["touch"],
@@ -1269,7 +1263,7 @@ async def test_handle_message_gate_bypassed_in_single_human_thread():
 
     p = _patches_for_handle(history=prior)
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1311,7 +1305,7 @@ async def test_handle_message_gate_skipped_on_empty_history():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1355,7 +1349,7 @@ async def test_handle_message_gate_skipped_when_not_eligible():
 
     p = _patches_for_handle(history=prior)
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1398,7 +1392,7 @@ async def test_handle_message_gate_disabled_by_config_setting():
 
     p = _patches_for_handle(history=prior)
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1626,7 +1620,7 @@ async def test_handle_message_router_inline_for_short_reply():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"] as mock_create,
@@ -1678,7 +1672,7 @@ async def test_handle_message_router_promoted_double_writes_both_sessions():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"] as mock_create,
@@ -1736,7 +1730,7 @@ async def test_handle_message_router_exception_falls_back_to_send_fn():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1811,7 +1805,7 @@ async def test_handle_message_empty_response_skips_send():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1847,7 +1841,7 @@ async def test_handle_message_whitespace_only_response_skips_send():
 
     p = _patches_for_handle(history=[])
     with (
-        p["person"], p["alerts"], p["retrieve"], p["episodic"],
+        p["person"], p["alerts"], p["retrieve"],
         p["profile"] as mock_profile, p["exec"] as MockExec, p["gateway"],
         patch("openexecutive.orchestrator.session.Session", return_value=session_mock),
         p["audit"], p["load"], p["create"], p["save"], p["touch"],
@@ -1976,7 +1970,6 @@ def _conversation_patches(*, conversation: str, fresh: MagicMock, titled: list[s
         patch("openexecutive.people.store.find_person_by_discord_id", return_value=MagicMock(id=42)),
         patch("openexecutive.alerts.pipeline.schedule_evaluation"),
         patch("openexecutive.knowledge.retriever.retrieve", return_value=""),
-        patch("openexecutive.memory.episodic.format_for_prompt", return_value=""),
         patch("openexecutive.audit.log_event"),
         patch("openexecutive.workflows.inbound_resolver.resolve_and_acknowledge",
               new=AsyncMock(return_value=False)),

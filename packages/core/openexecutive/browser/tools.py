@@ -22,7 +22,7 @@ listing tabs, scrolling and switching tabs only read. The extension never
 types into password, card-number or code fields. On an email or chat site a
 click or typing can send a message, so it goes on Hands-off and otherwise
 waits on the Approve card (``levels.SEND_SITE``), which a tap carries out on
-that same page. It shows a Stop bar on the page while it works. Every answer from a page counts as outside content,
+that same page. Every answer from a page counts as outside content,
 and its audit row is private to the person.
 
 What only the person should do on a page (signing in, a code, a password or
@@ -41,7 +41,9 @@ steer it (or the click is on an email or chat site), and wait for their OK
 on Careful. A step that waits stops there and the run pauses until they say
 yes, then carries on (``extensions.workflow_hold``). When their browser
 isn't connected, the run pauses until it is (``extensions.workflow_wait``,
-picked up by ``browser_relay``).
+picked up by ``browser_relay``). The tabs a run opens there close when the
+run ends (``run_ended``), unless it is waiting on them; a chat's close in the
+extension once that chat has been quiet a while.
 
 An install can change what it needs without touching this file:
 
@@ -167,15 +169,27 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "browser_select": {
-        "description": "Pick an option in a dropdown (a select field) by its visible text." + _LOOKING_FIRST,
+        "description": (
+            "Pick an option in a dropdown (a select field) by its visible text, or set a slider, a number, "
+            "date or time field to a value in one step (\"5:00 PM\", \"17\", \"December 9, 2026\"): never "
+            "press arrow keys or click over and over to move one. It answers what the field reads after "
+            "(reads), so you don't need to look again to check it. A slider given a time whose range is a "
+            "day's hours (min 6, max 24) is set to those hours." + _LOOKING_FIRST
+        ),
         "input_schema": {
             "type": "object",
-            "properties": {"ref": _REF, "option": {"type": "string", "description": "The option's text."}},
+            "properties": {
+                "ref": _REF,
+                "option": {"type": "string", "description": "The option's text, or the value to set."},
+            },
             "required": ["ref", "option"],
         },
     },
     "browser_key": {
-        "description": "Press a key on the page: Enter, Escape, Tab, Backspace, or an arrow key.",
+        "description": (
+            "Press a key on the page: Enter, Escape, Tab, Backspace, or an arrow key. To move a slider or "
+            "picker to a value, use browser_select instead of pressing keys."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -239,14 +253,15 @@ TOOLS: dict[str, dict[str, Any]] = {
     "browser_hand_over": {
         "description": (
             "Hand the page over to the person for a step only they can do: typing a password, a code or "
-            "approval from their phone, a passkey, a card field, or a \"prove you're human\" check. Their "
+            "approval from their phone, a passkey, a card field, a \"prove you're human\" check, or picking "
+            "which account to sign in with on a \"Choose an account\" page (never pick one for them: people "
+            "use different accounts for different sites). Their "
             "browser brings that tab to the front with a bar saying \"Waiting on you: <need>\", and the "
             "chat asks them with Done and Stop. Password, card and code fields stay blank in what you see. It "
             "waits for them to press Done: then look again and carry on. If they press Stop, stop. If it says "
             "they haven't done it yet, tell them in a line what you need and that you'll carry on when they "
-            "press Done, and end your turn. Never use it for something you can click or pick yourself: for a "
-            "choice (which account on a \"Pick an account\" page, which size, which address, accepting "
-            "terms), ask them in your reply and do it once they answer."
+            "press Done, and end your turn. Never use it for another choice you can click or pick yourself "
+            "(which size, which address, accepting terms): ask them in your reply and do it once they answer."
         ),
         "input_schema": {
             "type": "object",
@@ -313,7 +328,7 @@ LABELS = {
     "browser_click": "Clicking…",
     "browser_click_at": "Clicking…",
     "browser_type": "Typing…",
-    "browser_select": "Picking an option…",
+    "browser_select": "Picking a value…",
     "browser_key": "Pressing a key…",
     "browser_scroll": "Scrolling…",
     "browser_navigate": "Opening the page…",
@@ -555,6 +570,82 @@ def _speaker() -> int | None:
     return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
 
+# Steps a follow-up someone set for themselves may take in their browser
+# when it runs (``extensions.own_run_for``): nobody is at the page, so
+# nothing that shows them a tab or asks them to do something there.
+OWN_RUN = frozenset(TOOLS) - {"browser_show_page", "browser_point", "browser_hand_over"}
+
+
+def _own_run() -> int | None:
+    """The person whose own follow-up this run is, when it is one: its steps
+    work in their browser, in its own window, as a scheduled workflow's do."""
+    from openexecutive.orchestrator import extensions
+    from openexecutive.orchestrator.schedule_tools import current_session
+
+    return extensions.own_run_for(current_session.get())
+
+
+# The page each own follow-up run (by its session id) last worked on, for a
+# step its gate holds: the card's tap does that step only on the same page
+# (``_held_marks``). Kept for the latest runs only.
+_RUN_PAGES: dict[str, str] = {}
+# And the elements its last look numbered there (ref -> the name the
+# extension checks before it acts, ``nameOf`` in content.js), so a held
+# click names the element it meant (``_element``), never just its number.
+_RUN_ELEMENTS: dict[str, dict[int, str]] = {}
+_RUN_PAGES_MAX = 200
+# One listed element: "[4] button \"Check availability\" ...": its number and
+# its name (a kind, then the label as a JSON string).
+_ELEMENT_LINE = re.compile(r'^\[(\d+)\] (.+? "(?:[^"\\]|\\.)*")', re.MULTILINE)
+
+
+def _run_id() -> str:
+    from openexecutive.orchestrator.schedule_tools import current_session
+
+    value = getattr(current_session.get(), "session_id", None)
+    return value[:100] if isinstance(value, str) else ""
+
+
+def _note_run_page(result: dict[str, Any]) -> None:
+    run = _run_id()
+    url = result.get("url")
+    if not run or not _url_ok(url):
+        return
+    if _RUN_PAGES.get(run) != url:
+        # Another page: the numbers listed on the last one don't hold here.
+        _RUN_ELEMENTS.pop(run, None)
+    _RUN_PAGES.pop(run, None)
+    _RUN_PAGES[run] = str(url)
+    listed = result.get("elements")
+    if isinstance(listed, str):
+        _RUN_ELEMENTS.pop(run, None)
+        _RUN_ELEMENTS[run] = {int(m.group(1)): m.group(2)[:200] for m in _ELEMENT_LINE.finditer(listed)}
+    for kept in (_RUN_PAGES, _RUN_ELEMENTS):
+        while len(kept) > _RUN_PAGES_MAX:
+            kept.pop(next(iter(kept)))
+
+
+def _held_marks(tool_input: dict[str, Any]) -> dict[str, Any]:
+    """What a step the own follow-up run's gate holds keeps on its card
+    (``extensions.held_marks``): its tap runs it in their browser's own
+    window (``_own``), in this run's tabs (``_chat``), only on the page the
+    run was on (``_at``) and only on the element its number named there
+    (``_element``), as a step held while they were away does."""
+    run = _run_id()
+    page = _RUN_PAGES.get(run) if run else None
+    ref = tool_input.get("ref")
+    element = (
+        _RUN_ELEMENTS.get(run, {}).get(ref)
+        if page and isinstance(ref, int) and not isinstance(ref, bool) else None
+    )
+    return {
+        "_own": True,
+        **({"_chat": run} if run else {}),
+        **({"_at": page} if page else {}),
+        **({"_element": element} if element else {}),
+    }
+
+
 # Steps that click or type: on an email or chat site they can send a message,
 # so they go only when Approvals lets them (``send_ok``).
 ACTS = frozenset({"browser_click", "browser_click_at", "browser_type", "browser_select", "browser_key"})
@@ -654,7 +745,7 @@ def _what(name: str, given: dict[str, Any], result: dict[str, Any] | None = None
         "browser_click": f"Click{thing or ' something'}",
         "browser_click_at": "Click a point on the page",
         "browser_type": f"Type {json.dumps(str(given.get('text') or '')[:80])} into{thing or ' a field'}",
-        "browser_select": f"Pick {json.dumps(str(given.get('option') or '')[:80])} in{thing or ' a list'}",
+        "browser_select": f"Set{thing or ' a field'} to {json.dumps(str(given.get('option') or '')[:80])}",
         "browser_key": f"Press {given.get('key') or 'a key'}",
     }
     return verbs.get(name, "Use your browser") + where
@@ -718,6 +809,104 @@ def _ran_on(name: str, url: Any) -> None:
             turn_live.post({"type": "step_site", "site": site})
 
 
+# The page each chat's browser steps last saw, by (person, chat): its
+# address, the numbered elements its last look listed, and when. A step held
+# by Approvals names from it what it would act on (``held_keys``): the card
+# says it in words, and its tap acts only there.
+_PAGES: dict[tuple[int, str], tuple[str, str, float]] = {}
+# How long a page seen stays known, and how many are kept.
+PAGE_KEPT_S = 60 * 60
+_PAGES_KEPT = 500
+# One numbered element of a look, as the page names it: ``[12] button "Next"``
+# and anything after the name (its value, state, link).
+_ELEMENT = re.compile(r'^\[(\d+)\] ([^"\n]*"(?:[^"\\\n]|\\.)*")', re.MULTILINE)
+# Steps that leave the page their numbers were listed on.
+_NEW_PAGE = frozenset({"browser_navigate", "browser_open_tab", "browser_switch_tab"})
+
+
+# An approved step whose page isn't open any more.
+PAGE_CHANGED = "The page changed since this was approved. Look again."
+
+
+def _chat_of() -> str:
+    """The chat this turn's browser steps belong to (as ``args["chat"]``), or ""."""
+    from openexecutive.orchestrator.schedule_tools import current_session
+
+    chat = getattr(current_session.get(), "session_id", None)
+    return chat[:100] if isinstance(chat, str) else ""
+
+
+def _note_page(person_id: int, chat: Any, name: str, result: dict[str, Any]) -> None:
+    """Remember the page a step that ran was on (``_PAGES``): a look's
+    numbered elements, any step's address. Never raises."""
+    if not isinstance(chat, str) or not chat:
+        return
+    key = (person_id, chat)
+    if name in ACTS:
+        # A click or typing may move the page without saying where (a
+        # single-page site), so what was looked at is unknown until the next look.
+        _PAGES.pop(key, None)
+        return
+    url, elements, _at = _PAGES.get(key, ("", "", 0.0))
+    reported = str(result.get("url"))[:2048] if _url_ok(result.get("url")) else ""
+    if name in _NEW_PAGE or (reported and reported != url):
+        # Another page: the old look's numbers name nothing there.
+        elements = ""
+    if name == "browser_look":
+        listed = result.get("elements")
+        elements = listed if isinstance(listed, str) else ""
+    if reported:
+        url = reported
+    elif isinstance(result.get("url"), str) and result.get("url"):
+        # A page we can't pin (blob:, file:, about:): its numbers name no page.
+        url = ""
+    now = time.monotonic()
+    _PAGES.pop(key, None)
+    _PAGES[key] = (url, elements, now)
+    for old in [k for k, (_, _, at) in _PAGES.items() if now - at > PAGE_KEPT_S]:
+        _PAGES.pop(old, None)
+    while len(_PAGES) > _PAGES_KEPT:
+        _PAGES.pop(next(iter(_PAGES)))
+
+
+def _named(elements: str, ref: Any) -> str:
+    """What element ``ref`` is on a look's list, as the page names it
+    (``button "Next"``), or ""."""
+    if not isinstance(ref, int) or isinstance(ref, bool):
+        return ""
+    for match in _ELEMENT.finditer(elements or ""):
+        if int(match.group(1)) == ref:
+            return match.group(2)[:200]
+    return ""
+
+
+def held_keys(given: dict[str, Any]) -> dict[str, Any]:
+    """The keys a click or typing held by Approvals carries (``ExtraTool.held_keys``):
+    the page this chat's steps were last on (``_at``) and what the step's
+    number names there (``_element``), from what the browser itself
+    reported, never from the model. The same keys a sending site's hold
+    sets, so the tap acts only on that page and element. With no page known
+    (none looked at since the last click), only the chat and its window."""
+    person_id = _speaker()
+    chat = _chat_of()
+    if person_id is None or not chat:
+        return {}
+    # The chat and its window, known even when the page isn't (after a click).
+    keys: dict[str, Any] = {"_chat": chat}
+    if _away():
+        keys["_own"] = True
+    elif _in_chat():
+        keys["_side"] = True
+    url, elements, at = _PAGES.get((person_id, chat), ("", "", 0.0))
+    if not _url_ok(url) or time.monotonic() - at > PAGE_KEPT_S:
+        return keys
+    keys["_at"] = url
+    element = _named(elements, given.get("ref"))
+    if element:
+        keys["_element"] = element
+    return keys
+
+
 def _site(url: Any) -> str:
     from urllib.parse import urlsplit
 
@@ -730,25 +919,148 @@ def _handover_card(person_id: int, need: str, task: str, site: str, handover_id:
     from openexecutive.alerts.models import NEEDS_OK
     from openexecutive.browser import handover as browser_handover
 
+    # The card's own joins never appear inside what was asked, so its
+    # asks and tasks read back whole when a later ask folds it in.
+    need, task = _plain_part(need), _plain_part(task)
     where = f" on {site}" if site else ""
-    return store.insert_alert(
+    site_tag = f"{browser_handover.TAG}:site:{site.lower().removeprefix('www.')}" if site else ""
+    card_id = store.insert_alert(
         source=browser_handover.SOURCE,
         external_id=f"{browser_handover.SOURCE}:{handover_id}",
         severity="high",
         headline=f"Waiting on you: {need}",
         body=(
-            f"In your browser{where}. Do it there, then press Done here or on the bar at the top of the page."
+            f"In your browser{where}. Do it there, then tap carry on here, or press Done on the bar at the top of the page."
             + (f" Then I'll carry on: {task}." if task else "")
         ),
         suggested_action=(
-            f"I did this in my browser{where}: {need}. Look at the page again (browser_look) and carry on"
+            f"I did this in my browser{where}: {need}{_LOOK_AGAIN} (browser_look) and carry on"
             + (f" with: {task}" if task else " with what you were doing there.")
         ),
-        topic_tags=[browser_handover.TAG],
+        topic_tags=[browser_handover.TAG, *([site_tag] if site_tag else [])],
         dedup_key=f"{browser_handover.SOURCE}:{handover_id}",
         routed_to_person_id=person_id,
         needs=NEEDS_OK,
     )
+    if card_id is not None and site_tag:
+        _fold_older_asks(card_id, person_id, site_tag)
+    return card_id
+
+
+_CARRY_ON = " with: "
+_ALSO = "; also: "
+_LOOK_AGAIN = ". Look at the page again"
+
+
+_AND = "; and "
+
+
+def _plain_part(text: str) -> str:
+    """An ask or task without the card's own joins in it ("Sign in with:
+    your passkey" reads "Sign in with your passkey")."""
+    out = str(text or "")
+    for join, plain in ((_CARRY_ON, " with "), (_ALSO, ", also "), (_AND, ", and "), (_LOOK_AGAIN, ". Look again")):
+        out = out.replace(join, plain)
+    return out
+
+
+def _needs_in(action: str) -> list[str]:
+    """What a hand-over card asks the person to do on the page ("Approve
+    the Duo push"), its own ask first, then any it took in from earlier
+    asks (joined by "; and ")."""
+    head, sep, _ = action.partition(_LOOK_AGAIN)
+    if not sep:
+        return []
+    _, colon, needs = head.partition(": ")
+    return [n.strip() for n in needs.split(_AND) if n.strip()] if colon else []
+
+
+def _tasks_in(action: str) -> list[str]:
+    """What a hand-over card says it'll carry on with, one entry per task
+    (a card that took in earlier asks lists theirs after "; also: ")."""
+    _, sep, rest = action.partition(_CARRY_ON)
+    if not sep:
+        return []
+    return [t.strip() for t in rest.split(_ALSO) if t.strip()]
+
+
+def _turn_waits_on(card_id: int) -> bool:
+    """Whether a chat turn is still waiting on that card's hand-over: its
+    own Done carries that turn on, so the card isn't folded away."""
+    from openexecutive.browser import handover as browser_handover
+
+    handover = browser_handover.by_card(card_id)
+    return handover is not None and browser_handover.waited_on(handover)
+
+
+def _done_note(handover: Any, task: str) -> str:
+    """What a waiting turn is told on Done: carry on, and with the work of
+    any earlier ask for the site that was folded onto its card."""
+    from openexecutive.alerts import store
+
+    try:
+        card = store.get_alert(handover.card_id) if handover.card_id else None
+    except Exception:
+        card = None
+    own = _plain_part(task)
+    also = [t for t in _tasks_in(card.suggested_action or "") if t != own] if card is not None else []
+    return HANDED_DONE + (f" Then also carry on with: {'; '.join(also)}." if also else "")
+
+
+def _fold_older_asks(card_id: int, person_id: int, site_tag: str) -> None:
+    """One card per site: an earlier open ask of the same person for the
+    same site folds into the new card (its count goes up), so the newest
+    ask is the one on Home. What each earlier ask was in the middle of
+    moves onto the new card, so Done carries all of it on. Never raises."""
+    from openexecutive.alerts import store
+    from openexecutive.browser import handover as browser_handover
+
+    try:
+        with store._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, suggested_action FROM alerts WHERE source = ? AND routed_to_person_id = ? "
+                "AND status = 'unread' AND id < ? AND topic_tags LIKE ? ORDER BY id",
+                (browser_handover.SOURCE, person_id, card_id, f'%"{site_tag}"%'),
+            ).fetchall()
+        rows = [row for row in rows if not _turn_waits_on(int(row[0]))]
+        # Only an ask that really folded moves onto the new card: one
+        # answered from Home meanwhile is done already.
+        rows = [row for row in rows if store.mark_superseded(int(row[0]), card_id)]
+        for row in rows:
+            # Its hand-over ends with it: the bar comes down, and nothing
+            # waits on it any more (a turn still waiting was left out above).
+            browser_handover.card_closed(int(row[0]))
+        if rows:
+            with store._get_conn() as conn:
+                kept = conn.execute(
+                    "SELECT body, suggested_action FROM alerts WHERE id = ?", (card_id,)
+                ).fetchone()
+                body, action = (kept[0] or "", kept[1] or "") if kept else ("", "")
+                # What each earlier ask needed from the person stays on the
+                # card too, so Done means all of it was done on the page.
+                have = {n.casefold() for n in _needs_in(action)}
+                needs = []
+                for row in rows:
+                    for need in _needs_in(row[1] or ""):
+                        if need.casefold() not in have:
+                            have.add(need.casefold())
+                            needs.append(need)
+                if kept and needs:
+                    body = f"{body} Also waiting on you: {_AND.join(needs)}."
+                    action = action.replace(_LOOK_AGAIN, f"{_AND}{_AND.join(needs)}{_LOOK_AGAIN}", 1)
+                tasks = _tasks_in(action)
+                more = [t for row in rows for t in _tasks_in(row[1] or "") if t not in tasks]
+                more = list(dict.fromkeys(more))
+                if kept and more:
+                    also = _ALSO.join(more)
+                    body = f"{body} Also: {'; '.join(more)}."
+                    action = f"{action}{_ALSO}{also}" if tasks else f"{action} Also carry on{_CARRY_ON}{also}"
+                if kept and (needs or more):
+                    conn.execute(
+                        "UPDATE alerts SET body = ?, suggested_action = ? WHERE id = ?", (body, action, card_id)
+                    )
+    except Exception:
+        logger.warning("browser hand-over: couldn't fold earlier asks for the site", exc_info=True)
 
 
 async def _card_when_due(
@@ -778,6 +1090,69 @@ async def _card_when_due(
     await asyncio.to_thread(_make)
 
 
+# Workflow runs that used someone's browser, and whose: run id -> person id.
+_run_browsers: dict[str, int] = {}
+# Runs still in there past this many are dropped, oldest first (a run this
+# process never saw end); the extension tidies their tabs a day later anyway.
+RUNS_MAX = 200
+# A run waiting on someone (a card, a sign-off, their browser) keeps its
+# tabs, so the step it does on their OK still finds its page.
+_KEEP_TABS = frozenset({"awaiting_human", "resolved"})
+_CLOSING: set[asyncio.Task[Any]] = set()
+
+
+def _note_run(person_id: int) -> str:
+    """The workflow run this step is part of (``run_control.current_run``),
+    noted as using ``person_id``'s browser, or ""."""
+    from openexecutive.workflows import run_control
+
+    run = run_control.current_run()[:100]
+    if not run:
+        return ""
+    _run_browsers.pop(run, None)
+    _run_browsers[run] = person_id
+    while len(_run_browsers) > RUNS_MAX:
+        _run_browsers.pop(next(iter(_run_browsers)))
+    return run
+
+
+def run_ended(run_id: str) -> None:
+    """A workflow run stopped being driven (``run_control.watch``): if it used
+    someone's browser and isn't waiting on anyone, the tabs it opened there
+    close. Never waits: the browser hears it in the background."""
+    person_id = _run_browsers.get(run_id)
+    if person_id is None:
+        return
+    from openexecutive.workflows.persistence import get_run
+
+    try:
+        row = get_run(run_id)
+    except Exception:
+        row = None
+    if row and row.get("status") in _KEEP_TABS:
+        return
+    _run_browsers.pop(run_id, None)
+    try:
+        task = asyncio.get_running_loop().create_task(_close_run(person_id, run_id))
+    except RuntimeError:
+        return
+    _CLOSING.add(task)
+    task.add_done_callback(_CLOSING.discard)
+
+
+async def _close_run(person_id: int, run_id: str) -> None:
+    try:
+        await browser_relay.run(person_id, "close_run", {"run": run_id}, timeout=CLOSE_TIMEOUT_S)
+    except browser_relay.NotConnected:
+        # Not there (or busy): the extension tidies them later by itself.
+        return
+    except Exception:
+        logger.debug("closing run %s's tabs failed", run_id, exc_info=True)
+
+
+CLOSE_TIMEOUT_S = 15.0
+
+
 async def _hand_over(person_id: int, given: dict[str, Any], window: str | None) -> str:
     """A chat turn hands the page over (``browser.handover``)
     and waits for Done or Stop."""
@@ -802,6 +1177,11 @@ async def _hand_over(person_id: int, given: dict[str, Any], window: str | None) 
     args: dict[str, Any] = {"id": handover.id, "need": need}
     if window:
         args["window"] = window
+    if handover.in_chat:
+        # Asked in the chat they are typing in: the page stays where it is,
+        # and the chat's ask fills its sign-in form or brings it up when they
+        # ask (POST /browser/hand-over/{id}/fill, /show).
+        args["front"] = False
     try:
         result = await browser_relay.run(person_id, "hand_over", args)
     except browser_relay.Busy:
@@ -818,6 +1198,12 @@ async def _hand_over(person_id: int, given: dict[str, Any], window: str | None) 
         browser_handover.finish(handover.id, person_id, "stop")
         return json.dumps({"error": str(result.get("error") or "That didn't work in the browser.")})
     handover.sign_in = result.get("sign_in") is True
+    if handover.sign_in:
+        # A sign-in handed over on this site: a skill kept this turn may say
+        # the site asks for one.
+        from openexecutive.memory import learned_skills
+
+        learned_skills.note_page(result.get("url"), learned_skills.SIGNED_IN)
     now = asyncio.Event()
     delay = browser_handover.CARD_AFTER_S if handover.in_chat else 0.0
     card = asyncio.create_task(_card_when_due(handover, delay, now, person_id, need, task, _site(result.get("url"))))
@@ -840,10 +1226,12 @@ async def _hand_over(person_id: int, given: dict[str, Any], window: str | None) 
         return json.dumps({"waiting": True, "note": HANDED_WAITING})
     card.cancel()
     if outcome == "done":
-        return json.dumps({"done": True, "note": HANDED_DONE})
+        return json.dumps({"done": True, "note": _done_note(handover, task)})
     return json.dumps({"stopped": True, "note": HANDED_STOP})
 
 
+# The in-chat ask keeps its own Done and Stop buttons, so it says Done;
+# only the card's yes reads "I've signed in, carry on".
 ASK_DETAIL = "Do it in your browser, then press Done here or on the bar at the top of the page."
 
 
@@ -1017,6 +1405,10 @@ def _handler(name: str) -> Any:
             return json.dumps({"error": "A workflow can't open Open Executive's own pages in the browser."})
         args["window"] = OWN_WINDOW
         args.pop("new_window", None)
+        run = _note_run(person_id)
+        if run:
+            # The tabs this run opens close when it ends (``run_ended``).
+            args["run"] = run
         save_as = _save_as(given) if name == "browser_look" else None
         if save_as:
             # Its own window is kept minimized: shown behind theirs just for
@@ -1077,7 +1469,9 @@ def _handler(name: str) -> Any:
             return await in_workflow(tool_input)
         # A step approved on a card runs unattended: it goes to the browser
         # of the person who asked for it.
-        person_id = _speaker() or levels.approved_requester()
+        # A follow-up they set for themselves works in their browser too.
+        own_run = _own_run()
+        person_id = _speaker() or levels.approved_requester() or own_run
         if person_id is None:
             return json.dumps({"error": not_connected()})
         given = tool_input if isinstance(tool_input, dict) else {}
@@ -1086,8 +1480,8 @@ def _handler(name: str) -> Any:
             return json.dumps({"error": why})
         # A step held while they were away and approved on its card later
         # runs in the same window it was held in (``_own``, set below, never
-        # the model's).
-        away = _away() or (levels.is_approved() and given.get("_own") is True)
+        # the model's). Their own follow-up runs with nobody at the page.
+        away = _away() or own_run is not None or (levels.is_approved() and given.get("_own") is True)
         if away:
             # They aren't at the computer: the steps run in the extension's
             # own window, never the tab in front there, and a look brings
@@ -1128,6 +1522,22 @@ def _handler(name: str) -> Any:
                 element = given.get("_element")
                 if isinstance(element, str) and element.strip():
                     args["element"] = element[:200]
+        if "at" in args:
+            # The extension holds an approved step to its page as it acts
+            # (0.4.21 on); one from before did so only on an email or chat
+            # site, so ask which page is open first (named only, nothing
+            # done) and go only if it is still that one. The relay doesn't
+            # say which extension it is, so this runs for every one; it can
+            # go once no extension older than 0.4.21 is in use.
+            try:
+                here = await browser_relay.run(person_id, action, {**args, "hold": True})
+            except browser_relay.Busy:
+                return json.dumps({"error": browser_relay.BUSY})
+            except browser_relay.NotConnected:
+                _mark_needed()
+                return json.dumps({"error": NOT_CONNECTED_AWAY if away else not_connected()})
+            if here.get("held") is True and str(here.get("url") or "") != args["at"]:
+                return json.dumps({"error": PAGE_CHANGED})
         try:
             result = await browser_relay.run(person_id, action, args)
         except browser_relay.Busy:
@@ -1156,6 +1566,13 @@ def _handler(name: str) -> Any:
         out = _fit({k: v for k, v in result.items() if k not in ("ok", "screenshot")})
         out.setdefault("done", True)
         _ran_on(name, result.get("url"))
+        _note_page(person_id, args.get("chat"), name, result)
+        if own_run is not None:
+            _note_run_page(result)
+        # The site it was on, so a skill kept this turn can keep the way there.
+        from openexecutive.memory import learned_skills
+
+        learned_skills.note_page(result.get("url"), learned_skills.ACTED if name in ACTS else learned_skills.SEEN)
         shot = result.get("screenshot")
         save_as = _save_as(given) if name == "browser_look" else None
         if save_as:
@@ -1198,6 +1615,11 @@ def offered(session: Any) -> bool:
     answers that it can't use a browser at all."""
     if not browser_relay.on():
         return False
+    from openexecutive.orchestrator import extensions
+
+    if extensions.own_run_for(session) is not None:
+        # A follow-up its setter set for themselves (``OWN_RUN``).
+        return True
     pid = getattr(session, "caller_person_id", None)
     if not isinstance(pid, int) or isinstance(pid, bool):
         return False
@@ -1223,9 +1645,15 @@ def register() -> None:
             # A step held below Hands-off waits on the Approve card, and a
             # tap carries it out.
             card=name in CARDS,
+            # What a held click or typing would act on, from the page.
+            held_keys=held_keys if name in ACTS else None,
             # A saved workflow's step uses its creator's browser (see module doc).
             workflow=name != "browser_show_page",
             # Every browser action counts toward a step's own limit, from a
             # script too: a script once made 600 of them in one step.
             step_budget=True,
+            # A follow-up someone set for themselves can use their browser
+            # when it runs; its clicks and typing go through the run's gate.
+            unattended_own=name in OWN_RUN,
+            held_marks=_held_marks if name in OWN_RUN else None,
         ))

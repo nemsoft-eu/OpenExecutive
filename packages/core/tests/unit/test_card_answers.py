@@ -515,6 +515,42 @@ def test_a_plain_yes_never_allows_for_next_time(people: SimpleNamespace, monkeyp
     assert seen == []
 
 
+def test_a_typed_yes_on_a_card_that_says_it_learns_keeps_its_word(
+    people: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner's In training card says its Approve lets it do this on its
+    own from now on: a typed yes does that too, as the button would. A card
+    that doesn't say so (no room, or not theirs) is done once."""
+    alert_id, seen = _training_card(monkeypatch)
+    monkeypatch.setattr(card_answers, "_signed_here", lambda: True)
+    says = {"value": True}
+    monkeypatch.setattr(card_answers, "_card_says_it_learns", lambda alert, person: says["value"])
+    with _turn(people.principal, "yes book it"):
+        _call(alert_id=alert_id, reply="approve")
+    assert seen == [(True, True)]
+    says["value"] = False
+    with _turn(people.principal, "yes book it"):
+        _call(alert_id=alert_id, reply="approve")
+    assert seen == [(True, True), (True, False)]
+
+
+def test_a_card_says_it_learns_only_when_its_line_shows(
+    people: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.integrations import channel_cards
+
+    owner = SimpleNamespace(id=people.principal)
+    card = SimpleNamespace(id=7, approver_person_id=owner.id, proposed_payload_json="{}")
+    monkeypatch.setattr("openexecutive.memory.decision_ledger.get_decision_instance", lambda i, **k: card)
+    alert = SimpleNamespace(external_id="decision:7")
+    monkeypatch.setattr(channel_cards, "_learns_line", lambda inst, payload: "Approving lets me…")
+    assert card_answers._card_says_it_learns(alert, owner)
+    # Waiting on someone else: their yes never teaches the owner's list.
+    assert not card_answers._card_says_it_learns(alert, SimpleNamespace(id=owner.id + 99))
+    monkeypatch.setattr(channel_cards, "_learns_line", lambda inst, payload: None)
+    assert not card_answers._card_says_it_learns(alert, owner)
+
+
 def test_every_next_time_ending_a_typed_button_yes_takes_is_a_next_time():
     """A yes taken because of its "next time" words is a next time too."""
     for tail in (

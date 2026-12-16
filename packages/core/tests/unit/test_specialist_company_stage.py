@@ -62,14 +62,13 @@ def test_stage_tag_leads_the_user_turn(captured: list[dict[str, Any]]) -> None:
         _Agent().analyze(
             "How long is my runway?",
             context="ctx",
-            episodic_context="EPISODIC",
             company_stage="  Bootstrapped,\n solo founder  ",
         )
     )
 
     user = _user_turn(captured[0])
     assert user.startswith("<company_stage>\nBootstrapped, solo founder\n</company_stage>\n\n")
-    assert "<past_decisions>\nEPISODIC" in user
+    assert "<conversation_context>\nctx" in user
     assert user.endswith("How long is my runway?")
 
 

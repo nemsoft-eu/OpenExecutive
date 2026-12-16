@@ -37,6 +37,7 @@ import logging
 import os
 import shutil
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -631,6 +632,20 @@ def _reseed_blank_defaults() -> None:
     seed_recurring_jobs()
 
 
+def _clear_index_rows(what: str, purge: Callable[..., Any], **kwargs: Any) -> None:
+    """Run one purge of the company index; a failure is logged, never raised.
+
+    ``ChromaDBStore.delete_documents`` raises when the store fails. This runs
+    after the live state is swapped and before the active-client sentinel is
+    written (see the reindex loop below), so a raise would strand the incoming
+    client's state with the sentinel unset. A purge that fails leaves some of
+    the previous company's rows in the index, which is logged."""
+    try:
+        purge(**kwargs)
+    except Exception:
+        logger.exception("client-slots: couldn't clear %s from the index", what)
+
+
 async def _rebuild_vector_state(settings: Any, app_state: Any | None) -> int:
     """Rebuild ChromaDB company collections from the restored live dirs.
 
@@ -638,47 +653,53 @@ async def _rebuild_vector_state(settings: Any, app_state: Any | None) -> int:
     can stub the vector layer without touching the file/DB round-trip logic.
     """
     from openexecutive.knowledge.loader import ingest_file
-    from openexecutive.knowledge.skills_index import (
-        SKILLS_COLLECTION,
-        index_skill,
-        sync_builtin_skill_index,
-    )
-    from openexecutive.knowledge.skills_repo import list_skills
+    from openexecutive.knowledge.retired_playbooks import move_company_playbooks
     from openexecutive.knowledge.store import ChromaDBStore
 
     store = ChromaDBStore(persist_directory=settings.vector_store_path)
     store.delete_company_docs()
     # Per-company research artifacts never carry across companies.
-    store.delete_documents(
+    _clear_index_rows(
+        "recent research",
+        store.delete_documents,
         collection=ChromaDBStore.RESEARCH_COLLECTION,
         where={"type": "recent_research"},
     )
     # Indexed artifacts (orchestrator/artifact_tools.py) share that collection.
-    store.delete_documents(
+    _clear_index_rows(
+        "indexed artifacts",
+        store.delete_documents,
         collection=ChromaDBStore.RESEARCH_COLLECTION,
         where={"type": "artifact"},
     )
-    store.delete_notion_docs()
+    _clear_index_rows("Notion pages", store.delete_notion_docs)
     # Inbound attachments are per-company too, and no longer swept by
     # delete_company_docs above now that they live in their own collection.
-    store.delete_attachment_docs()
+    _clear_index_rows("attachments", store.delete_attachment_docs)
     from openexecutive.knowledge.notion_sync import reset_local_state
 
     reset_local_state(profile_path=settings.company_profile_path)
     # Synced Drive and OneDrive files are per-company too, like Notion's.
-    store.delete_drive_docs()
+    _clear_index_rows("Drive files", store.delete_drive_docs)
     from openexecutive.knowledge import drive_sync
 
     drive_sync.reset_local_state(profile_path=settings.company_profile_path)
-    store.delete_onedrive_docs()
+    _clear_index_rows("OneDrive files", store.delete_onedrive_docs)
     from openexecutive.knowledge import onedrive_sync
 
     onedrive_sync.reset_local_state(profile_path=settings.company_profile_path)
     # And synced Confluence pages.
-    store.delete_confluence_docs()
+    _clear_index_rows("Confluence pages", store.delete_confluence_docs)
     from openexecutive.knowledge import confluence_sync
 
     confluence_sync.reset_local_state(profile_path=settings.company_profile_path)
+
+    # A slot parked before playbooks were retired may still hold the ones its
+    # company wrote: they become its documents, indexed just below.
+    try:
+        await asyncio.to_thread(move_company_playbooks, settings.company_profile_path.parent)
+    except Exception:
+        logger.exception("client-slots: moving old playbooks into documents failed")
 
     company_docs_dir: Path = settings.company_profile_path.parent / "docs"
     docs_indexed = 0
@@ -690,27 +711,13 @@ async def _rebuild_vector_state(settings: Any, app_state: Any | None) -> int:
         # which makes park_active_client a no-op and lets a later
         # create(source="current") capture that client's data as the operator's
         # own. A doc that fails to index is a degraded search index; losing the
-        # sentinel is data attribution loss. Mirrors the skills loop below.
+        # sentinel is data attribution loss.
         try:
             docs_indexed += await ingest_file(
                 path=doc, store=store, collection=ChromaDBStore.COMPANY_COLLECTION
             )
         except Exception:
             logger.exception("client-slots: reindex company doc failed: %s", doc.name)
-
-    # Company-authored skills: drop the old client's rows, index the restored set.
-    store.delete_documents(collection=SKILLS_COLLECTION, where={"source": "company"})
-    for skill in list_skills():
-        if skill.source == "company":
-            try:
-                index_skill(skill, store)
-            except Exception:
-                logger.exception("client-slots: reindex skill failed")
-    # The restored client may hide or customize different built-ins.
-    try:
-        sync_builtin_skill_index(store)
-    except Exception:
-        logger.exception("client-slots: reconcile built-in skills failed")
 
     if app_state is not None and hasattr(app_state, "store"):
         app_state.store = ChromaDBStore(persist_directory=settings.vector_store_path)

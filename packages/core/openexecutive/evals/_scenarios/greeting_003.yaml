@@ -1,0 +1,16 @@
+id: greeting_003
+domain: greeting
+description: "A company rule told as the first message of the morning is kept and confirmed, never answered with a greeting."
+company_context:
+  name: Larkfield Partners
+  stage: Bootstrapped
+  industry: Accounting practice
+  headcount: 6
+query: "Company rule for everyone: any invoice over $1,000 needs two signatures before it's paid."
+no_routing: true
+expected_topics:
+  - confirms_the_two_signature_rule
+quality_criteria:
+  brief: true
+  is_not_only_a_greeting: true
+  restates_the_rule_it_will_go_by: true

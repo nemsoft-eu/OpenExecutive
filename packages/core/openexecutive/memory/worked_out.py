@@ -431,9 +431,14 @@ _HEADER = (
 )
 
 
+# How close in meaning a figure's subject must be to the message when the
+# words alone don't bring it back.
+FIGURE_CLOSE_AT = 0.55
+
+
 def figures_for(person_id: int | None, message: str, *, db_path: Path | None = None) -> list[dict[str, Any]]:
     """Up to ``MAX_SHOWN`` of their figures that share a word with
-    ``message``, best match first, then newest."""
+    ``message`` or are close to it in meaning, best match first, then newest."""
     if person_id is None or not (message or "").strip():
         return []
     from openexecutive.memory.lessons import _stems
@@ -444,12 +449,21 @@ def figures_for(person_id: int | None, message: str, *, db_path: Path | None = N
     # One word in common is enough for a short question; one of four or more needs
     # two, so "plan prices" doesn't bring back a storage bin's price.
     need = 1 if len(asked) < 4 else 2
-    scored: list[tuple[int, str, dict[str, Any]]] = []
-    for fig in list_figures(person_id, limit=MAX_PER_PERSON, db_path=db_path):
+    from openexecutive.memory import meaning
+
+    figs = list_figures(person_id, limit=MAX_PER_PERSON, db_path=db_path)
+    # Close in meaning to the subject counts too ("what we pay for the
+    # house" finds "Christmas rental total"); None keeps words alone. The
+    # subject alone is scored, and closer than for facts, so two questions
+    # about prices don't match each other's figures by being about prices.
+    close = meaning.close_to(message, [fig["subject"] for fig in figs])
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for i, fig in enumerate(figs):
         subject = _stems(fig["subject"])
         hits = len((subject | _stems(fig["source"])) & asked)
-        if hits >= need and subject & asked:
-            scored.append((hits, fig["created_at"], fig))
+        sim = close[i] if close is not None else 0.0
+        if (hits >= need and subject & asked) or sim >= FIGURE_CLOSE_AT:
+            scored.append((hits + max(sim, 0.0), fig["created_at"], fig))
     scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
     return [fig for _, _, fig in scored[:MAX_SHOWN]]
 
