@@ -12840,7 +12840,9 @@ clients:
     committable): state.db (VACUUM INTO copy of the shared episodic_memory.db
     — chat history, scheduled actions, departments, people, watchlist,
     audit/runs), profile.yaml, docs/ (all file
-    types), skills/, mcp_servers.json (per-client external MCP tools, e.g.
+    types), skills/, work_folder/ (the company's and each person's work
+    files, listed from disk, so it moves with the slot and a factory reset
+    clears it), mcp_servers.json (per-client external MCP tools, e.g.
     one client's Crayon credentials), meta.json (display name + timestamps).
   restore_mechanics: |
     DB restore goes through sqlite3's online backup API into the live

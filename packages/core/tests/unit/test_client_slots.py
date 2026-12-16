@@ -146,6 +146,10 @@ async def test_switch_round_trip_is_lossless(env: SimpleNamespace) -> None:
     )
     conn.commit()
     conn.close()
+    # A work-folder file (workflows.work_folder), which is listed from disk.
+    acme_work = env.company / "work_folder" / "company" / "acme_plan.csv"
+    acme_work.parent.mkdir(parents=True)
+    acme_work.write_text("acme")
 
     await create_client_slot(env.settings, display_name="Acme Corp", source="current")
     await create_client_slot(env.settings, display_name="Beta Inc", source="blank")
@@ -158,17 +162,23 @@ async def test_switch_round_trip_is_lossless(env: SimpleNamespace) -> None:
     assert people_store.find_person_by_email("dana@acme.example", env.db_path) is None
     assert not env.settings.mcp_servers_config_path.exists()
     assert "Beta Inc" in env.settings.company_profile_path.read_text()
+    # Acme's work folder must not be Beta's either.
+    assert not acme_work.exists()
 
     # Do Beta-specific work, then switch back to Acme.
     _insert_decision(env.db_path, "Beta decision")
     (env.company / "docs").mkdir(exist_ok=True)
     (env.company / "docs" / "beta.md").write_text("# Beta")
+    beta_work = env.company / "work_folder" / "company" / "beta_plan.csv"
+    beta_work.parent.mkdir(parents=True)
+    beta_work.write_text("beta")
 
     await activate_client_slot(env.settings, "acme_corp")
     assert get_active_client(env.settings) == "acme_corp"
     assert _decision_summaries(env.db_path) == ["Acme Corp decision"]
     assert (env.company / "docs" / "strategy.md").exists()
     assert not (env.company / "docs" / "beta.md").exists()
+    assert acme_work.read_text() == "acme" and not beta_work.exists()
     assert env.settings.mcp_servers_config_path.exists()
     assert people_store.find_person_by_email("dana@acme.example", env.db_path) is not None
     conn = sqlite3.connect(str(env.db_path))
@@ -181,6 +191,7 @@ async def test_switch_round_trip_is_lossless(env: SimpleNamespace) -> None:
     assert _decision_summaries(env.db_path) == ["Beta decision"]
     assert (env.company / "docs" / "beta.md").exists()
     assert not (env.company / "docs" / "strategy.md").exists()
+    assert beta_work.read_text() == "beta" and not acme_work.exists()
 
 
 async def test_a_switch_still_writes_the_sentinel_when_index_purges_fail(

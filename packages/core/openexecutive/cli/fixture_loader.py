@@ -792,8 +792,10 @@ async def reset_all_state(
         store.drop_collection(OLD_COLLECTION)
         # Files people attached in chats (orchestrator/conversation_files.py)
         # and the scripts behind Python-job workflows (workflows/python_job.py):
-        # their rows go in the sweep below, so their files go too.
-        for files_dir in ("conversation_files", "python_jobs"):
+        # their rows go in the sweep below, so their files go too. The work
+        # folder (workflows/work_folder.py) is the company's and its people's
+        # own files, listed from disk, so it goes as well.
+        for files_dir in ("conversation_files", "python_jobs", "work_folder"):
             shutil.rmtree(settings.company_profile_path.parent / files_dir, ignore_errors=True)
 
         # 3. Every per-company table — chats, episodic memory, decisions,

@@ -286,6 +286,9 @@ def _save_slot_state(settings: Any, slot: Path) -> dict[str, Any]:
     #    fixture snapshot's *.md filter: slots are save files, not demo data).
     docs_copied = _replace_dir_copy(company_dir / "docs", slot / "docs")
     _replace_dir_copy(company_dir / "skills", slot / "skills")
+    # The work folder (workflows.work_folder) is listed straight from disk, so
+    # left in place the next company's team would see this one's files.
+    _replace_dir_copy(company_dir / "work_folder", slot / "work_folder")
 
     # 3. mcp_servers.json — per-client external tool config.
     mcp_src = Path(settings.mcp_servers_config_path)
@@ -374,6 +377,7 @@ async def _restore_slot_state(
     _replace_dir_copy(slot / "docs", company_dir / "docs")
     (company_dir / "docs").mkdir(parents=True, exist_ok=True)
     _replace_dir_copy(slot / "skills", company_dir / "skills")
+    _replace_dir_copy(slot / "work_folder", company_dir / "work_folder")
 
     mcp_src = slot / "mcp_servers.json"
     mcp_live = Path(settings.mcp_servers_config_path)
